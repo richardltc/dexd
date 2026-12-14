@@ -1,0 +1,13 @@
+[package]
+name = "dex-store"
+description = "dexd's embedded database (redb): settings, swaps, orders, peers, headers."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dex-types.workspace = true
+redb.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

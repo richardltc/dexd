@@ -1,0 +1,23 @@
+[package]
+name = "dex-wallet"
+description = "dexd's HD wallet: BIP39 recovery words, BIP32 keys, encrypted keystore file."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dex-types.workspace = true
+dex-chain.workspace = true
+bip39.workspace = true
+bitcoin.workspace = true
+argon2.workspace = true
+chacha20poly1305.workspace = true
+zeroize.workspace = true
+getrandom.workspace = true
+unicode-normalization.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+hex.workspace = true
+serde_json.workspace = true
+dex-testnodes.workspace = true

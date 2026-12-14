@@ -1,0 +1,33 @@
+[package]
+name = "dex-node"
+description = "dexd's shared state and operations: the wallet slot, status and shutdown. Knows nothing about RPC."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dex-types.workspace = true
+dex-wallet.workspace = true
+dex-store.workspace = true
+dex-chain.workspace = true
+dex-spv.workspace = true
+dex-swap.workspace = true
+dex-net.workspace = true
+dex-prices.workspace = true
+ciborium.workspace = true
+bitcoin.workspace = true
+async-trait = "0.1"
+hex.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+getrandom.workspace = true
+
+serde_json.workspace = true
+
+[dev-dependencies]
+dex-testnodes.workspace = true
+tracing-subscriber.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

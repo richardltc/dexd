@@ -1,0 +1,17 @@
+<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="manifest" href="/manifest.json"><title>dexd phone test</title>
+<style>body{font:16px system-ui;margin:1rem}li{margin:.6rem 0}.ok{color:#15803d}.bad{color:#b91c1c}button{font-size:1rem;padding:.6rem}</style></head>
+<body><h1>dexd phone test</h1><p>Tell Claude what each line says, and whether you saw a certificate warning before this page opened.</p>
+<ul id="r"></ul><button id="cam">Try the camera</button> <video id="v" playsinline muted style="width:100%;display:none"></video>
+<script>
+const r=document.getElementById("r");function row(t,ok){const l=document.createElement("li");l.textContent=t;l.className=ok?"ok":"bad";r.appendChild(l)}
+row("Secure context (needed for camera and install): "+window.isSecureContext,window.isSecureContext);
+row("Page address: "+location.origin,true);row("Browser: "+navigator.userAgent,true);
+row("Service worker available: "+("serviceWorker" in navigator),"serviceWorker" in navigator);
+row("Camera API available: "+!!(navigator.mediaDevices&&navigator.mediaDevices.getUserMedia),!!(navigator.mediaDevices&&navigator.mediaDevices.getUserMedia));
+row("BarcodeDetector (built-in QR reading): "+("BarcodeDetector" in window),"BarcodeDetector" in window);
+if("serviceWorker" in navigator)navigator.serviceWorker.register("/sw.js").then(()=>row("Service worker registered",true),e=>row("Service worker FAILED: "+e.message,false));
+fetch("/ping").then(x=>x.json()).then(()=>row("Fetch over HTTPS works",true),e=>row("Fetch failed: "+e.message,false));
+window.addEventListener("beforeinstallprompt",()=>row("Browser offers to install this as an app",true));
+document.getElementById("cam").onclick=async()=>{try{const s=await navigator.mediaDevices.getUserMedia({video:{facingMode:"environment"}});const v=document.getElementById("v");v.srcObject=s;v.style.display="block";await v.play();row("Camera works",true)}catch(e){row("Camera FAILED: "+e.name+" "+e.message,false)}};
+</script></body></html>

@@ -1,0 +1,336 @@
+//! The executor against `MockBackend` chains, a fake wallet and a real redb file. The important test kills and
+//! restarts both parties before every single step: a swap must finish from what was saved on disk alone.
+
+use async_trait::async_trait;
+use bitcoin::ScriptBuf;
+use bitcoin::hashes::{Hash, sha256};
+use dex_chain::address::p2pkh_script;
+use dex_chain::{OutPoint, Tx, TxIn, TxOut, Txid};
+use dex_spv::ChainBackend;
+use dex_spv::testing::MockBackend;
+use dex_store::Store;
+use dex_swap::exec::*;
+use dex_swap::*;
+use dex_types::{Amount, CoinId, DexError, ErrorCode, Network};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use zeroize::Zeroizing;
+
+const T0: u32 = 1_700_000_000;
+const AMOUNT_A: u64 = 100_000;
+const AMOUNT_B: u64 = 500_000;
+
+struct FakeWallet {
+    /// A locked wallet refuses everything that needs a key, as the real one does.
+    locked: AtomicBool,
+    who: u8,
+    counter: AtomicU32,
+    fund_nonce: AtomicU64,
+    balance: AtomicU64,
+}
+
+impl FakeWallet {
+    fn new(who: u8) -> FakeWallet {
+        FakeWallet { locked: AtomicBool::new(false), who, counter: AtomicU32::new(0), fund_nonce: AtomicU64::new(1), balance: AtomicU64::new(10_000_000) }
+    }
+    fn check(&self) -> Result<(), DexError> {
+        if self.locked.load(Ordering::SeqCst) { Err(DexError::new(ErrorCode::WalletLocked, "the wallet is locked")) } else { Ok(()) }
+    }
+    fn derive(&self, tag: &str, coin: CoinId, index: u32, extra: &[u8]) -> Zeroizing<[u8; 32]> {
+        let mut data = format!("{tag}/{}/{}/{index}/", self.who, coin.ticker()).into_bytes();
+        data.extend_from_slice(extra);
+        Zeroizing::new(sha256::Hash::hash(&data).to_byte_array())
+    }
+}
+
+#[async_trait]
+impl SwapWallet for FakeWallet {
+    fn next_swap_index(&self) -> Result<u32, DexError> {
+        Ok(self.counter.fetch_add(1, Ordering::SeqCst))
+    }
+    fn swap_key(&self, coin: CoinId, index: u32) -> Result<Zeroizing<[u8; 32]>, DexError> {
+        self.check()?;
+        Ok(self.derive("key", coin, index, &[]))
+    }
+    fn swap_secret(&self, coin: CoinId, index: u32, swap_id: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, DexError> {
+        self.check()?;
+        Ok(self.derive("secret", coin, index, swap_id))
+    }
+    fn receive_script(&self, _coin: CoinId) -> Result<ScriptBuf, DexError> {
+        self.check()?;
+        Ok(p2pkh_script(&[self.who; 20]))
+    }
+    fn fee_per_kb(&self, _coin: CoinId) -> Amount {
+        Amount(1000)
+    }
+    async fn fund(&self, coin: CoinId, script: ScriptBuf, amount: Amount) -> Result<Tx, DexError> {
+        self.check()?;
+        if self.balance.load(Ordering::SeqCst) < amount.0 {
+            return Err(DexError::new(ErrorCode::InsufficientFunds, "not enough coins"));
+        }
+        let p = dex_chain::params(coin, Network::Regtest).unwrap();
+        let n = self.fund_nonce.fetch_add(1, Ordering::SeqCst);
+        let mut txid = [0u8; 32];
+        txid[..8].copy_from_slice(&n.to_le_bytes());
+        txid[31] = self.who;
+        Ok(Tx {
+            version: p.tx_version,
+            time: p.has_ntime().then_some(T0),
+            inputs: vec![TxIn { prev: OutPoint { txid: Txid(txid), vout: 0 }, script_sig: ScriptBuf::new(), sequence: 0xffff_fffe, witness: vec![] }],
+            outputs: vec![TxOut { value: amount, script_pubkey: script }],
+            lock_time: 0,
+        })
+    }
+}
+
+#[derive(Default, Clone)]
+struct Inbox(Arc<Mutex<Vec<SwapMessage>>>);
+
+struct Wire(Inbox);
+
+#[async_trait]
+impl SwapTransport for Wire {
+    async fn send(&self, _id: &[u8; 32], msg: SwapMessage) {
+        self.0.0.lock().unwrap().push(msg);
+    }
+}
+
+struct World {
+    a: MockBackend,
+    b: MockBackend,
+    clock: Arc<AtomicU32>,
+    maker: Arc<Env>,
+    taker: Arc<Env>,
+    maker_inbox: Inbox,
+    taker_inbox: Inbox,
+    wallets: [Arc<FakeWallet>; 2],
+    dir: std::path::PathBuf,
+}
+
+fn env(dir: &std::path::Path, who: u8, wallet: Arc<FakeWallet>, a: &MockBackend, b: &MockBackend, clock: &Arc<AtomicU32>, to: Inbox) -> Arc<Env> {
+    let c = clock.clone();
+    Arc::new(Env {
+        store: Arc::new(Store::open(&dir.join(format!("p{who}.redb"))).unwrap()),
+        network: Network::Regtest,
+        a: Arc::new(a.clone()),
+        b: Arc::new(b.clone()),
+        wallet,
+        transport: Arc::new(Wire(to)),
+        clock: Arc::new(move || c.load(Ordering::SeqCst)),
+        copy_dir: Some(dir.join(format!("copies{who}"))),
+    })
+}
+
+fn world(name: &str) -> World {
+    let dir = std::env::temp_dir().join(format!("dex-swap-exec-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (a, b) = (MockBackend::new(CoinId::Ltc, T0), MockBackend::new(CoinId::Rdd, T0));
+    let clock = Arc::new(AtomicU32::new(T0));
+    let (maker_inbox, taker_inbox) = (Inbox::default(), Inbox::default());
+    // the maker's messages go to the taker's inbox and the other way round
+    let wallets = [Arc::new(FakeWallet::new(1)), Arc::new(FakeWallet::new(2))];
+    let maker = env(&dir, 1, wallets[0].clone(), &a, &b, &clock, taker_inbox.clone());
+    let taker = env(&dir, 2, wallets[1].clone(), &a, &b, &clock, maker_inbox.clone());
+    World { a, b, clock, maker, taker, maker_inbox, taker_inbox, wallets, dir }
+}
+
+impl World {
+    /// Both chains move 5 minutes, with one block each.
+    fn pass(&self, secs: u32) {
+        self.clock.fetch_add(secs, Ordering::SeqCst);
+        self.a.mine_with(secs, vec![]);
+        self.b.mine_with(secs, vec![]);
+    }
+}
+
+fn drain(i: &Inbox) -> Vec<SwapMessage> {
+    std::mem::take(&mut *i.0.lock().unwrap())
+}
+
+/// Runs the swap. When `restart` is set, both parties are rebuilt from disk before every step.
+/// `taker_alive_until` stops the taker after that many steps (it has vanished).
+async fn run(w: &World, restart: bool, steps: u32, taker_alive_until: u32) -> (Swap, Swap) {
+    run_locking(w, restart, steps, taker_alive_until, |_, _| false).await
+}
+
+/// Like `run`, and both wallets lock for good as soon as `lock_when(maker, taker)` holds.
+async fn run_locking(w: &World, restart: bool, steps: u32, taker_alive_until: u32, lock_when: impl Fn(&Swap, &Swap) -> bool) -> (Swap, Swap) {
+    let n = (w.a.params().min_confirmations, w.b.params().min_confirmations);
+    let mut taker = Swap::propose(w.taker.clone(), new_swap_id().unwrap(), [5; 32], CoinId::Ltc, CoinId::Rdd, AMOUNT_A, AMOUNT_B).await.unwrap();
+    let propose = drain(&w.maker_inbox);
+    let SwapMessage::Propose(p) = propose[0].clone() else { panic!("expected a proposal") };
+    let mut maker = Swap::accept(w.maker.clone(), p, n.0, n.1).await.unwrap();
+    for step in 0..steps {
+        if restart {
+            maker = Swap::load(&w.maker, &maker.id()).unwrap().expect("saved");
+            taker = Swap::load(&w.taker, &taker.id()).unwrap().expect("saved");
+        }
+        for m in drain(&w.maker_inbox) {
+            maker.on_message(m).await.unwrap();
+        }
+        let alive = step < taker_alive_until;
+        if alive {
+            for m in drain(&w.taker_inbox) {
+                taker.on_message(m).await.unwrap();
+            }
+        } else {
+            drain(&w.taker_inbox);
+        }
+        maker.tick().await.unwrap();
+        if alive {
+            taker.tick().await.unwrap();
+        }
+        if maker.rec.state.phase.is_final() && taker.rec.state.phase.is_final() {
+            break;
+        }
+        if lock_when(&maker, &taker) {
+            for x in &w.wallets {
+                x.locked.store(true, Ordering::SeqCst);
+            }
+        }
+        w.pass(300);
+    }
+    (maker, taker)
+}
+
+#[tokio::test]
+async fn happy_path_completes_and_the_coins_arrive() {
+    let w = world("happy");
+    let (maker, taker) = run(&w, false, 2000, u32::MAX).await;
+    assert_eq!(maker.rec.state.phase, Phase::Completed, "{:?}", maker.rec.state.reason);
+    assert_eq!(taker.rec.state.phase, Phase::Completed, "{:?}", taker.rec.state.reason);
+    // the maker's claim of B pays the maker's address, the taker's claim of A pays the taker's
+    let paid_to = |be: &MockBackend, who: u8| {
+        let be = be.clone();
+        async move {
+            be.watch(&[p2pkh_script(&[who; 20])], 0).await.unwrap();
+            be.utxos(&[p2pkh_script(&[who; 20])]).await.unwrap().iter().map(|u| u.value.0).sum::<u64>()
+        }
+    };
+    assert!(paid_to(&w.b, 1).await > AMOUNT_B - 10_000, "the maker received coin B");
+    assert!(paid_to(&w.a, 2).await > AMOUNT_A - 10_000, "the taker received coin A");
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
+
+#[tokio::test]
+async fn a_swap_survives_a_restart_before_every_single_step() {
+    let w = world("crash");
+    let (maker, taker) = run(&w, true, 2000, u32::MAX).await;
+    assert_eq!(maker.rec.state.phase, Phase::Completed, "{:?}", maker.rec.state.reason);
+    assert_eq!(taker.rec.state.phase, Phase::Completed, "{:?}", taker.rec.state.reason);
+    // the journal records the whole history and the saved state agrees with it
+    let journal = w.maker.store.swap_journal(&maker.id()).unwrap();
+    assert!(journal.len() >= 5);
+    let text: Vec<String> = journal.iter().map(|(_, e)| String::from_utf8_lossy(e).to_string()).collect();
+    assert!(text.last().unwrap().ends_with("completed"), "{text:?}");
+    assert!(!text.iter().any(|t| t.contains("secret")), "the journal never holds secrets");
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
+
+#[tokio::test]
+async fn a_vanished_taker_means_the_maker_gets_its_own_coins_back() {
+    let w = world("refund");
+    // the taker takes part in the handshake and then disappears
+    let (maker, taker) = run(&w, true, 2000, 3).await;
+    assert_eq!(maker.rec.state.phase, Phase::Refunded, "{:?}", maker.rec.state.reason);
+    assert!(!taker.rec.state.phase.is_final() || taker.rec.state.phase == Phase::Aborted);
+    w.a.watch(&[p2pkh_script(&[1; 20])], 0).await.unwrap();
+    let back: u64 = w.a.utxos(&[p2pkh_script(&[1; 20])]).await.unwrap().iter().map(|u| u.value.0).sum();
+    assert!(back > AMOUNT_A - 10_000, "the maker's refund arrived on chain A");
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
+
+#[tokio::test]
+async fn nothing_is_locked_when_the_wallet_cannot_pay() {
+    let w = world("nofunds");
+    // an unfunded taker: the maker locks A, the taker cannot lock B and cancels; the maker refunds
+    let mut taker = Swap::propose(w.taker.clone(), new_swap_id().unwrap(), [5; 32], CoinId::Ltc, CoinId::Rdd, AMOUNT_A, u64::MAX / 2).await.unwrap();
+    let SwapMessage::Propose(p) = drain(&w.maker_inbox)[0].clone() else { panic!() };
+    let mut maker = Swap::accept(w.maker.clone(), p, 6, 30).await.unwrap();
+    for _ in 0..1000 {
+        for m in drain(&w.maker_inbox) {
+            maker.on_message(m).await.unwrap();
+        }
+        for m in drain(&w.taker_inbox) {
+            taker.on_message(m).await.unwrap();
+        }
+        maker.tick().await.unwrap();
+        taker.tick().await.unwrap();
+        if maker.rec.state.phase.is_final() {
+            break;
+        }
+        w.pass(300);
+    }
+    assert_eq!(taker.rec.state.phase, Phase::Aborted, "{:?}", taker.rec.state.reason);
+    assert_eq!(maker.rec.state.phase, Phase::Refunded, "{:?}", maker.rec.state.reason);
+    w.b.watch(&[p2pkh_script(&[2; 20])], 0).await.unwrap();
+    assert!(w.b.mempool().is_empty() && w.b.utxos(&[p2pkh_script(&[2; 20])]).await.unwrap().is_empty(), "nothing of the taker was locked");
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
+
+#[tokio::test]
+async fn locked_wallets_still_finish_the_swap_from_what_was_signed_ahead() {
+    let w = world("locked-happy");
+    // once both parties have signed their claim and refund, nobody ever unlocks again, and both restart every step
+    let (maker, taker) = run_locking(&w, true, 2000, u32::MAX, |m, t| m.rec.presigned.len() == 2 && t.rec.presigned.len() == 2).await;
+    assert!(w.wallets[0].locked.load(Ordering::SeqCst), "the wallets did lock mid-swap");
+    assert_eq!(maker.rec.state.phase, Phase::Completed, "{:?}", maker.rec.state.reason);
+    assert_eq!(taker.rec.state.phase, Phase::Completed, "{:?}", taker.rec.state.reason);
+    let paid = |be: &MockBackend, who: u8| {
+        let be = be.clone();
+        async move {
+            be.watch(&[p2pkh_script(&[who; 20])], 0).await.unwrap();
+            be.utxos(&[p2pkh_script(&[who; 20])]).await.unwrap().iter().map(|u| u.value.0).sum::<u64>()
+        }
+    };
+    assert!(paid(&w.b, 1).await > AMOUNT_B - 10_000, "the maker received coin B");
+    assert!(paid(&w.a, 2).await > AMOUNT_A - 10_000, "the taker received coin A");
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
+
+#[tokio::test]
+async fn a_locked_maker_is_refunded_when_the_taker_vanishes() {
+    let w = world("locked-refund");
+    let (maker, _taker) = run_locking(&w, true, 2000, 3, |m, _| m.rec.presigned.contains_key("refund_a")).await;
+    assert!(w.wallets[0].locked.load(Ordering::SeqCst));
+    assert_eq!(maker.rec.state.phase, Phase::Refunded, "{:?}", maker.rec.state.reason);
+    w.a.watch(&[p2pkh_script(&[1; 20])], 0).await.unwrap();
+    let back: u64 = w.a.utxos(&[p2pkh_script(&[1; 20])]).await.unwrap().iter().map(|u| u.value.0).sum();
+    assert!(back > AMOUNT_A - 10_000, "the refund arrived without the wallet being unlocked");
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
+
+#[tokio::test]
+async fn the_second_copy_and_export_hold_no_secret_and_the_refund_can_be_broadcast_by_hand() {
+    let w = world("copy");
+    // the taker vanishes: the maker ends refunded, so its record has funding and a signed refund
+    let (maker, _taker) = run(&w, false, 2000, 3).await;
+    assert_eq!(maker.rec.state.phase, Phase::Refunded);
+    let id_hex: String = maker.id().iter().map(|b| format!("{b:02x}")).collect();
+    let text = std::fs::read_to_string(w.dir.join("copies1").join(format!("{id_hex}.json"))).expect("the second copy exists");
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(json["phase"], "refunded");
+    assert_eq!(json["role"], "maker");
+    // never a secret or key
+    let secret: String = w.wallets[0].swap_secret(CoinId::Ltc, 0, &maker.id()).unwrap().iter().map(|b| format!("{b:02x}")).collect();
+    let key: String = w.wallets[0].swap_key(CoinId::Ltc, 0).unwrap().iter().map(|b| format!("{b:02x}")).collect();
+    assert!(!text.contains(&secret) && !text.contains(&key), "the copy must hold no secret or key");
+    // the refund transaction is whole, spends the funding output and is locked until the contract's refund time
+    assert_eq!(json, export_json(&maker.rec));
+    let p = dex_chain::params(CoinId::Ltc, Network::Regtest).unwrap();
+    let raw = hex_to_bytes(json["a"]["signed_refund_tx"].as_str().expect("a signed refund is exported"));
+    let tx = Tx::deserialize(&raw, p).unwrap();
+    let funding = &json["a"]["funding"];
+    assert_eq!(tx.inputs[0].prev.txid.to_string(), funding["txid"].as_str().unwrap());
+    assert_eq!(u64::from(tx.lock_time), json["a"]["refund_not_before_unix"].as_u64().unwrap());
+    let mode = std::fs::metadata(w.dir.join("copies1").join(format!("{id_hex}.json"))).unwrap();
+    #[cfg(unix)]
+    assert_eq!(std::os::unix::fs::PermissionsExt::mode(&mode.permissions()) & 0o777, 0o600, "owner-only");
+    let _ = mode;
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
+
+fn hex_to_bytes(s: &str) -> Vec<u8> {
+    (0..s.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap()).collect()
+}

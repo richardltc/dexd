@@ -1,0 +1,1828 @@
+// dexd's web interface. Plain JavaScript, no build step, no external resources.
+//
+// Rules this file keeps (the page is served with a strict Content-Security-Policy):
+//  - no inline scripts or styles, no innerHTML: every element is built with createElement and textContent, because
+//    some text (a swap's reason, order summaries) comes from other peers;
+//  - the master RPC token (dex-cli ui, on the computer dexd runs on) lives only in sessionStorage; it arrives in the URL
+//    fragment, which is removed at once. A paired phone's own token, which the owner can revoke, lives in localStorage;
+//  - passwords and recovery words are never stored, and the fields are cleared as soon as they are used.
+
+const DECIMALS = { BTC: 8, LTC: 8, RDD: 8, DIVI: 8, PEC: 6 };
+const app = document.getElementById("app");
+const live = document.getElementById("live");
+
+// ---------------------------------------------------------------- the token
+
+let token = null;
+/** True when the token is a paired device's own (a phone), not the master token of the computer dexd runs on. */
+let isDevice = false;
+/** A pairing code from the link that was scanned, waiting for the person to confirm the name. */
+let pairCode = null;
+const WS = location.protocol === "https:" ? "wss" : "ws";
+/** Picks the token or a pairing code out of the URL fragment (and removes it from the address bar), or from storage. */
+function readToken() {
+  const m = location.hash.match(/token=([0-9a-fA-F]+)/);
+  const p = location.hash.match(/pair=([0-9a-fA-F]{32})/);
+  if (m) sessionStorage.setItem("dexd.token", m[1]);
+  if (p) pairCode = p[1];
+  if (m || p) history.replaceState(null, "", location.pathname + location.search);
+  token = sessionStorage.getItem("dexd.token");
+  isDevice = false;
+  if (!token) {
+    token = localStorage.getItem("dexd.device");
+    isDevice = !!token;
+  }
+}
+
+// ---------------------------------------------------------------- small helpers
+
+// A small round badge per coin so coins are easy to tell apart at a glance: the coin's logo where dexd has the file
+// (ui/coins/), otherwise a simple mark drawn here (colour and first letter). The ticker is always written next to it, so
+// the picture is never the only clue.
+const COIN_MARK = { BTC: ["#f7931a", "#2a1700", "B"], LTC: ["#345d9d", "#ffffff", "L"], RDD: ["#d6202c", "#ffffff", "R"], DIVI: ["#6d3fc9", "#ffffff", "D"], PEC: ["#14877a", "#ffffff", "P"] };
+
+// Coins with a real logo file served by dexd (ui/coins/); the others get the drawn badge.
+const COIN_LOGO = { BTC: "svg", LTC: "svg", RDD: "svg", DIVI: "png" };
+
+function coinIcon(sym, size = 20) {
+  if (COIN_LOGO[sym]) return h("img", { src: `/ui/coins/${sym.toLowerCase()}.${COIN_LOGO[sym]}`, width: size, height: size, alt: "", class: "coinicon" });
+  const [fill, ink, letter] = COIN_MARK[sym] ?? ["#5a6270", "#ffffff", (sym || "?")[0]];
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  for (const [k, v] of Object.entries({ viewBox: "0 0 32 32", width: size, height: size, "aria-hidden": "true", focusable: "false", class: "coinicon" })) svg.setAttribute(k, v);
+  const c = document.createElementNS(ns, "circle");
+  for (const [k, v] of Object.entries({ cx: 16, cy: 16, r: 16, fill })) c.setAttribute(k, v);
+  const t = document.createElementNS(ns, "text");
+  for (const [k, v] of Object.entries({ x: 16, y: 16, "text-anchor": "middle", "dominant-baseline": "central", "font-size": 18, "font-weight": 700, "font-family": "system-ui, sans-serif", fill: ink })) t.setAttribute(k, v);
+  t.textContent = letter;
+  svg.append(c, t);
+  return svg;
+}
+
+/** The badge and the ticker, together. */
+function coinLabel(sym) {
+  return h("span", { class: "coinlabel" }, coinIcon(sym), sym);
+}
+
+// replaceChildren would print "null" and "[object ...]" for empty slots and lists: accept both, like h() does.
+const nativeReplace = Element.prototype.replaceChildren;
+Element.prototype.replaceChildren = function (...kids) {
+  nativeReplace.apply(this, kids.flat(Infinity).filter((k) => k != null && k !== false));
+};
+
+/** Builds an element: h("button", {class: "x", onclick: fn}, "text", child, ...). */
+function h(tag, attrs = {}, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v === false || v == null) continue;
+    if (k === "class") el.className = v;
+    else if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else if (v === true) el.setAttribute(k, "");
+    else el.setAttribute(k, v);
+  }
+  for (const kid of kids.flat(Infinity)) {
+    if (kid == null || kid === false) continue;
+    el.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+  }
+  return el;
+}
+
+function say(text) {
+  live.textContent = "";
+  setTimeout(() => (live.textContent = text), 50);
+}
+
+class RpcError extends Error {
+  constructor(code, message, hint) {
+    super(message);
+    this.code = code;
+    this.hint = hint;
+  }
+}
+
+async function rpc(method, params = {}) {
+  let res;
+  try {
+    res = await fetch("/", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    });
+  } catch {
+    throw new RpcError(0, "Cannot reach dexd. Is it still running?", "Start it again, then reload this page.");
+  }
+  if (res.status === 401) {
+    if (isDevice) throw new RpcError(401, "This device is no longer paired with dexd.", "On the computer run: dex-cli pair, then scan the new code with this device.");
+    throw new RpcError(401, "dexd did not accept this page's access token.", "Open the page again with: dex-cli ui (dexd makes a new token every time it starts).");
+  }
+  const reply = await res.json();
+  if (reply.error) throw new RpcError(reply.error.code, reply.error.message, reply.error.data?.hint);
+  return reply.result;
+}
+
+function fmtUnits(units, coin) {
+  const d = DECIMALS[coin] ?? 8;
+  const s = BigInt(units).toString().padStart(d + 1, "0");
+  const frac = s.slice(-d).replace(/0+$/, "");
+  return frac ? `${s.slice(0, -d)}.${frac}` : s.slice(0, -d);
+}
+
+/** Display only: "1970000.5 RDD" becomes "1,970,000.5 RDD". Only the whole-number part of a number is grouped, and only from
+ *  four digits up; the text is otherwise untouched. Never use it for a value that goes into an input or to dexd. */
+function groupText(text) {
+  return String(text).replace(/\d+/g, (d, at, whole) => (whole[at - 1] === "." || d.length < 4 ? d : d.replace(/\B(?=(\d{3})+$)/g, ",")));
+}
+
+// ---- approximate values (only when outside prices are switched on in Settings; display only, never used in a swap)
+
+/** The prices as dexd sent them: dollars per whole coin times 10^18, as BigInt. Empty while the services are off. */
+function readPrices(v) {
+  const by = {};
+  for (const p of v?.prices ?? []) by[p.coin] = { usd: BigInt(p.usd_e18), rough: p.rough };
+  return { enabled: !!v?.enabled, asOf: v?.as_of ?? null, by };
+}
+
+/** "$4.20", "$1,250" or "less than $0.01" for dollars times 10^18. */
+function fmtUsd(e18) {
+  const cents = e18 / 10000000000000000n;
+  if (cents <= 0n) return "less than $0.01";
+  if (cents < 10000n) return `$${cents / 100n}.${String(cents % 100n).padStart(2, "0")}`;
+  return `$${(cents / 100n).toLocaleString("en-US")}`;
+}
+
+/** What `units` of `coin` are roughly worth: {text, title}, or null when there is no price to say it with. */
+function worth(units, coin) {
+  const P = S.prices;
+  const p = P?.by[coin];
+  if (!p) return null;
+  const d = BigInt(DECIMALS[coin] ?? 8);
+  const usd = (BigInt(units) * p.usd) / 10n ** d;
+  if (usd <= 0n) return null;
+  const parts = [fmtUsd(usd)];
+  let rough = p.rough;
+  const btc = P.by.BTC;
+  if (btc && coin !== "BTC") {
+    const sats = (usd * 100000000n) / btc.usd;
+    if (sats > 0n) parts.push(`${fmtScaled(sats)} BTC`);
+    rough = rough || btc.rough;
+  }
+  const mins = P.asOf ? Math.max(0, Math.round((Date.now() / 1000 - P.asOf) / 60)) : null;
+  const title = `An estimate from outside price services${mins == null ? "" : `, ${mins} min old`}${rough ? ". Only one service had a price for this coin, so it is rough" : ""}. Not used for any swap.`;
+  return { text: `${parts[0].startsWith("less") ? "" : "about "}${parts.join(" · ")}${rough ? " (rough)" : ""}`, title };
+}
+
+/** A small grey line with the value, or nothing. */
+function worthEl(units, coin) {
+  const w = worth(units, coin);
+  return w ? h("span", { class: "worth num", title: w.title }, w.text) : null;
+}
+
+function when(unix) {
+  const d = new Date(unix * 1000);
+  const secs = Math.round((unix * 1000 - Date.now()) / 1000);
+  const abs = Math.abs(secs);
+  const span = abs < 90 ? `${abs} seconds` : abs < 5400 ? `${Math.round(abs / 60)} minutes` : abs < 129600 ? `${Math.round(abs / 3600)} hours` : `${Math.round(abs / 86400)} days`;
+  return `${d.toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" })} (${secs >= 0 ? "in " + span : span + " ago"})`;
+}
+
+/** The badge for a swap: users see three states, not the internal step names (the status sentence says the rest). */
+/** One swap as a list entry that opens its progress page: the amounts, whether it is still going, and what it is waiting for. */
+function swapItem(s) {
+  return h("li", {},
+    h("a", { class: "swapitem", href: `#/swap/${s.swap_id}` },
+      h("span", { class: "swaphead" },
+        h("span", { class: "swappair" }, h("span", { class: "amt" }, `${fmtUnits(s.amount_a_units, s.coin_a)} `, coinLabel(s.coin_a)), h("span", { class: "arrows", "aria-label": "for" }, "⇄"), h("span", { class: "amt" }, `${fmtUnits(s.amount_b_units, s.coin_b)} `, coinLabel(s.coin_b))),
+        stateTag(s)),
+      h("span", { class: "swapstatus" }, s.role === "maker" ? "Someone took your offer. " : "You took an offer. ", s.status),
+    ));
+}
+
+function stateTag(info) {
+  if (!info.finished) return h("span", { class: "tag" }, "In progress");
+  return info.state === "completed" ? h("span", { class: "tag ok" }, "Completed") : h("span", { class: "tag warn" }, "Ended without a trade");
+}
+
+/** The stages of a swap as circles: a green tick when done, a blue ring for the one in progress, grey for those to come. */
+function stepList(steps) {
+  return h("ol", { class: "steps", "aria-label": "Swap steps" }, steps.map((st, i) => h("li", { class: `step ${st.state}`, "aria-current": st.state === "current" ? "step" : null },
+    h("span", { class: "dot", "aria-hidden": "true" }, st.state === "done" ? "✓" : String(i + 1)),
+    h("span", { class: "steptext" }, st.text, h("span", { class: "sr" }, st.state === "done" ? " (done)" : st.state === "current" ? " (now)" : " (next)"), confirmRow(st)),
+  )));
+}
+
+/** One small dot per confirmation, filled as they arrive, with the count beside it. Nothing until the lock is on the chain. */
+function confirmRow(st) {
+  if (st.confirmations == null || !st.required) return null;
+  const have = Math.min(st.confirmations, st.required);
+  const text = have >= st.required ? `${st.required} of ${st.required} confirmations` : st.confirmations === 0 ? "Waiting for the first confirmation" : `${have} of ${st.required} confirmations`;
+  return h("span", { class: "confs" },
+    st.required <= 24 ? h("span", { class: "cdots", "aria-hidden": "true" }, Array.from({ length: st.required }, (_, i) => h("span", { class: i < have ? "cdot on" : "cdot" }))) : null,
+    h("span", { class: "ctext" }, text));
+}
+
+/** One coin's lock on its chain: who puts it in, and how far its confirmations are. */
+function sideCard(sd, compact, reading) {
+  const mine = sd.locked_by === "you";
+  const who = mine ? "You lock" : "The other side locks";
+  const amount = h("div", { class: "side-amount" }, `${fmtUnits(sd.amount_units, sd.coin)} `, coinLabel(sd.coin));
+  let line, value = null, max = 1;
+  if (sd.state === "waiting") {
+    line = reading?.has(sd.coin)
+      ? `Not seen yet: dexd is still reading the ${sd.coin} blocks, so this may be out of date. It corrects itself when that is done.`
+      : mine ? "Not locked yet." : "Waiting for it to appear on the chain.";
+  } else if (sd.state === "spent") {
+    line = "Claimed or returned. This lock is finished.";
+  } else if (sd.required > 0 && sd.confirmations < sd.required) {
+    line = sd.confirmations === 0 ? "Locked. Waiting for the first confirmation." : `${sd.confirmations} of ${sd.required} confirmations.`;
+    value = sd.confirmations; max = sd.required;
+  } else {
+    line = sd.required > 0 ? `Locked and confirmed (${sd.confirmations} confirmations).` : "Locked.";
+    value = 1; max = 1;
+  }
+  return h("div", { class: "side" },
+    h("div", { class: "muted" }, who),
+    amount,
+    value === null || compact ? null : h("progress", { max, value, "aria-label": `${sd.coin} confirmations` }),
+    compact && value !== null ? null : h("p", { class: "muted" }, line),
+    sd.txid ? h("p", { class: "muted" }, "Transaction ", h("code", {}, `${sd.txid.slice(0, 10)}…${sd.txid.slice(-6)}`)) : null,
+  );
+}
+
+function errorBox(e) {
+  return h("div", { class: "alert bad", role: "alert" }, e.message, e.hint ? h("span", { class: "fix" }, e.hint) : null);
+}
+
+/** Runs `fn`, showing an error in `slot` (and disabling `button` meanwhile). */
+async function guarded(slot, button, fn) {
+  slot.replaceChildren();
+  if (button) button.disabled = true;
+  try {
+    return await fn();
+  } catch (e) {
+    slot.replaceChildren(errorBox(e instanceof RpcError ? e : new RpcError(0, String(e.message ?? e))));
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+function field(id, label, attrs = {}, hint) {
+  return h("div", {}, h("label", { for: id }, label, hint ? h("span", { class: "hint" }, " ", hint) : null), h("input", { id, name: id, ...attrs }));
+}
+
+// ---------------------------------------------------------------- timers and live updates (cleared on every page change)
+
+let timers = [];
+let socket = null;
+function every(ms, fn) {
+  timers.push(setInterval(fn, ms));
+}
+function stopAll() {
+  timers.forEach(clearInterval);
+  timers = [];
+  feed.handlers = feed.handlers.filter((x) => x.keep);
+  if (socket) {
+    socket.onclose = null;
+    socket.close();
+    socket = null;
+  }
+}
+
+// ---- feed events: ONE socket for the whole page, kept open while the page is, whatever view is showing.
+// dexd says which topics changed (wallet, coins, network, history, swaps, trades); a view that shows one of them asks again
+// for exactly that. Notices carry no data, so there is nothing to get out of step. Views still poll, slowly, so a
+// missing socket costs speed and nothing else; the first notice after (re)connecting names every topic.
+
+const feed = { socket: null, connected: false, handlers: [], delay: 1000, retry: null };
+
+/** Calls `fn` when any of `topics` changes. Cleared on every page change, unless `keep`. */
+function onChange(topics, fn, keep = false) {
+  feed.handlers.push({ topics, fn, keep });
+}
+
+function liveConnect() {
+  if (feed.socket || !token) return;
+  let s;
+  try {
+    s = new WebSocket(`${WS}://${location.host}`, ["dex.token." + token]);
+  } catch {
+    return liveRetry();
+  }
+  feed.socket = s;
+  s.onopen = () => s.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "events.subscribe", params: [] }));
+  s.onmessage = (m) => {
+    let n;
+    try {
+      n = JSON.parse(m.data).params?.result;
+    } catch {
+      return;
+    }
+    if (!n || !Array.isArray(n.topics)) return;
+    feed.connected = true;
+    feed.delay = 1000;
+    for (const x of feed.handlers.slice()) {
+      if (x.topics.some((t) => n.topics.includes(t))) {
+        try {
+          x.fn();
+        } catch {
+          /* one view failing must not stop the others */
+        }
+      }
+    }
+  };
+  s.onclose = () => {
+    feed.socket = null;
+    feed.connected = false;
+    liveRetry();
+  };
+  s.onerror = () => s.close();
+}
+
+function liveRetry() {
+  clearTimeout(feed.retry);
+  feed.retry = setTimeout(liveConnect, feed.delay);
+  feed.delay = Math.min(feed.delay * 2, 10000);
+}
+
+/** Runs `fn` one at a time; a call that arrives while it runs makes it run once more afterwards, so no change is missed. */
+function serial(fn) {
+  let busy = false;
+  let again = false;
+  return async function run() {
+    if (busy) {
+      again = true;
+      return;
+    }
+    busy = true;
+    try {
+      await fn();
+    } finally {
+      busy = false;
+      if (again) {
+        again = false;
+        run().catch(() => {});
+      }
+    }
+  };
+}
+
+/** Is it time to look again by the clock? After `ms` normally; only every 30 s as a safety net while the feed socket is up. */
+function due(lastMs, ms) {
+  return Date.now() - lastMs >= (feed.connected ? 30000 : ms);
+}
+
+/** Live news over a WebSocket. The page also polls, so a missing socket costs nothing but speed. */
+function listen(method, params, onNews) {
+  try {
+    socket = new WebSocket(`${WS}://${location.host}`, ["dex.token." + token]);
+    socket.onopen = () => socket.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }));
+    socket.onmessage = (m) => {
+      const n = JSON.parse(m.data).params?.result;
+      if (n) onNews(n);
+    };
+  } catch {
+    socket = null;
+  }
+}
+
+function watchSwaps(swapId, onInfo) {
+  listen("swaps.subscribe", swapId ? { swap_id: swapId } : {}, (n) => {
+    if (n.kind === "warning") say(n.message);
+    if (n.info) onInfo(n.info, n);
+  });
+}
+
+// ---------------------------------------------------------------- shared state
+
+const S = { wallet: null, coins: [], info: null, showingWords: false, prices: readPrices(null) };
+
+async function refresh() {
+  const [wallet, coins] = await Promise.all([rpc("wallet.status"), rpc("coins.list")]);
+  S.wallet = wallet;
+  S.coins = coins.filter((c) => c.enabled);
+  const firstTime = !S.info;
+  S.info = await rpc("node.info"); // also carries the clock check, so it is read each time
+  document.getElementById("ver").textContent = S.info.version || "";
+  S.prices = readPrices(await rpc("prices.get").catch(() => null));
+  if (firstTime) {
+    const net = document.getElementById("net");
+    if (S.info.network !== "mainnet") {
+      net.textContent = `${S.info.network} (test coins)`;
+      net.hidden = false;
+    }
+  }
+  drawHeader();
+}
+
+function drawHeader() {
+  const nav = document.getElementById("nav");
+  const state = document.getElementById("lockstate");
+  const ready = S.wallet?.exists && S.wallet?.unlocked;
+  nav.hidden = !S.wallet?.exists || S.showingWords;
+  const here = location.hash.split("/")[1] || "";
+  for (const a of nav.querySelectorAll("a")) {
+    const on = a.dataset.route === here || (here === "" && a.dataset.route === "swap");
+    if (on) a.setAttribute("aria-current", "page");
+    else a.removeAttribute("aria-current");
+  }
+  state.hidden = !S.wallet?.exists || S.showingWords;
+  state.replaceChildren();
+  if (ready) {
+    const lockButton = h("button", { class: "secondary", type: "button" }, "Lock wallet");
+    lockButton.addEventListener("click", async () => {
+      try {
+        await rpc("wallet.lock");
+        await refresh();
+        route();
+      } catch (e) {
+        say(e.message);
+        alert(`${e.message}\n\n${e.hint ?? ""}`);
+      }
+    });
+    state.append(h("span", { class: "tag ok" }, "Wallet unlocked"), lockButton);
+  } else {
+    state.append(h("span", { class: "tag warn" }, "Wallet locked"));
+  }
+}
+
+// ---------------------------------------------------------------- pages
+
+/** A warning at the top of every page when other computers say this computer's clock is wrong. */
+function clockBanner() {
+  const w = S.info?.clock_warning;
+  return w ? h("div", { class: "alert warn", role: "alert" }, "Clock problem. ", w) : null;
+}
+
+function page(title, ...content) {
+  document.title = `${title} · dexd`;
+  app.replaceChildren(clockBanner(), ...content.flat(Infinity).filter((c) => c != null && c !== false));
+  app.focus({ preventScroll: true });
+  window.scrollTo(0, 0);
+}
+
+function connectHelp(e) {
+  page(
+    "Connect",
+    h("h1", {}, "Open this page with dex-cli"),
+    h("p", { class: "lead" }, "dexd protects its interface with a secret token that changes every time it starts. The easiest way to get in is:"),
+    h("div", { class: "card" }, h("p", {}, h("code", {}, "dex-cli ui")), h("p", { class: "muted" }, "It opens this page with the token attached. Nothing is sent over the internet; dexd only listens on this computer.")),
+    e ? errorBox(e) : null,
+  );
+}
+
+// ---- pairing a phone
+
+/** A name to suggest for this device, from what the browser says it is. */
+function guessDeviceName() {
+  const ua = navigator.userAgent || "";
+  if (/iPhone/.test(ua)) return "iPhone";
+  if (/iPad/.test(ua)) return "iPad";
+  if (/Android/.test(ua)) return "Android phone";
+  return "My device";
+}
+
+/** Shown when the page was opened from a pairing link or QR code. */
+function viewPair() {
+  const error = h("div");
+  const name = h("input", { id: "pair-name", maxlength: "40", autocomplete: "off", value: guessDeviceName(), required: true });
+  const go = h("button", { type: "submit" }, "Pair this device");
+  const form = h(
+    "form",
+    { class: "card", autocomplete: "off" },
+    h("h2", {}, "Pair this device with dexd"),
+    h("p", { class: "muted" }, "This asks the computer that runs dexd to let this device in. You will have to approve it there. The device then stays signed in until you remove it with ", h("code", {}, "dex-cli unpair"), "."),
+    h("label", { for: "pair-name" }, "Name for this device"),
+    name,
+    error,
+    h("div", { class: "actions" }, go),
+  );
+  form.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const code = pairCode;
+    go.disabled = true;
+    error.replaceChildren(h("div", { class: "notice" }, "Waiting for you to approve this device on the computer… (about two minutes at most)"));
+    try {
+      const res = await fetch("/pair", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code, name: name.value.trim() }) });
+      const reply = await res.json();
+      if (!res.ok || !reply.token) throw new RpcError(res.status, reply.error || "dexd did not let this device in.", "Run dex-cli pair on the computer and scan the new code.");
+      localStorage.setItem("dexd.device", reply.token);
+      localStorage.setItem("dexd.role", reply.role || "");
+      sessionStorage.removeItem("dexd.token");
+      pairCode = null;
+      location.hash = "#/wallet";
+      route();
+    } catch (e) {
+      go.disabled = false;
+      error.replaceChildren(errorBox(e instanceof RpcError ? e : new RpcError(0, "Cannot reach dexd.", "Check that this device is on the same network as the computer, then scan again.")));
+    }
+  });
+  page("Pair", h("h1", {}, "Pair this device"), form);
+}
+
+/** A paired device cannot create a wallet: the words must never travel to a phone. */
+function viewNoWalletHere() {
+  page("Wallet", h("h1", {}, "No wallet yet"), h("div", { class: "alert warn" }, "Create or restore the wallet on the computer that runs dexd (a paired device cannot do that). Then reload this page."));
+}
+
+// ---- first run: create or restore
+
+function viewSetup() {
+  const createError = h("div");
+  const restoreError = h("div");
+  const create = h(
+    "form",
+    { class: "card", autocomplete: "off" },
+    h("h2", {}, "Create a new wallet"),
+    h("p", { class: "muted" }, "dexd makes a wallet for you. You will get recovery words: they are the only way to get your coins back if this computer is lost."),
+    field("new-pw", "Password", { type: "password", required: true, minlength: 8, autocomplete: "new-password" }, "(at least 8 characters)"),
+    field("new-pw2", "Repeat the password", { type: "password", required: true, autocomplete: "new-password" }),
+    h("label", { for: "words" }, "Recovery words"),
+    h("select", { id: "words" }, h("option", { value: "24" }, "24 words (recommended)"), h("option", { value: "12" }, "12 words")),
+    createError,
+    h("div", { class: "actions" }, h("button", { type: "submit" }, "Create wallet")),
+  );
+  create.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const pw = create.querySelector("#new-pw"), pw2 = create.querySelector("#new-pw2");
+    if (pw.value !== pw2.value) {
+      createError.replaceChildren(errorBox(new RpcError(0, "The two passwords are not the same.", "Type the same password twice.")));
+      return;
+    }
+    const made = await guarded(createError, create.querySelector("button"), () => rpc("wallet.create", { password: pw.value, word_count: Number(create.querySelector("#words").value) }));
+    pw.value = pw2.value = "";
+    if (made) {
+      await refresh();
+      viewWords(made.words);
+    }
+  });
+
+  const restore = h(
+    "form",
+    { class: "card", autocomplete: "off" },
+    h("h2", {}, "Restore a wallet"),
+    h("p", { class: "muted" }, "Type the 12 or 24 recovery words of a wallet you made before."),
+    h("label", { for: "restore-words" }, "Recovery words ", h("span", { class: "hint" }, "(separated by spaces)")),
+    h("textarea", { id: "restore-words", spellcheck: "false", autocomplete: "off", autocapitalize: "none", required: true }),
+    field("restore-pw", "New password for this computer", { type: "password", required: true, minlength: 8, autocomplete: "new-password" }),
+    restoreError,
+    h("div", { class: "actions" }, h("button", { type: "submit", class: "secondary" }, "Restore wallet")),
+  );
+  restore.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const words = restore.querySelector("#restore-words"), pw = restore.querySelector("#restore-pw");
+    const ok = await guarded(restoreError, restore.querySelector("button"), () => rpc("wallet.restore", { words: words.value.trim().toLowerCase().replace(/\s+/g, " "), password: pw.value }));
+    words.value = pw.value = "";
+    if (ok) {
+      await refresh();
+      location.hash = "#/wallet";
+      route();
+    }
+  });
+
+  page("Welcome", h("h1", {}, "Welcome to dexd"), h("p", { class: "lead" }, "Swap coins directly with other people, with no exchange in the middle. First you need a wallet."), h("div", { class: "grid" }, create, restore));
+}
+
+/** The recovery words, shown once. They are kept only in this closure, and dropped when the user moves on. */
+function viewWords(words) {
+  S.showingWords = true;
+  drawHeader();
+  const sure = h("input", { type: "checkbox", id: "wrote" });
+  const next = h("button", { type: "button", disabled: true }, "Continue");
+  sure.addEventListener("change", () => (next.disabled = !sure.checked));
+  next.addEventListener("click", () => {
+    words.length = 0;
+    S.showingWords = false;
+    drawHeader();
+    viewBackup();
+  });
+  page(
+    "Your recovery words",
+    h("h1", {}, "Write these words down"),
+    h("p", { class: "lead" }, "On paper, in this order. Anyone with these words can take your coins, and without them nobody can bring your coins back. dexd shows them only this once and cannot recover them."),
+    h("ol", { class: "words", "aria-label": "Recovery words" }, words.map((w) => h("li", {}, w))),
+    h("div", { class: "alert warn" }, "Do not take a photo or save them on this computer. Keep the paper somewhere safe."),
+    h("label", { for: "wrote", class: "check" }, sure, "I have written all the words down, in order."),
+    h("div", { class: "actions" }, next),
+  );
+}
+
+async function viewBackup(failure) {
+  const slot = h("div");
+  const form = h("form", { class: "card", autocomplete: "off" }, slot);
+  page("Check your backup", h("h1", {}, "Check your backup"), h("p", { class: "lead" }, "To be sure you wrote the words down correctly, type a few of them back from your paper."), form);
+  const challenge = await guarded(slot, null, () => rpc("wallet.backup_challenge"));
+  if (!challenge) return;
+  const boxes = challenge.positions.map((p) => h("input", { id: `bk-${p}`, required: true, spellcheck: "false", autocomplete: "off", autocapitalize: "none" }));
+  const error = h("div");
+  form.replaceChildren(
+    failure ? errorBox(failure) : null,
+    ...challenge.positions.map((p, i) => h("div", {}, h("label", { for: `bk-${p}` }, `Word number ${p}`), boxes[i])),
+    error,
+    h("div", { class: "actions" }, h("button", { type: "submit" }, "Check")),
+  );
+  boxes[0].focus();
+  form.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    let failed = null;
+    const ok = await guarded(error, form.querySelector("button"), async () => {
+      try {
+        return await rpc("wallet.confirm_backup", { words: boxes.map((b) => b.value.trim().toLowerCase()) });
+      } catch (e) {
+        failed = e;
+        throw e;
+      }
+    });
+    boxes.forEach((b) => (b.value = ""));
+    if (ok) {
+      await refresh();
+      say("Backup confirmed.");
+      location.hash = "#/wallet";
+      route();
+    } else if (failed?.code !== 0) {
+      // the server allows one attempt per challenge: ask for new words, keeping the message on screen
+      viewBackup(new RpcError(failed.code, failed.message, "You get new word numbers to try again. Check them carefully against your paper."));
+    }
+  });
+}
+
+// ---- unlock
+
+function viewUnlock() {
+  const error = h("div");
+  const form = h(
+    "form",
+    { class: "card", autocomplete: "off" },
+    field("pw", "Wallet password", { type: "password", required: true, autocomplete: "current-password" }),
+    h("label", { for: "auto" }, "Lock again after"),
+    h("select", { id: "auto" }, h("option", { value: "0" }, "I lock it myself"), h("option", { value: "1800" }, "30 minutes"), h("option", { value: "14400" }, "4 hours")),
+    error,
+    h("div", { class: "actions" }, h("button", { type: "submit" }, "Unlock")),
+  );
+  form.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const pw = form.querySelector("#pw");
+    const secs = Number(form.querySelector("#auto").value);
+    const ok = await guarded(error, form.querySelector("button"), () => rpc("wallet.unlock", secs ? { password: pw.value, timeout_secs: secs } : { password: pw.value }));
+    pw.value = "";
+    if (ok) {
+      await refresh();
+      route();
+    }
+  });
+  page("Unlock", h("h1", {}, "Unlock your wallet"), h("p", { class: "lead" }, "dexd needs the password to sign swaps and payments. The keys stay in memory only while the wallet is unlocked. Running swaps keep going while it is locked if their claim and refund were signed ahead."), form);
+  form.querySelector("#pw").focus();
+}
+
+function backupBanner() {
+  if (!S.wallet?.exists || S.wallet.backup_confirmed) return null;
+  return h("div", { class: "alert warn" }, "You have not confirmed your recovery words yet. Do it before you swap. ", h("a", { href: "#/backup" }, "Check my backup"));
+}
+
+// ---- swap
+
+function coinNames() {
+  return S.coins.map((c) => c.coin);
+}
+
+function viewSwap() {
+  const names = coinNames();
+  if (names.length < 2) {
+    page("Swap", h("h1", {}, "Swap"), h("div", { class: "alert warn" }, "dexd follows fewer than two coins, so there is nothing to swap. Enable more in dexd.toml ([coins] enabled)."));
+    return;
+  }
+  const st = { fixed: "give", seq: 0, quote: null };
+  const coinSelect = (id, value) => h("select", { id, "aria-label": id === "give-coin" ? "Coin you give" : "Coin you get" }, names.map((n) => h("option", { value: n, selected: n === value }, n)));
+  const giveAmt = h("input", { id: "give-amt", inputmode: "decimal", autocomplete: "off", placeholder: "0.0" });
+  const getAmt = h("input", { id: "get-amt", inputmode: "decimal", autocomplete: "off", placeholder: "0.0" });
+  const giveCoin = coinSelect("give-coin", names[0]);
+  const getCoin = coinSelect("get-coin", names[1]);
+  // a badge beside each coin choice (a native list cannot show pictures), kept in step with the choice
+  const badge = (sel) => {
+    const slot = h("span", { class: "coinpick" }, coinIcon(sel.value, 28));
+    sel.addEventListener("change", () => slot.replaceChildren(coinIcon(sel.value, 28)));
+    return slot;
+  };
+  const giveBadge = badge(giveCoin), getBadge = badge(getCoin);
+  const out = h("div", { "aria-live": "polite" });
+  const errorSlot = h("div");
+  const startButton = h("button", { type: "button", disabled: true }, "Start swap");
+  let debounce, countdown;
+
+  const amountOk = (v) => /^\d*\.?\d+$|^\d+\.?$/.test(v.trim()) && Number(v) > 0;
+
+  async function quote() {
+    clearInterval(countdown);
+    const mine = ++st.seq;
+    const typed = st.fixed === "give" ? giveAmt.value : getAmt.value;
+    st.quote = null;
+    startButton.disabled = true;
+    errorSlot.replaceChildren();
+    if (giveCoin.value === getCoin.value) {
+      out.replaceChildren(h("div", { class: "alert warn" }, "Choose two different coins."));
+      return;
+    }
+    if (!amountOk(typed)) {
+      out.replaceChildren();
+      return;
+    }
+    const give = st.fixed === "give" ? `${giveAmt.value.trim()} ${giveCoin.value}` : giveCoin.value;
+    const get = st.fixed === "get" ? `${getAmt.value.trim()} ${getCoin.value}` : getCoin.value;
+    out.replaceChildren(h("p", { class: "muted" }, "Looking for the best price…"));
+    let q;
+    try {
+      q = await rpc("swap.quote", { give, get });
+    } catch (e) {
+      if (mine === st.seq) {
+        out.replaceChildren();
+        errorSlot.replaceChildren(errorBox(e), e.code === 1305 ? offerInstead() : null);
+      }
+      return;
+    }
+    if (mine !== st.seq) return; // the form changed while we waited
+    st.quote = q;
+    // the side the user did not type shows the answer
+    const number = (t) => t.split(" ")[0];
+    if (st.fixed === "give") getAmt.value = number(q.get);
+    else giveAmt.value = number(q.give);
+    startButton.disabled = !S.wallet?.unlocked;
+    let left = Math.max(0, q.expires_at - Math.floor(Date.now() / 1000));
+    const timer = h("span", { class: "muted" });
+    const tick = () => {
+      timer.textContent = left > 0 ? `This price is held for ${left} seconds.` : "Updating the price…";
+      if (left <= 0) {
+        clearInterval(countdown);
+        quote();
+      }
+      left -= 1;
+    };
+    countdown = setInterval(tick, 1000);
+    tick();
+    out.replaceChildren(quoteCard(q, timer));
+  }
+
+  /** When nobody is offering the swap: say both amounts and publish them as an offer others can take. */
+  function offerInstead() {
+    const g = giveCoin.value, r = getCoin.value;
+    const gi = h("input", { id: "oi-give", inputmode: "decimal", autocomplete: "off", placeholder: "0.0", value: st.fixed === "give" ? giveAmt.value.trim() : "" });
+    const ri = h("input", { id: "oi-get", inputmode: "decimal", autocomplete: "off", placeholder: "0.0", value: st.fixed === "get" ? getAmt.value.trim() : "" });
+    const note = h("div");
+    const go = h("button", { type: "button" }, "Continue to make this offer");
+    go.addEventListener("click", () => {
+      const x = toScaled(gi.value), y = toScaled(ri.value);
+      if (!x || !y || x === 0n || y === 0n) {
+        note.replaceChildren(h("div", { class: "alert warn" }, "Fill in both amounts as plain numbers, such as 10 and 250."));
+        return;
+      }
+      // pairs are in alphabetical order: the first coin is the one the price is "for each" of
+      const [first] = [g, r].sort();
+      const iSell = first === g;
+      const baseAmt = iSell ? x : y, quoteAmt = iSell ? y : x;
+      const price = (quoteAmt * 100000000n) / baseAmt;
+      if (price === 0n) {
+        note.replaceChildren(h("div", { class: "alert warn" }, "Those amounts make a price too small to write down. Try other amounts."));
+        return;
+      }
+      sessionStorage.setItem("dexd.offerdraft", JSON.stringify({ pair: [g, r].sort().join("-"), side: iSell ? "sell" : "buy", amount: fmtScaled(baseAmt), price: fmtScaled(price) }));
+      location.hash = "#/offers";
+    });
+    return h("div", { class: "card" },
+      h("h2", {}, "Make an offer instead"),
+      h("p", { class: "muted" }, "Nobody is offering this swap right now. Say what you want to give and get, and dexd will show it as your offer. The next screen lets you check it before it is published, and someone can take it while your dexd is running."),
+      h("div", { class: "row" },
+        h("div", {}, h("label", { for: "oi-give" }, `I give (${g})`), gi),
+        h("div", {}, h("label", { for: "oi-get" }, `I get (${r})`), ri)),
+      note,
+      h("div", { class: "actions" }, go));
+  }
+
+  function quoteCard(q, timer) {
+    const [base, quoteCoin] = q.pair.split("-");
+    return h(
+      "div",
+      { class: "card" },
+      h("h2", {}, "Your swap"),
+      h("dl", { class: "kv" },
+        h("dt", {}, "You give"), h("dd", { class: "num" }, groupText(q.give)),
+        h("dt", {}, "You get"), h("dd", { class: "num" }, h("strong", {}, groupText(q.get))),
+        h("dt", {}, "Price"), h("dd", { class: "num" }, groupText(`${q.price} ${quoteCoin} per ${base}`)),
+        h("dt", {}, "Network fees"), h("dd", {}, q.fees.map((f) => f.text).join(" and "), h("span", { class: "muted" }, " (estimates)")),
+        h("dt", {}, "Takes about"), h("dd", {}, `${Math.max(1, Math.round(q.estimated_duration_secs / 60))} minutes`),
+        h("dt", {}, "Orders used"), h("dd", {}, String(q.fills.length)),
+      ),
+      q.warnings.map((w) => h("div", { class: "alert warn" }, w)),
+      h("div", { class: "notice" }, "dexd must stay running until the swap is done. If something goes wrong, your coins come back to you automatically."),
+      timer,
+    );
+  }
+
+  function typed(side) {
+    return () => {
+      st.fixed = side;
+      (side === "give" ? getAmt : giveAmt).value = "";
+      clearTimeout(debounce);
+      debounce = setTimeout(quote, 600);
+    };
+  }
+  giveAmt.addEventListener("input", typed("give"));
+  getAmt.addEventListener("input", typed("get"));
+  for (const sel of [giveCoin, getCoin]) sel.addEventListener("change", () => { clearTimeout(debounce); quote(); });
+
+  const flip = h("button", { type: "button", class: "secondary", "aria-label": "Swap the two coins around" }, "⇄");
+  flip.addEventListener("click", () => {
+    [giveCoin.value, getCoin.value] = [getCoin.value, giveCoin.value];
+    [giveAmt.value, getAmt.value] = [getAmt.value, giveAmt.value];
+    giveBadge.replaceChildren(coinIcon(giveCoin.value, 28));
+    getBadge.replaceChildren(coinIcon(getCoin.value, 28));
+    st.fixed = st.fixed === "give" ? "get" : "give";
+    quote();
+  });
+
+  startButton.addEventListener("click", async () => {
+    if (!st.quote) return;
+    clearInterval(countdown);
+    const started = await guarded(errorSlot, startButton, () => rpc("swap.start", { quote_id: st.quote.quote_id }));
+    if (!started) {
+      quote();
+      return;
+    }
+    say("Swap started.");
+    sessionStorage.setItem("dexd.notes", JSON.stringify(started.warnings));
+    location.hash = started.swaps.length === 1 ? `#/swap/${started.swaps[0].swap_id}` : "#/history";
+  });
+
+  const locked = S.wallet?.unlocked ? null : h("div", { class: "alert warn" }, "Unlock your wallet to start a swap. You can look at prices without it.");
+  page(
+    "Swap",
+    h("h1", {}, "Swap"),
+    h("p", { class: "lead" }, "Type what you want to give or what you want to get. dexd finds the best price from other people's offers."),
+    backupBanner(),
+    locked,
+    h("div", { class: "card" },
+      h("div", { class: "row" },
+        h("div", {}, h("label", { for: "give-amt" }, "I give"), giveAmt),
+        h("div", { class: "fixed" }, h("label", { for: "give-coin" }, "Coin"), h("div", { class: "pick" }, giveBadge, giveCoin)),
+        h("div", { class: "swapicon" }, flip),
+        h("div", {}, h("label", { for: "get-amt" }, "I get"), getAmt),
+        h("div", { class: "fixed" }, h("label", { for: "get-coin" }, "Coin"), h("div", { class: "pick" }, getBadge, getCoin)),
+      ),
+    ),
+    errorSlot,
+    out,
+    h("div", { class: "actions" }, startButton),
+  );
+  giveAmt.focus();
+}
+
+// ---- one swap's progress
+
+async function viewProgress(id) {
+  const box = h("div");
+  const errorSlot = h("div");
+  const events = h("details", {}, h("summary", {}, "Step by step"), h("ol", { id: "ev" }));
+  page("Swap", h("h1", {}, "Your swap"), backupBanner(), errorSlot, box, events);
+  const notes = JSON.parse(sessionStorage.getItem("dexd.notes") || "[]");
+  sessionStorage.removeItem("dexd.notes");
+  let last = "";
+  let reading = new Set(); // coins whose wallet is still reading blocks (after a start or a restore), so what it shows may lag
+  function draw(info) {
+    const sig = info.status + info.progress_percent + info.state + (info.user_action ?? "");
+    if (sig !== last) {
+      if (last) say(info.status);
+      last = sig;
+    }
+    box.replaceChildren(
+      ...notes.map((n) => h("div", { class: "alert warn" }, n)),
+      h("div", { class: "card" },
+        h("div", { class: "coin" }, h("span", { class: "name" }, `${fmtUnits(info.amount_a_units, info.coin_a)} `, coinLabel(info.coin_a), " ⇄ ", `${fmtUnits(info.amount_b_units, info.coin_b)} `, coinLabel(info.coin_b)), stateTag(info)),
+        h("p", { class: "status-line" }, info.status),
+        info.steps?.length ? stepList(info.steps) : h("progress", { max: 100, value: info.progress_percent, "aria-label": "Progress" }),
+        h("p", { class: "muted" }, info.steps?.length ? `You are the ${info.role === "taker" ? "one who asked for the swap" : "one who made the offer"}.` : `${info.progress_percent}% · you are the ${info.role === "taker" ? "one who asked for the swap" : "one who made the offer"}`),
+        info.sides?.length ? h("div", { class: "sides" }, info.sides.map((sd) => sideCard(sd, Boolean(info.steps?.length), reading))) : null,
+        info.user_action ? h("div", { class: "alert warn", role: "alert" }, info.user_action) : null,
+        info.deadline && !info.finished ? h("div", { class: "notice" }, `Keep dexd running until ${when(info.deadline)} so it can finish the swap or give you your coins back.`) : null,
+        info.finished && info.state === "completed" ? h("div", { class: "alert ok" }, "Done. The coins you got are in your wallet.") : null,
+        info.finished && info.state !== "completed" ? h("div", { class: "alert warn" }, info.reason ?? "The swap ended without a trade. Nothing is lost.") : null,
+        info.reason && !info.finished ? h("p", { class: "muted" }, info.reason) : null,
+        h("p", { class: "muted" }, "Swap number ", h("code", {}, info.swap_id.slice(0, 16))),
+      ),
+    );
+  }
+  async function poll() {
+    try {
+      reading = await rpc("wallet.balance").then((bs) => new Set(bs.filter((x) => x.scanning).map((x) => x.coin))).catch(() => new Set());
+      draw(await rpc("swap.status", { swap_id: id }));
+      const ev = await rpc("swaps.events", { swap_id: id });
+      document.getElementById("ev")?.replaceChildren(...ev.events.map((e) => h("li", {}, e.entry)));
+    } catch (e) {
+      errorSlot.replaceChildren(errorBox(e));
+    }
+  }
+  await poll();
+  every(5000, poll);
+  watchSwaps(id, (info) => draw(info));
+}
+
+// ---- wallet
+
+async function viewWallet() {
+  const slot = h("div", { class: "grid" });
+  const errorSlot = h("div");
+  page("Wallet", h("h1", {}, "Wallet"), h("p", { class: "lead" }, "Your coins. They stay on this computer, under your control."), backupBanner(), errorSlot, slot);
+  const cards = new Map(); // coin -> {el, update}: a refresh changes the numbers only, never what the user is typing or reading
+  let lastDraw = 0;
+  let quick = false; // without the live socket: look every 2 s while a coin is syncing or the wallet is being read, else every 10 s
+  const draw = serial(async () => {
+    try {
+      await drawOnce();
+    } finally {
+      lastDraw = Date.now();
+    }
+  });
+  async function drawOnce() {
+    const [balances, coins] = await Promise.all([rpc("wallet.balance"), rpc("coins.list")]);
+    quick = balances.some((b) => b.scanning) || coins.some((c) => !c.synced);
+    const sync = Object.fromEntries(coins.map((c) => [c.coin, c]));
+    for (const b of balances) {
+      if (!cards.has(b.coin)) {
+        const card = coinCard(b.coin, () => draw().catch(() => {}));
+        cards.set(b.coin, card);
+        slot.append(card.el);
+      }
+      cards.get(b.coin).update(b, sync[b.coin]);
+    }
+    errorSlot.replaceChildren();
+  }
+  try {
+    await draw();
+  } catch (e) {
+    errorSlot.replaceChildren(errorBox(e));
+  }
+  onChange(["wallet", "coins"], () => draw().catch((e) => errorSlot.replaceChildren(errorBox(e))));
+  every(2000, () => {
+    if ((!feed.connected && quick) || due(lastDraw, 10000)) draw().catch((e) => errorSlot.replaceChildren(errorBox(e)));
+  });
+}
+
+function coinCard(coin, redraw) {
+  const head = h("div", { class: "coin" });
+  const numbers = h("div");
+  const area = h("div"); // the address or the send form: never rebuilt by a refresh
+  const receive = h("button", { type: "button", class: "secondary" }, "Receive");
+  receive.addEventListener("click", async () => {
+    const a = await guarded(area, receive, () => rpc("wallet.new_address", { coin }));
+    if (!a) return;
+    const copy = h("button", { type: "button", class: "secondary" }, "Copy");
+    const addr = h("div", { class: "addr", id: `addr-${coin}` }, a.address);
+    copy.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(a.address);
+        say("Address copied.");
+        copy.textContent = "Copied";
+      } catch {
+        const range = document.createRange();
+        range.selectNodeContents(addr);
+        getSelection().removeAllRanges();
+        getSelection().addRange(range);
+        copy.textContent = "Press Ctrl+C";
+      }
+    });
+    const qr = a.qr ? h("div", { class: "addr-qr" }, qrSvg(a.qr, `QR code for the ${coin} address`, 200)) : null;
+    area.replaceChildren(h("p", { class: "muted" }, `Send only ${coin} to this address:`), ...(qr ? [qr] : []), addr, h("div", { class: "actions" }, copy));
+  });
+  const send = h("button", { type: "button", class: "secondary" }, "Send");
+  send.addEventListener("click", () => area.replaceChildren(sendForm(coin, redraw)));
+  const el = h("section", { class: "card", "aria-label": coin }, head, numbers, h("div", { class: "actions" }, receive, send), area);
+  let lastBadge = null;
+  function update(b, status) {
+    const extra = [];
+    if (b.unconfirmed_units > 0) extra.push(`${b.unconfirmed} waiting for confirmations`);
+    if (b.immature_units > 0) extra.push(`${b.immature} not spendable yet`);
+    if (b.locked_in_swaps && !/^0(\.0+)?$/.test(b.locked_in_swaps)) extra.push(`${b.locked_in_swaps} locked in swaps`);
+    const state = coinState(status, b);
+    // no payments while the wallet is still being read: the balance is incomplete (dexd refuses them too)
+    send.disabled = !!b.scanning;
+    send.title = b.scanning ? "Sending is switched off while dexd is still reading your wallet. It comes back by itself." : "";
+    // the pill is only replaced when it says something different: a redraw with the same words must not blink or replay
+    // the little pop; the pop is for the moment a coin turns from busy to done
+    const key = `${state.ok}|${state.text}`;
+    if (key !== lastBadge) {
+      head.replaceChildren(h("span", { class: "name" }, coinLabel(coin)), stateBadge(state, state.ok && lastBadge !== null && lastBadge.startsWith("false")));
+      lastBadge = key;
+    }
+    numbers.replaceChildren(
+      h("div", { class: "big num" }, groupText(b.confirmed)),
+      worthEl(b.confirmed_units, coin),
+      h("div", { class: "muted" }, state.ok ? "ready to use" : "found so far"),
+      extra.map((t) => h("div", { class: "muted num" }, groupText(t))),
+      // while the wallet is being read the pill says so (with a hover note that the balance may be incomplete)
+      b.warnings.filter((w) => !(b.scanning && w.startsWith("Still reading blocks"))).map((w) => h("div", { class: "alert warn" }, w)),
+    );
+  }
+  return { el, update };
+}
+
+/** How far the wallet scan (whole blocks, looking for the wallet's coins) has come. Separate from the header sync. */
+function scanProgress(b) {
+  const total = Math.max(0, b.verified_height + 1 - b.scan_from);
+  const done = b.scanned_height == null ? 0 : Math.min(total, Math.max(0, b.scanned_height + 1 - b.scan_from));
+  return { done, total, percent: total < 1 ? 0 : Math.floor((done * 100) / total) };
+}
+
+/** The one word-or-two state of a coin: "up to date" only when the headers are current AND the wallet has been read. */
+function coinState(status, balance) {
+  if (status && !status.synced) return { text: `${status.state === "syncing" ? "syncing" : status.state} ${Math.round(status.progress * 100)}%`, ok: false, fraction: status.progress };
+  if (balance && balance.scanning) return { text: `reading blocks ${scanProgress(balance).percent}%`, ok: false, fraction: scanProgress(balance).percent / 100, note: `Read ${scanProgress(balance).done.toLocaleString("en-US")} of ${scanProgress(balance).total.toLocaleString("en-US")} blocks. The balance may be incomplete until the wallet has been read.` };
+  return { text: "up to date", ok: true, fraction: 1 };
+}
+
+/** A small progress ring: amber and filling while something is syncing (turning slowly while there is nothing to measure yet),
+ *  green, full, with a tick once it is done. Decoration only: the words next to it say the same. */
+function ring(fraction, done, pop = false) {
+  const NS = "http://www.w3.org/2000/svg";
+  const mk = (tag, attrs) => {
+    const e = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, String(v));
+    return e;
+  };
+  const r = 7;
+  const circumference = 2 * Math.PI * r;
+  const f = Math.max(0, Math.min(1, Number.isFinite(fraction) ? fraction : 0));
+  const svg = mk("svg", { viewBox: "0 0 20 20", width: 16, height: 16, "aria-hidden": "true", focusable: "false", class: done ? (pop ? "ring done pop" : "ring done") : f > 0 ? "ring busy" : "ring busy wait" });
+  svg.append(mk("circle", { class: "ring-track", cx: 10, cy: 10, r, fill: "none", "stroke-width": 3 }));
+  if (done) {
+    svg.append(mk("circle", { class: "ring-arc", cx: 10, cy: 10, r, fill: "none", "stroke-width": 3 }));
+    svg.append(mk("path", { class: "ring-tick", d: "M6.5 10.3 L9 12.8 L13.6 7.6", fill: "none", "stroke-width": 2 }));
+  } else {
+    const shown = f > 0 ? f : 0.25; // nothing to measure yet: a quarter arc that turns
+    svg.append(mk("circle", { class: "ring-arc", cx: 10, cy: 10, r, fill: "none", "stroke-width": 3, "stroke-dasharray": `${(circumference * shown).toFixed(2)} ${circumference.toFixed(2)}`, transform: "rotate(-90 10 10)" }));
+  }
+  return svg;
+}
+
+/** The coin's state as a pill: ring and words. */
+function stateBadge(state, pop = false) {
+  return h("span", { class: `tag ${state.ok ? "ok" : "warn"} withring`, title: state.note }, ring(state.fraction, state.ok, pop), state.text);
+}
+
+function sendForm(coin, redraw) {
+  const error = h("div");
+  const result = h("div");
+  const form = h(
+    "form",
+    { autocomplete: "off" },
+    h("h2", {}, `Send ${coin}`),
+    field(`to-${coin}`, "To address", { required: true, spellcheck: "false", autocomplete: "off" }),
+    field(`amt-${coin}`, "Amount", { required: true, inputmode: "decimal", autocomplete: "off" }),
+    isDevice ? field(`pw-${coin}`, "Wallet password", { type: "password", required: true, autocomplete: "current-password" }, "(needed to send from a paired device)") : null,
+    error,
+    h("div", { class: "actions" }, h("button", { type: "submit" }, "Check")),
+    result,
+  );
+  form.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const params = { coin, address: form.querySelector(`#to-${coin}`).value.trim(), amount: form.querySelector(`#amt-${coin}`).value.trim() };
+    result.replaceChildren();
+    const preview = await guarded(error, form.querySelector("button"), () => rpc("wallet.send", { ...params, dry_run: true }));
+    if (!preview) return;
+    const confirm = h("button", { type: "button" }, "Send it");
+    confirm.addEventListener("click", async () => {
+      const pw = isDevice ? form.querySelector(`#pw-${coin}`) : null;
+      const sent = await guarded(error, confirm, () => rpc("wallet.send", { ...params, dry_run: false, ...(pw ? { password: pw.value } : {}) }));
+      if (pw) pw.value = "";
+      if (sent) {
+        result.replaceChildren(h("div", { class: "alert ok" }, sent.summary, h("span", { class: "fix" }, `Transaction ${sent.txid}`)));
+        say("Sent.");
+        redraw();
+      }
+    });
+    result.replaceChildren(h("div", { class: "notice" }, preview.summary, preview.warnings.map((w) => h("span", { class: "fix" }, w))), h("div", { class: "actions" }, confirm));
+  });
+  return form;
+}
+
+// ---- history and settings
+
+async function viewHistory() {
+  const slot = h("div");
+  const slotNet = h("section", { class: "nettrades" });
+  page("History", h("h1", {}, "History"), h("p", { class: "lead" }, "Every swap you have made or started, newest first."), slot, slotNet);
+  let lastDraw = Date.now();
+  async function draw() {
+    lastDraw = Date.now();
+    const list = await rpc("swaps.list");
+    if (!list.length) {
+      slot.replaceChildren(h("div", { class: "card muted" }, "No swaps yet."));
+      return;
+    }
+    slot.replaceChildren(
+      h("ul", { class: "swaplist" }, list.map((s) => swapItem(s))),
+    );
+  }
+  try {
+    await draw();
+  } catch (e) {
+    slot.replaceChildren(errorBox(e));
+  }
+  const redraw = serial(draw);
+  onChange(["swaps", "history"], () => redraw().catch(() => {}));
+  every(2000, () => { if (due(lastDraw, 8000)) redraw().catch(() => {}); });
+  networkTrades(slotNet);
+}
+
+/** "5 minutes ago" style text for a unix time. */
+function agoText(t) {
+  const s = Math.max(0, Math.floor(Date.now() / 1000 - t));
+  if (s < 90) return "just now";
+  if (s < 5400) return `${Math.round(s / 60)} minutes ago`;
+  if (s < 129600) return `${Math.round(s / 3600)} hours ago`;
+  return `${Math.round(s / 86400)} days ago`;
+}
+
+/**
+ * Swaps that finished on the network. dexd checked each one against both blockchains itself: the pair, amounts and time
+ * are read from the chains, never taken from whoever announced it. The same list a front end gets from `trades.recent`.
+ */
+function networkTrades(box) {
+  const list = h("div");
+  const note = h("div");
+  const announce = h("input", { type: "checkbox", id: "announce" });
+  const label = h("label", { for: "announce", class: "check" }, " Let others see my finished swaps in this list");
+  const error = h("div");
+  box.replaceChildren(
+    h("h2", {}, "Recent swaps on the network"),
+    h("p", { class: "muted" }, "Swaps other people completed. Each one was checked on both blockchains by this computer, so it really happened. Only the coins, the amounts and the time are shown."),
+    list, error, h("div", { class: "announcerow" }, announce, label), note);
+  let lastDraw = 0;
+  async function draw() {
+    lastDraw = Date.now();
+    const v = await rpc("trades.recent", { limit: 30 });
+    announce.checked = v.announcing;
+    if (!v.trades.length) {
+      list.replaceChildren(h("div", { class: "card muted" }, "None seen yet. When anyone's swap finishes and this computer has checked it, it appears here. This can take a few minutes after a swap."));
+      return;
+    }
+    list.replaceChildren(h("ul", { class: "swaplist" }, v.trades.map((t) => h("li", { class: "card" },
+      h("span", { class: "swaphead" },
+        h("span", { class: "swappair" }, h("span", { class: "amt" }, `${t.base_amount} `, coinLabel(t.base)), h("span", { class: "arrows", "aria-label": "for" }, "⇄"), h("span", { class: "amt" }, `${t.quote_amount} `, coinLabel(t.quote))),
+        h("span", { class: "muted", title: new Date(t.time * 1000).toLocaleString() }, agoText(t.time))),
+      h("span", { class: "muted" }, "Checked on both blockchains"),
+      worthEl(toScaled(t.base_amount) ?? 0n, t.base)))));
+  }
+  const redraw = serial(draw);
+  redraw().catch((e) => list.replaceChildren(errorBox(e)));
+  onChange(["trades"], () => redraw().catch(() => {}));
+  every(30000, () => { if (due(lastDraw, 25000)) redraw().catch(() => {}); });
+  announce.addEventListener("change", async () => {
+    const want = announce.checked;
+    const ok = await guarded(error, announce, () => rpc("trades.announce", { enabled: want }));
+    if (!ok) announce.checked = !want;
+    else say(want ? "Your finished swaps will be shown to others." : "Your finished swaps are no longer announced.");
+  });
+}
+
+/** A QR code drawn as an SVG from the rows dexd sends ("1" dark, "0" light). */
+function qrSvg(rows, label = "QR code with the pairing link", px = 240) {
+  const ns = "http://www.w3.org/2000/svg";
+  const q = 2, n = rows.length, size = n + 2 * q;
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", `0 0 ${size} ${size}`);
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", label);
+  svg.setAttribute("shape-rendering", "crispEdges");
+  svg.setAttribute("width", String(px));
+  svg.setAttribute("height", String(px));
+  const bg = document.createElementNS(ns, "rect");
+  for (const [k, v] of Object.entries({ width: size, height: size, fill: "#fff" })) bg.setAttribute(k, v);
+  svg.append(bg);
+  const path = document.createElementNS(ns, "path");
+  let d = "";
+  rows.forEach((row, y) => { for (let x = 0; x < row.length; x++) if (row[x] === "1") d += `M${x + q} ${y + q}h1v1h-1z`; });
+  path.setAttribute("d", d);
+  path.setAttribute("fill", "#000");
+  svg.append(path);
+  return svg;
+}
+
+/** Settings on the computer: pair a phone (QR code, then approve here) and list or remove paired devices. */
+function devicesCard() {
+  const box = h("div");
+  const list = h("div");
+  const error = h("div");
+  let timer = null;
+  const stop = () => { clearInterval(timer); timer = null; };
+  const role = h("select", { id: "pair-role" }, h("option", { value: "full" }, "Full control (can send coins, with the password)"), h("option", { value: "view" }, "View only"));
+  const start = h("button", { type: "button" }, "Pair a phone");
+
+  async function drawList() {
+    let devices;
+    try { devices = await rpc("devices.list"); } catch { return; }
+    list.replaceChildren(devices.length === 0 ? h("p", { class: "muted" }, "No devices are paired.") : h("table", {},
+      h("thead", {}, h("tr", {}, ["Name", "Role", "Last seen", ""].map((t) => h("th", { scope: "col" }, t)))),
+      h("tbody", {}, devices.map((d) => {
+        const rm = h("button", { type: "button", class: "danger" }, "Remove");
+        rm.addEventListener("click", async () => { rm.disabled = true; await guarded(error, rm, () => rpc("devices.revoke", { id: d.id })); drawList(); });
+        return h("tr", {}, h("td", {}, d.name), h("td", {}, d.role), h("td", {}, d.last_seen ? new Date(d.last_seen * 1000).toLocaleString() : "never"), h("td", {}, rm));
+      }))));
+  }
+
+  start.addEventListener("click", async () => {
+    stop();
+    const offer = await guarded(error, start, () => rpc("pair.start", { role: role.value }));
+    if (!offer) return;
+    if (!offer.qr) {
+      box.replaceChildren(h("div", { class: "alert warn" }, "Phones cannot reach dexd yet.", h("span", { class: "fix" }, "Add this to dexd.toml, then restart dexd: [remote] with enabled = true.")));
+      return;
+    }
+    const answer = h("div");
+    const cancel = h("button", { type: "button", class: "secondary" }, "Cancel");
+    cancel.addEventListener("click", () => { stop(); box.replaceChildren(); });
+    const deadline = Date.now() + offer.expires_in_secs * 1000;
+    box.replaceChildren(h("div", { class: "notice" },
+      h("p", {}, "Scan this with the phone's camera. The phone will warn that the certificate is not known: that is expected, dexd made it itself. The code works once and for two minutes."),
+      h("div", {}, qrSvg(offer.qr)),
+      h("p", { class: "muted" }, "Or open this address on the phone: ", h("code", {}, offer.url)),
+      h("p", { class: "muted" }, "Certificate fingerprint (SHA-256): ", h("code", {}, offer.fingerprint)),
+      answer, h("div", { class: "actions" }, cancel)));
+    say("Pairing code ready. Waiting for the phone.");
+    timer = setInterval(async () => {
+      if (Date.now() > deadline) { stop(); box.replaceChildren(h("div", { class: "alert warn" }, "The code ran out. Press Pair a phone for a new one.")); return; }
+      let pending;
+      try { pending = await rpc("pair.pending"); } catch { return; }
+      if (!pending.length) return;
+      stop();
+      const p = pending[0];
+      const yes = h("button", { type: "button" }, "Yes, pair it");
+      const no = h("button", { type: "button", class: "danger" }, "No");
+      yes.addEventListener("click", async () => { const ok = await guarded(error, yes, () => rpc("pair.approve", { id: p.id })); if (ok) { box.replaceChildren(h("div", { class: "alert ok" }, `${ok.name} is paired.`)); say("Device paired."); drawList(); } });
+      no.addEventListener("click", async () => { await guarded(error, no, () => rpc("pair.reject", { id: p.id })); box.replaceChildren(); });
+      box.replaceChildren(h("div", { class: "alert warn" }, `A device called "${p.name}" asks to be paired with the role "${p.role}". Is that your phone?`, h("div", { class: "actions" }, yes, no)));
+      say("A device asks to be paired. Check the name, then approve.");
+    }, 1500);
+  });
+  // stop polling when the page is left
+  addEventListener("hashchange", stop, { once: true });
+  drawList();
+  return h("div", { class: "card" }, h("h2", {}, "Paired devices"),
+    h("p", { class: "muted" }, "Control dexd from your phone while it is on the same network. Needs [remote] enabled in dexd.toml."),
+    h("label", { for: "pair-role" }, "What the device may do"), role,
+    h("div", { class: "actions" }, start), error, box, list);
+}
+
+/** Shown in Settings on a paired device: what it is, and a way to drop its login. */
+function deviceCard() {
+  const role = localStorage.getItem("dexd.role") || "";
+  const forget = h("button", { type: "button", class: "danger" }, "Forget this device");
+  forget.addEventListener("click", () => {
+    localStorage.removeItem("dexd.device");
+    localStorage.removeItem("dexd.role");
+    token = null;
+    location.reload();
+  });
+  return h("div", { class: "card" }, h("h2", {}, "This device"),
+    h("p", {}, role ? `Paired with dexd with the role "${role}".` : "Paired with dexd."),
+    h("p", { class: "muted" }, "Forgetting deletes the login from this device only. To remove the device for good, run ", h("code", {}, "dex-cli devices"), " and ", h("code", {}, "dex-cli unpair <id>"), " on the computer."),
+    h("div", { class: "actions" }, forget));
+}
+
+/** Settings: switch the outside price services on or off. Off by default, because they see this computer's address. */
+function pricesCard() {
+  if (localStorage.getItem("dexd.role") === "view") return null; // a view-only device cannot change settings
+  const box = h("input", { type: "checkbox", id: "prices-on" });
+  const status = h("p", { class: "muted" });
+  const error = h("div");
+  let poll = null;
+  const stop = () => { clearInterval(poll); poll = null; };
+  function show() {
+    box.checked = S.prices.enabled;
+    status.textContent = !S.prices.enabled ? "Off: no values are shown, and dexd talks to no price service."
+      : !Object.keys(S.prices.by).length ? "On. Asking for prices… this takes a few seconds."
+      : `On. Prices read ${Math.max(0, Math.round((Date.now() / 1000 - S.prices.asOf) / 60))} minutes ago, and read again every 10 minutes.`;
+  }
+  async function load() {
+    S.prices = readPrices(await rpc("prices.get"));
+    show();
+  }
+  box.addEventListener("change", async () => {
+    stop();
+    const want = box.checked;
+    const v = await guarded(error, box, () => rpc("prices.enable", { enabled: want }));
+    if (!v) { box.checked = !want; return; }
+    S.prices = readPrices(v);
+    show();
+    say(want ? "Values are switched on." : "Values are switched off.");
+    if (want) {
+      let tries = 0;
+      poll = setInterval(async () => {
+        if (++tries > 15 || Object.keys(S.prices.by).length) return stop();
+        await load().catch(() => {});
+      }, 3000);
+    }
+  });
+  addEventListener("hashchange", stop, { once: true });
+  show();
+  return h("div", { class: "card" }, h("h2", {}, "Approximate values"),
+    h("p", {}, "Show roughly what amounts are worth in US dollars and in BTC, next to your balances, offers and the order book."),
+    h("div", { class: "announcerow" }, box, h("label", { for: "prices-on", class: "check" }, " Show approximate values")),
+    h("p", { class: "muted" }, "When on, dexd asks two public sites (api.coingecko.com and api.coinpaprika.com) for prices every 10 minutes. They can see this computer's internet address and the names of the coins dexd follows; they learn nothing about your wallet, offers or amounts. The values are only a guide for you: they are never used to make an offer, accept one or run a swap. Small coins trade very little, so treat them as rough."),
+    status, error);
+}
+
+async function viewSettings() {
+  const slot = h("div");
+  page("Settings", h("h1", {}, "Settings"), h("p", { class: "lead" }, "How dexd is running. Most things are changed in dexd.toml; prices can be switched here."), slot, pricesCard(), isDevice ? null : devicesCard());
+  let lastDraw = Date.now();
+  async function draw() {
+    lastDraw = Date.now();
+    const [info, coins, net, balances] = await Promise.all([rpc("node.info"), rpc("coins.list"), rpc("net.info").catch(() => null), rpc("wallet.balance").catch(() => [])]);
+    const scanOf = Object.fromEntries(balances.map((b) => [b.coin, b]));
+    slot.replaceChildren(
+      isDevice ? deviceCard() : null,
+      h("div", { class: "card" }, h("h2", {}, "dexd"), h("dl", { class: "kv" },
+        h("dt", {}, "Version"), h("dd", {}, info.version),
+        h("dt", {}, "Network"), h("dd", {}, info.network === "mainnet" ? "mainnet (real coins)" : `${info.network} (test coins)`),
+        h("dt", {}, "Data folder"), h("dd", {}, h("code", {}, info.data_dir)),
+        h("dt", {}, "Running for"), h("dd", {}, `${Math.floor(info.uptime_secs / 3600)} h ${Math.floor((info.uptime_secs % 3600) / 60)} min`),
+        h("dt", {}, "This computer's clock"), h("dd", {}, info.clock_warning ? h("span", { class: "tag bad" }, "wrong") : info.clock_offset_secs == null ? "not checked yet (needs three coin peers)" : `in step with ${info.clock_peers} other computers`),
+      )),
+      h("div", { class: "card" }, h("h2", {}, "Coins"), h("table", {},
+        h("thead", {}, h("tr", {}, ["Coin", "State", "Peers", "Height", "Notes"].map((t) => h("th", { scope: "col" }, t)))),
+        h("tbody", {}, coins.filter((c) => c.enabled).map((c) => h("tr", {},
+          h("td", {}, coinLabel(c.coin)),
+          h("td", {}, stateBadge(coinState(c, scanOf[c.coin]))),
+          h("td", { class: "num" }, String(c.peers)),
+          h("td", { class: "num" }, `${c.verified_height} / ${c.peer_height}`),
+          h("td", {}, c.swaps_paused ? h("span", { class: "tag bad" }, "swaps paused") : null, c.warnings.join(" ")),
+        ))),
+      )),
+      net ? h("div", { class: "card" }, h("h2", {}, "Peer network"), h("dl", { class: "kv" },
+        h("dt", {}, "Connected to"), h("dd", {}, `${net.peers.length} other dexd ${net.peers.length === 1 ? "instance" : "instances"}`),
+        h("dt", {}, "Known peers"), h("dd", {}, String(net.known_peers)),
+        h("dt", {}, "Reachable from outside"), h("dd", {}, net.reachability),
+        h("dt", {}, "Your peer id"), h("dd", {}, h("code", {}, net.peer_id)),
+      )) : null,
+    );
+  }
+  try {
+    await draw();
+  } catch (e) {
+    slot.replaceChildren(errorBox(e));
+  }
+  const redraw = serial(draw);
+  onChange(["coins", "network", "wallet"], () => redraw().catch(() => {}));
+  every(2000, () => { if (due(lastDraw, 10000)) redraw().catch(() => {}); }); // "running for" counts minutes
+}
+
+// ---- offers (the maker side)
+
+/** Exact decimal text to scaled integer (8 decimals), or null if it is not a plain positive decimal. */
+function toScaled(text) {
+  const m = text.trim().match(/^(\d+)(?:\.(\d{1,8}))?$/);
+  if (!m) return null;
+  return BigInt(m[1]) * 100000000n + BigInt((m[2] ?? "").padEnd(8, "0"));
+}
+
+function fmtScaled(v) {
+  const s = v.toString().padStart(9, "0");
+  const frac = s.slice(-8).replace(/0+$/, "");
+  return frac ? `${s.slice(0, -8)}.${frac}` : s.slice(0, -8);
+}
+
+/** A price written without trailing zeros: "116.82500000" becomes "116.825". Nothing is rounded, so it never hides a difference. */
+function plainPrice(text) {
+  const v = toScaled(text);
+  return v == null ? text : fmtScaled(v);
+}
+
+/**
+ * A price tidied for a SUGGESTION only (never for a price that is published or shown from the book): 100 or more
+ * is a whole number, 1 to 100 has 2 decimals, below 1 keeps 4 significant digits (so a small price never becomes 0).
+ */
+function tidyPrice(text) {
+  const v = toScaled(text);
+  if (v == null || v <= 0n) return text;
+  const ONE = 100000000n;
+  let r;
+  if (v >= 100n * ONE) r = ((v + ONE / 2n) / ONE) * ONE;
+  else if (v >= ONE) r = ((v + 500000n) / 1000000n) * 1000000n;
+  else {
+    const digits = v.toString().length; // v has no leading zeros here
+    const f = 10n ** BigInt(Math.max(0, digits - 4));
+    r = ((v + f / 2n) / f) * f;
+  }
+  return r > 0n ? fmtScaled(r) : text;
+}
+
+function pairsOf(names) {
+  const sorted = [...names].sort();
+  const out = [];
+  for (let i = 0; i < sorted.length; i++) for (let j = i + 1; j < sorted.length; j++) out.push(`${sorted[i]}-${sorted[j]}`);
+  return out;
+}
+
+/** What an amount of the first coin comes to in the second coin at a price (both as display text), rounded down to 8 decimals. null if either is not a number. */
+function quoteTotal(amountText, priceText) {
+  const x = toScaled(amountText), y = toScaled(priceText);
+  return x === null || y === null ? null : fmtScaled((x * y) / 100000000n);
+}
+
+/** Cancelling needs a second press within five seconds, so a stray tap does not remove an offer. */
+function cancelButton(o, onCancel) {
+  let timer = null;
+  const b = h("button", { type: "button", class: "danger", "aria-label": `Cancel offer: ${o.summary}` }, "Cancel");
+  b.addEventListener("click", () => {
+    if (timer === null) {
+      b.textContent = "Yes, cancel it";
+      b.setAttribute("aria-label", `Confirm: cancel offer ${o.summary}`);
+      timer = setTimeout(() => { timer = null; b.textContent = "Cancel"; b.setAttribute("aria-label", `Cancel offer: ${o.summary}`); }, 5000);
+      return;
+    }
+    clearTimeout(timer);
+    timer = null;
+    onCancel();
+  });
+  return b;
+}
+
+function offerRow(o, onCancel) {
+  const [base, quote] = o.pair.split("-");
+  const amount = fmtUnits(o.base_amount_units, base);
+  const total = quoteTotal(amount, o.price);
+  // what the person ends up with when the whole offer is taken: selling gives the second coin, buying gives the first
+  const gets = o.side === "sell" ? (total === null ? "" : `${total} ${quote}`) : `${amount} ${base}`;
+  const cell = (label, content, cls) => h("td", { "data-label": label, class: cls || null }, content);
+  return h("tr", {},
+    cell("", o.side === "sell" ? "Selling" : "Buying", "kind"),
+    cell("Amount", groupText(`${fmtUnits(o.base_amount_units, base)} ${base}`), "num"),
+    cell("Price", groupText(plainPrice(o.price)), "num"),
+    cell("You get", groupText(gets), "num"),
+    cell("Open until", o.own && o.until_cancelled ? (o.live ? "Until you cancel" : h("span", { class: "tag warn" }, "Paused: unlock your wallet")) : when(o.expires_at)),
+    cell("", onCancel ? cancelButton(o, onCancel) : o.own ? h("span", { class: "tag" }, "yours") : null, "act"),
+  );
+}
+
+async function viewOffers() {
+  const pairs = pairsOf(coinNames());
+  if (!pairs.length) {
+    page("Offers", h("h1", {}, "Offers"), h("div", { class: "alert warn" }, "dexd follows fewer than two coins, so there is nothing to trade. Enable more in dexd.toml ([coins] enabled)."));
+    return;
+  }
+  const createError = h("div");
+  const preview = h("div", { "aria-live": "polite" });
+  const pairSel = h("select", { id: "of-pair" }, pairs.map((p) => h("option", { value: p }, p.replace("-", " / "))));
+  const sellOpt = h("option", { value: "sell" }, "Sell");
+  const buyOpt = h("option", { value: "buy" }, "Buy");
+  const sideSel = h("select", { id: "of-side" }, sellOpt, buyOpt);
+  const pausedNote = h("div", { "aria-live": "polite" });
+  const amount = h("input", { id: "of-amount", inputmode: "decimal", autocomplete: "off", placeholder: "0.0", required: true });
+  const price = h("input", { id: "of-price", inputmode: "decimal", autocomplete: "off", placeholder: "0.0", required: true });
+  const minimum = h("input", { id: "of-min", inputmode: "decimal", autocomplete: "off", placeholder: "no minimum" });
+  const priceLabel = h("label", { for: "of-price" });
+  const amountLabel = h("label", { for: "of-amount" });
+  const suggestion = h("div", { "aria-live": "polite" });
+  const mine = h("div");
+  const swapsBox = h("div");
+  const ALL_PAIRS = "all";
+  const bookPair = h("select", { id: "bk-pair", "aria-label": "Show the order book of" }, [h("option", { value: ALL_PAIRS }, "All pairs"), ...pairs.map((p) => h("option", { value: p }, p.replace("-", " / ")))]);
+  const book = h("div");
+  // "All pairs" is remembered in this browser; a single pair still follows the pair chosen in the form above.
+  const allBooks = new Map(); // pair -> its book, as last read, while showing all pairs
+  const showingAll = () => bookPair.value === ALL_PAIRS;
+  let peerCount = null; // other dexds this one is connected to, as last read (null: not known)
+
+  const held = {}; // coin -> spendable balance text, filled in below
+  let mineList = []; // the person's own offers, as last read
+  // Offers do not lock coins, but dexd refuses offers that together give more than the wallet holds. So the note says what
+  // is free after the offers already made (the part still open in each).
+  function haveNote(a) {
+    if (sideSel.value !== "sell" || held[a] === undefined) return null;
+    const total = toScaled(held[a]);
+    if (total === null) return null;
+    let promised = 0n;
+    for (const o of mineList) {
+      const [base, quote] = o.pair.split("-");
+      const amt = toScaled(fmtUnits(o.base_amount_units, base));
+      if (amt === null) continue;
+      if (o.side === "sell" && base === a) promised += amt;
+      else if (o.side === "buy" && quote === a) {
+        const y = toScaled(String(o.price));
+        if (y !== null) promised += (amt * y + 99999999n) / 100000000n;
+      }
+    }
+    const free = total > promised ? total - promised : 0n;
+    return h("span", { class: "hint" }, promised > 0n ? ` (you have ${held[a]}; ${fmtScaled(promised)} already offered, ${fmtScaled(free)} free)` : ` (you have ${held[a]})`);
+  }
+  function words() {
+    const [a, b] = pairSel.value.split("-");
+    sellOpt.textContent = `Sell ${a}`;
+    buyOpt.textContent = `Buy ${a}`;
+    amountLabel.replaceChildren("How much ", coinLabel(a), haveNote(a));
+    priceLabel.replaceChildren("Price: ", coinLabel(b), " for each ", coinLabel(a));
+    const x = toScaled(amount.value), y = toScaled(price.value);
+    const gotCoin = sideSel.value === "sell" ? b : a;
+    if (x && y) {
+      const total_ = (x * y) / 100000000n;
+      const give = sideSel.value === "sell" ? `${amount.value.trim()} ${a}` : `about ${fmtScaled(total_)} ${b}`;
+      const get = sideSel.value === "sell" ? `about ${fmtScaled(total_)} ${b}` : `${amount.value.trim()} ${a}`;
+      preview.replaceChildren(h("div", { class: "notice" }, "If someone takes all of it: you give ", h("strong", {}, give), " and you receive ", h("strong", {}, get), ".", h("div", { class: "worthline" }, worthEl(sideSel.value === "sell" ? total_ : x, gotCoin))));
+    } else {
+      preview.replaceChildren();
+    }
+  }
+  // A starting price from other people's offers (dexd works it out). It fills the box only while the person has not typed
+  // their own price, and it only ever suggests: nothing is published until they press the button.
+  let suggested = null; // { pair, price, basis }
+  let typedPrice = false;
+  // an offer started from the Swap page (nobody was offering that swap): fill the form with it, the person still checks and publishes
+  try {
+    const draft = JSON.parse(sessionStorage.getItem("dexd.offerdraft") || "null");
+    sessionStorage.removeItem("dexd.offerdraft");
+    if (draft && pairs.includes(draft.pair)) {
+      pairSel.value = draft.pair;
+      sideSel.value = draft.side;
+      amount.value = draft.amount;
+      price.value = draft.price;
+      typedPrice = true;
+    } else {
+      // otherwise the pair and side used for the last offer made on this device
+      const last = JSON.parse(localStorage.getItem("dexd.lastoffer") || "null");
+      if (last && pairs.includes(last.pair)) {
+        pairSel.value = last.pair;
+        if (last.side === "sell" || last.side === "buy") sideSel.value = last.side;
+      }
+    }
+  } catch {}
+  function showSuggestion() {
+    const warn = [];
+    const [a, b] = pairSel.value.split("-");
+    if (!suggested || suggested.pair !== pairSel.value) {
+      suggestion.replaceChildren(h("p", { class: "muted" }, "No one else has made an offer on this pair yet, so there is no price to suggest. Check a price on an exchange or a price site, then choose one you are happy with. (dexd can look prices up for you if you turn on [prices] in dexd.toml.)"));
+      return;
+    }
+    const mid = toScaled(suggested.price), mineP = toScaled(price.value);
+    if (mid && mineP && mid > 0n) {
+      const diff = mineP > mid ? mineP - mid : mid - mineP;
+      if (diff * 10n > mid) {
+        const pct = (diff * 100n) / mid;
+        warn.push(h("div", { class: "alert warn" }, `Your price is ${pct >= 1000n ? "more than 10 times" : `about ${pct}%`} ${mineP > mid ? "above" : "below"} the suggested one.`, h("span", { class: "fix" }, mineP > mid ? `People can buy ${a} more cheaply elsewhere, so this offer may not be taken.` : `You may be selling ${a} for less than it is offered for. Check the price before you publish.`)));
+      }
+    }
+    const use = h("button", { type: "button", class: "secondary" }, "Use this price");
+    use.addEventListener("click", () => { price.value = suggested.price; typedPrice = false; words(); showSuggestion(); });
+    suggestion.replaceChildren(h("p", { class: "muted" }, `Suggested: ${suggested.price} ${b} for each ${a}, `, suggested.basis, ". It is only a starting point, not advice. ", suggested.source === "outside" ? "Small coins trade very little, so check it before you rely on it. " : null), price.value.trim() === suggested.price ? null : use, warn);
+  }
+  async function loadSuggestion() {
+    const pair = pairSel.value;
+    try {
+      const view = await rpc("book.get", { pair, depth: 1 });
+      if (pair !== pairSel.value) return;
+      suggested = view.suggested_price ? { pair, price: tidyPrice(view.suggested_price), basis: view.suggested_basis, source: view.suggested_source } : null;
+    } catch {
+      suggested = null;
+    }
+    if (suggested && !typedPrice) price.value = suggested.price;
+    words();
+    showSuggestion();
+  }
+  price.addEventListener("input", () => { typedPrice = true; showSuggestion(); });
+  for (const el of [pairSel, sideSel, amount, price]) el.addEventListener("input", words);
+  pairSel.addEventListener("change", () => { typedPrice = false; price.value = ""; suggested = null; words(); loadSuggestion(); if (!showingAll()) bookPair.value = pairSel.value; takeSlot.replaceChildren(); drawBook(); });
+  let savedAll = false;
+  try { savedAll = localStorage.getItem("dexd.bookall") === "1"; } catch {}
+  bookPair.value = savedAll ? ALL_PAIRS : pairSel.value; // the book below shows the pair the form is about, or all pairs
+  words();
+  loadSuggestion();
+  rpc("wallet.balance").then((bs) => { for (const x of bs) held[x.coin] = x.confirmed; words(); }).catch(() => {});
+
+  const form = h("form", { class: "card", autocomplete: "off" },
+    h("h2", {}, "Make an offer"),
+    h("p", { class: "muted" }, "Name your price and let others come to you. Your coins stay in your wallet until someone takes the offer, and you can cancel before then."),
+    h("details", {}, h("summary", {}, "How offers work"), h("p", { class: "muted" }, "The offer stays until you cancel it, as long as dexd is running and your wallet is unlocked. If dexd stops, other people stop seeing it within ten minutes, and it comes back by itself when dexd runs again and the wallet is unlocked.")),
+    h("div", { class: "row" },
+      h("div", {}, h("label", { for: "of-pair" }, "Which coins?"), pairSel),
+      h("div", {}, h("label", { for: "of-side" }, "I want to"), sideSel)),
+    h("div", { class: "row" },
+      h("div", {}, amountLabel, amount),
+      h("div", {}, priceLabel, price)),
+    suggestion,
+    preview,
+    h("details", {}, h("summary", {}, "Smallest part someone can take (optional)"), h("div", { class: "row" }, h("div", {}, h("label", { for: "of-min" }, "Smallest part"), minimum))),
+    createError,
+    h("div", { class: "actions publish" }, h("button", { type: "submit" }, "Publish offer")),
+  );
+  form.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const params = { pair: pairSel.value, side: sideSel.value, amount: amount.value.trim(), price: price.value.trim() };
+    if (minimum.value.trim()) params.min_amount = minimum.value.trim();
+    const made = await guarded(createError, form.querySelector("button"), () => rpc("orders.create", params));
+    if (made) {
+      say("Offer published.");
+      try { localStorage.setItem("dexd.lastoffer", JSON.stringify({ pair: pairSel.value, side: sideSel.value })); } catch {}
+      createError.replaceChildren(h("div", { class: "alert ok" }, made.summary));
+      amount.value = minimum.value = "";
+      words();
+      drawMine();
+      if (!showingAll()) bookPair.value = made.pair;
+      drawBook();
+    }
+  });
+
+  // Swaps that are running now, most often because someone took one of your offers (it may be gone from the list
+  // below once the whole of it was taken). Each opens the swap's progress page.
+  async function drawSwaps() {
+    const running = (await rpc("swaps.list")).filter((x) => !x.finished);
+    swapsBox.replaceChildren(running.length === 0 ? "" : h("div", { class: "card" },
+      h("h2", {}, running.length === 1 ? "Swap in progress" : "Swaps in progress"),
+      h("p", { class: "muted" }, "Open one to follow it step by step. dexd keeps going if you close this page."),
+      h("ul", { class: "swaplist" }, running.map((x) => swapItem(x)))));
+  }
+  async function drawMine() {
+    const list = await rpc("orders.list");
+    showMine(list);
+  }
+  function showMine(list) {
+    mineList = list;
+    words();
+    const paused = list.filter((o) => o.until_cancelled && !o.live).length;
+    pausedNote.replaceChildren(paused === 0 ? "" : h("div", { class: "alert warn" },
+      paused === 1 ? "One of your offers is paused: other people cannot see it right now." : `${paused} of your offers are paused: other people cannot see them right now.`,
+      h("span", { class: "fix" }, S.wallet?.unlocked ? "dexd is signing them again. They should be back within a minute." : "Unlock your wallet and they come back by themselves.")));
+    if (!list.length) {
+      mine.replaceChildren(h("div", { class: "card muted" }, "You have no offers right now."));
+      return;
+    }
+    mine.replaceChildren(h("div", { class: "card" }, h("table", { class: "offers" },
+      h("thead", {}, h("tr", {}, ["", "Amount", "Price", "You get", "Open until", ""].map((t) => h("th", { scope: "col" }, t)))),
+      h("tbody", {}, list.map((o) => offerRow(o, async () => {
+        try {
+          await rpc("orders.cancel", { order_id: o.order_id });
+          say("Offer cancelled.");
+          drawMine();
+          drawBook();
+        } catch (e) {
+          createError.replaceChildren(errorBox(e));
+        }
+      }))),
+    )));
+  }
+
+  // The book reads like an exchange's: price, amount and a running total from the best price outwards. (dexd only
+  // shows what peers have announced; nothing here is held by a central server.)
+  // Starting a swap straight from one offer in the book (dexd's swaps.take): the person sees exactly what they give
+  // and get, may take a smaller part when the offer allows it, and confirms. The panel lives outside the book so a
+  // live refresh of the book does not wipe it.
+  const takeSlot = h("div");
+  function openTake(o, base, quote) {
+    const sells = o.side === "sell"; // the maker sells the first coin: the person buys it
+    const err = h("div");
+    const amt = h("input", { id: "take-amt", inputmode: "decimal", autocomplete: "off", value: fmtUnits(o.base_amount_units, base) });
+    const sum = h("div", { class: "notice", "aria-live": "polite" });
+    const minTxt = fmtUnits(o.min_base_amount_units, base), maxTxt = fmtUnits(o.base_amount_units, base);
+    const go = h("button", { type: "submit" }, "Start swap");
+    const no = h("button", { type: "button", class: "secondary" }, "Not now");
+    const words = () => {
+      const x = toScaled(amt.value);
+      const total = x && x > 0n ? quoteTotal(amt.value.trim(), o.price) : null;
+      if (total === null) { sum.replaceChildren("Type how much you want."); return; }
+      const give = sells ? `about ${total} ${quote}` : `${amt.value.trim()} ${base}`;
+      const get = sells ? `${amt.value.trim()} ${base}` : `about ${total} ${quote}`;
+      sum.replaceChildren("You give ", h("strong", {}, give), " and you receive ", h("strong", {}, get), " at ", h("strong", {}, plainPrice(o.price)), ` ${quote} for each ${base}. Network fees come on top.`);
+    };
+    amt.addEventListener("input", words);
+    words();
+    const form = h("form", { class: "card", autocomplete: "off" },
+      h("h2", {}, sells ? `Buy ${base} with ${quote}` : `Sell ${base} for ${quote}`),
+      h("label", { for: "take-amt" }, "How much ", coinLabel(base), h("span", { class: "hint" }, minTxt === maxTxt ? ` (this offer is for ${maxTxt} only)` : ` (from ${minTxt} to ${maxTxt})`)),
+      amt,
+      sum,
+      h("div", { class: "notice" }, "dexd must stay running until the swap is done. If something goes wrong, your coins come back to you automatically."),
+      err,
+      h("div", { class: "actions" }, go, no));
+    no.addEventListener("click", () => takeSlot.replaceChildren());
+    form.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const swap = await guarded(err, go, () => rpc("swaps.take", { order_id: o.order_id, amount: amt.value.trim() }));
+      if (swap) { say("Swap started."); location.hash = `#/swap/${swap.swap_id}`; }
+    });
+    takeSlot.replaceChildren(form);
+    form.scrollIntoView({ block: "nearest" });
+    amt.focus();
+  }
+  const bookTable = (title, rows, empty, base, quote) => {
+    let running = 0n;
+    return h("div", { class: "card" }, h("h2", {}, title), rows.length
+      ? h("table", {}, h("thead", {}, h("tr", {}, [`Price (${quote} for 1 ${base})`, `Amount offered (${base})`, `Whole offer (${quote})`, `Running total (${base})`, ""].map((t) => h("th", { scope: "col", class: t ? "num" : "" }, t)))),
+        h("tbody", {}, rows.map((o) => {
+          running += BigInt(o.base_amount_units);
+          return h("tr", {}, h("td", { class: "num" }, groupText(plainPrice(o.price))), h("td", { class: "num" }, groupText(fmtUnits(o.base_amount_units, base)), worthEl(o.base_amount_units, base)), h("td", { class: "num" }, groupText(quoteTotal(fmtUnits(o.base_amount_units, base), o.price) ?? "")), h("td", { class: "num" }, groupText(fmtUnits(running, base))), h("td", {}, o.own ? h("span", { class: "tag" }, "yours") : [o.unconfirmed ? h("span", { class: "tag warn", title: "dexd remembered this offer from before it restarted and no peer has confirmed it yet. It may already be taken or cancelled. It clears by itself, or disappears, once peers have been heard from." }, "saved") : null, " ", h("button", { type: "button", class: "secondary", "aria-label": `${o.side === "sell" ? "Buy" : "Sell"} ${base} from this offer`, onclick: () => openTake(o, base, quote) }, o.side === "sell" ? "Buy" : "Sell")]));
+        })))
+      : h("p", { class: "muted" }, empty));
+  };
+  /** One line like an exchange's header: best buy, best sell, the gap between them. */
+  function marketLine(v) {
+    const [a, b] = v.pair.split("-");
+    const ask = v.asks[0], bid = v.bids[0];
+    const parts = [];
+    if (ask) parts.push(h("span", {}, `You can buy ${a} for `, h("strong", { class: "num" }, groupText(plainPrice(ask.price))), ` ${b}`));
+    if (bid) parts.push(h("span", {}, `You can sell ${a} for `, h("strong", { class: "num" }, groupText(plainPrice(bid.price))), ` ${b}`));
+    const x = ask && toScaled(ask.price), y = bid && toScaled(bid.price);
+    if (x && y && x >= y && x > 0n) parts.push(h("span", {}, "Difference ", h("strong", { class: "num" }, groupText(fmtScaled(x - y))), ` ${b} (${((x - y) * 10000n) / x / 100n}.${String((((x - y) * 10000n) / x) % 100n).padStart(2, "0")}%)`));
+    else if (x && y) parts.push(h("span", { class: "tag warn" }, "Buy and sell prices overlap"));
+    if (!parts.length) return null;
+    return h("div", { class: "notice row" }, h("span", { class: "fixed muted" }, coinLabel(a), " / ", coinLabel(b)), parts);
+  }
+  const bookFoot = () => h("p", { class: "muted" }, "Press Buy or Sell on an offer to swap with it. The Swap page picks the best offers for you.");
+  const noBookOffers = () => peerCount === 0
+    ? "dexd is not connected to any other dexd yet, so there is nothing to show. Offers appear here once it finds peers."
+    : "Nobody is offering anything right now. Make the first offer above.";
+  function bookBlock(v) {
+    const [a, b] = v.pair.split("-");
+    const none = (what) => peerCount === 0
+      ? "dexd is not connected to any other dexd yet, so there is nothing to show. Offers appear here once it finds peers."
+      : `Nobody is ${what} right now. Make the first offer above.`;
+    return h("div", {}, marketLine(v),
+      h("div", { class: "grid" },
+        bookTable(["You could buy ", coinLabel(a), " (pay ", coinLabel(b), ")"], v.asks, none("selling"), a, b),
+        bookTable(["You could sell ", coinLabel(a), " (get ", coinLabel(b), ")"], v.bids, none("buying"), a, b),
+      ));
+  }
+  function showBook(v) {
+    book.replaceChildren(bookBlock(v), bookFoot());
+  }
+  /** All pairs: every pair that has an offer, one after another; the others are left out. */
+  function showAllBooks() {
+    const live = pairs.map((p) => allBooks.get(p)).filter((v) => v && (v.asks.length || v.bids.length));
+    if (!live.length) { book.replaceChildren(h("p", { class: "muted" }, noBookOffers())); return; }
+    book.replaceChildren(...live.map((v) => bookBlock(v)), bookFoot());
+  }
+  async function drawBook() {
+    try {
+      peerCount = await rpc("net.info").then((n) => (n.peers || []).length).catch(() => null);
+      if (showingAll()) {
+        await Promise.all(pairs.map(async (p) => {
+          await rpc("book.watch", { pair: p }).catch(() => {}); // starts listening for this pair's offers
+          allBooks.set(p, await rpc("book.get", { pair: p }));
+        }));
+        if (showingAll()) showAllBooks();
+        return;
+      }
+      await rpc("book.watch", { pair: bookPair.value }).catch(() => {});
+      showBook(await rpc("book.get", { pair: bookPair.value }));
+    } catch (e) {
+      book.replaceChildren(errorBox(e));
+    }
+  }
+  bookPair.addEventListener("change", () => {
+    try { localStorage.setItem("dexd.bookall", showingAll() ? "1" : "0"); } catch {}
+    takeSlot.replaceChildren();
+    drawBook();
+  });
+
+  page("Offers", h("h1", {}, "Offers"), h("p", { class: "lead" }, "Offer your coins at your own price and let others come to you, or look at what everyone else is offering."), backupBanner(), form,
+    swapsBox, h("h2", {}, "Your offers"), pausedNote, mine,
+    h("div", { class: "row" }, h("h2", {}, "Everyone's offers"), h("div", { class: "fixed" }, bookPair)), takeSlot, book);
+  await Promise.all([drawMine().catch((e) => mine.replaceChildren(errorBox(e))), drawSwaps().catch(() => {}), drawBook()]);
+  every(15000, () => { drawMine().catch(() => {}); drawSwaps().catch(() => {}); drawBook(); }); // a safety net: the socket normally keeps this current
+  const redrawSwaps = serial(drawSwaps);
+  onChange(["swaps"], () => redrawSwaps().catch(() => {}));
+  listen("book.subscribe", {}, (n) => {
+    if (n.kind === "own") showMine(n.own);
+    else if (n.kind === "book" && showingAll()) { allBooks.set(n.pair, n.book); showAllBooks(); }
+    else if (n.kind === "book" && n.pair === bookPair.value) showBook(n.book);
+    else if (n.kind === "missed") { drawMine().catch(() => {}); drawBook(); }
+  });
+}
+
+// ---------------------------------------------------------------- routing
+
+async function route() {
+  if (S.showingWords) return; // never replace the recovery words before the user has moved on
+  stopAll();
+  readToken();
+  if (pairCode) return viewPair();
+  if (!token) return connectHelp();
+  liveConnect();
+  try {
+    await refresh();
+  } catch (e) {
+    return connectHelp(e);
+  }
+  const [, name = "", arg] = location.hash.split("/");
+  if (!S.wallet.exists) return isDevice ? viewNoWalletHere() : viewSetup();
+  if (name === "backup" && S.wallet.unlocked) return viewBackup();
+  if (name === "settings") return viewSettings();
+  if (!S.wallet.unlocked) return viewUnlock();
+  if (name === "wallet") return viewWallet();
+  if (name === "history") return viewHistory();
+  if (name === "offers") return viewOffers();
+  if (name === "swap" && arg) return viewProgress(arg);
+  return viewSwap();
+}
+
+addEventListener("hashchange", route);
+// the words exist only in this page: warn before leaving while they are showing
+addEventListener("beforeunload", (e) => {
+  if (S.showingWords) e.preventDefault();
+});
+// keep the header (lock state) current without redrawing the page the user is typing in
+setInterval(() => token && refresh().catch(() => {}), 15000);
+onChange(["wallet"], () => token && refresh().catch(() => {}), true);
+route();

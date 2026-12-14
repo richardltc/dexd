@@ -1,0 +1,586 @@
+# Decisions
+
+| Date | Decision |
+|---|---|
+| 2026-12-10 | dexd is written in Rust, driven only by JSON-RPC; all functionality is peer-to-peer with no central servers. |
+| 2026-12-10 | Swaps are HTLC atomic swaps, so a failed swap always refunds both sides. |
+| 2026-12-10 | First coins: Litecoin, Pectara, ReddCoin, Divi (subject to the Milestone 0 chain survey). |
+| 2026-12-10 | Chain access is an embedded light client inside dexd (no local full node, no Electrum servers). |
+| 2026-12-10 | Keys come from dexd's own BIP39/BIP44 HD wallet, one encrypted recovery phrase. |
+| 2026-12-10 | Distribution is one single binary per platform, Linux (x86_64) first; no installers. |
+| 2026-12-10 | The default data folder is `~/.dexd` on every platform (`--datadir` overrides it). |
+| 2026-12-10 | Ease of use and efficient peer discovery are core requirements (see plan.md). |
+
+## Implementation choices made in Milestone 1 (open to change)
+
+- Wallet file `wallet.dexw`: argon2id (64 MiB, 3 passes) + XChaCha20-Poly1305, header authenticated; passwords NFKD-normalised, minimum 8 characters.
+- No BIP39 passphrase ("25th word"), so the words alone restore the coins in any standard wallet.
+- RPC on 127.0.0.1:7650 by default; non-loopback addresses refused unless `allow_remote = true`. P2P port 7651 reserved.
+- RPC auth: a fresh random bearer token in `rpc.cookie` (owner-only) at each start.
+- The wallet stays unlocked until `wallet.lock`, an optional timeout, or shutdown, because swaps must be able to sign refunds unattended.
+
+## Open questions
+
+- PEC's BIP44 coin type (not yet registered in SLIP-44).
+- Results of the Milestone 0 chain survey: light-client support (BIP157/BIP37) and CLTV on each chain, especially Divi.
+
+## M0 chain survey findings (2026-12-10)
+
+Evidence is in `docs/chains/*.md` and `tools/spikes/results/*.json`. These are facts found, not decisions.
+
+- **PEC has no P2SH.** Native SegWit outputs only, so its HTLC is a P2WSH (BIP143). The spec now has a per-chain HTLC wrapper (shared.md).
+- **PEC has 6 decimals**; the others have 8.
+- **RDD transactions carry an `nTime` that the signature does not cover**, so txids can change. HTLCs are tracked by outpoint and script.
+- **RDD has no segwit and no CSV** on mainnet; CLTV is expected active since height 5 558 400 (to confirm live).
+- **Divi's CLTV is consensus** only since a fork at 2023-08-23; Divi has had no release since July 2023.
+- **Live light-client services (30 peers probed each):** LTC 25 serve compact filters, 1 serves bloom; RDD 0 and 0 (of 18 that answered); DIVI 0 filters, 14 of 14 bloom; PEC: none implemented.
+- **LTC and RDD share the mainnet magic** `fbc0b6db`.
+
+### Decided by the user (2026-12-10)
+- **All four coins are in scope** for the first release: LTC, RDD, DIVI, PEC. Build order: LTC, RDD, DIVI, PEC, each added only after its HTLC regtest spike passes.
+- **No BIP37 bloom filters.** Divi is followed by full-block scan (from the wallet birthday), like RDD.
+- **The user provides the daemon binaries** for the HTLC regtest spikes (`LITECOIND`, `REDDCOIND`, `DIVID`, `PECD`).
+
+- **Restore without a birthday starts from the newest hard-coded checkpoint**, never from genesis. The wallet warns that older coins are not counted (`history_complete: false`) and `wallet.rescan` can go back further.
+
+- **RDD and PEC (and DIVI) are followed by block scan now, and switch to compact filters automatically** when enough peers serve them. Block scan reads headers from a checkpoint and blocks only from the wallet's birthday.
+
+- **Light-client trust model, as proposed in docs/spec/03-light-client.md:** LTC is verified by proof of work. RDD and DIVI (proof of stake) and PEC (RandomX, too heavy to verify in the light client) rely on hard-coded checkpoints plus agreement of at least 3 peers from distinct netgroups, with new swaps paused on a coin whose peers disagree.
+- **Swap confirmations:** LTC 6, RDD 30, DIVI 30, PEC 30 (RDD and DIVI lowered to 10 on 2026-12-11, see below). These go into each coin's `min_confirmations` in the chain params.
+
+### DIVI coin type (decided by the user, 2026-12-10)
+DIVI uses the registered SLIP-44 coin type **301**. (Risk noted: Divi's own desktop wallet might derive keys differently, so a seed restored in dexd may not match it. dexd's wallet is its own.)
+
+### SLIP-44 coin types (checked against the registry on 2026-12-10)
+Source: https://github.com/satoshilabs/slips/blob/master/slip-0044.md
+
+| Coin | Registry | Notes |
+|---|---|---|
+| LTC | **2** | matches |
+| RDD | **4** | matches ReddCoin's own docs |
+| DIVI | **301** ("Divi Project") | Divi's code sets 119 (`EXT_COIN_TYPE`, chainparams.cpp:241), which is **PIVX's** number (registry line 119 = PIVX), inherited from its PIVX base. Nothing else in the Divi source uses that constant, so there is no wallet in this code that derives keys with 119. |
+| PEC | **none** | the ticker "PEC" is **already registered to Phoenix (991)**. Pectara has no entry. |
+
+### HTLC regtest spike results (2026-12-10)
+All four chains pass the HTLC claim and refund spikes (details in `docs/chains/*.md`, vectors in `tools/spikes/<coin>/vectors.json`): LTC 18/18 (litecoind v0.21.5.5), RDD 20/20 (reddcoind v4.22.9.5), DIVI 19/19 (divid v3.0.0), PEC 18/18 (pecd from `../pectara`).
+- The shared.md redeem script works unchanged on all four, including `OP_SIZE 32` and CLTV with timestamp locktimes. CLTV is enforced at block level on LTC, RDD and DIVI (checked with `generateblock`). Not checked at block level on PEC (no such RPC).
+- Wrappers: **P2SH on LTC, RDD, DIVI; P2WSH (BIP143) on PEC.** PEC also accepts P2SH today, contrary to its "native SegWit only" intent, but dexd should use P2WSH.
+- Locktime clock: median time past on LTC, RDD, PEC; DIVI shows tip-time behaviour (treat as MTP to be safe).
+- RDD's `nTime` is not signed: txids are malleable (confirmed with the node). Track by outpoint and script.
+- PEC amounts have **6 decimals**; the other three have 8.
+- Not tested anywhere: dust limits and minimum relay fees (read them from the code in M2), RDD's allowed `nTime` range.
+- Daemon versions tested are the ones in `~/.boxwallet`, not always the surveyed checkouts. The spikes should be rerun against the exact versions dexd targets.
+
+### Mainnet checkpoint candidates (fetched 2026-12-10)
+Found over P2P with `tools/spikes/fetch_checkpoints.py` (no explorer needed): peers announce the tip, the tool walks back 200 (LTC) or 1,000 (RDD, DIVI) blocks, reads the height from the coinbase (BIP34), then asks every connected peer, one per /16 netgroup, which block follows it (`getblocks`). The hash is accepted only if peers return the same successor.
+
+| Coin | Height | Block hash | Block time (UTC unix) | Peers agreeing |
+|---|---|---|---|---|
+| LTC | 3227350 | `3d75d757792588f5d78fa707a726fe08367e28148e89387fc62eba00089207c2` | 1796872393 | 6 of 12, 6 netgroups; **also matches litecoinspace.org** |
+| RDD | 6731500 | `03e92fcbce6e0a2bd907627602e8b388eba937b8879365212955f6a42d01b215` | 1796842988 | 7 of 12, 7 netgroups |
+| DIVI | 4340412 | `53ed912889032e6e516db365169c46c0f383a14b3b57d2319993fe8aad2b6528` | 1796844923 | 12 of 12, 12 netgroups |
+
+- These are **candidates, not shipped values**. Before a release, refresh them and check each hash with at least one independent source (a block explorer or the user's own full node). Only LTC has been checked that way, against one explorer.
+- Peers that did not agree mostly did not answer (older or limited nodes); none returned a different successor.
+- PEC has no mainnet yet, so no checkpoint.
+- Divi headers are 112 bytes (a 32-byte accumulator checkpoint when the version is above 3), so the header parser for DIVI must handle both sizes.
+- Raw per-coin results: `tools/spikes/results/<coin>-checkpoints.json`.
+
+### M2 choices made while building the chain layer (2026-12-10; open to change)
+- **Default fee rates** (used until the light client estimates fees in M3): LTC 10,000 per kB (10x the 1,000 minimum), RDD 100,000 per kB (the minimum). Not from a chain file.
+- **Dust limit** is derived with Bitcoin Core's rule from the dust relay fee: 5,460 for LTC, 546 for RDD. Not yet tested against a node.
+- **Change rule:** change below the dust limit is added to the fee, so the overpayment is below the dust limit plus the cost of one change output (slightly looser than "never more than the dust limit" in the spec, because adding a change output also costs fee).
+- **Fee safety:** payments and HTLC spends are refused when the fee is over 10% of the amount, unless the caller passes `allow_high_fee`.
+- **LTC addresses:** P2SH addresses are written with prefix 50 (mainnet) or 58 (testnet, regtest), and the older 5 and 196 are still accepted when reading. Confirmed against litecoind.
+- **Checkpoints** in the chain parameters are the candidates from the table above, not release values.
+- **Enabled coins:** `params()` returns nothing for PEC until its code and tests exist.
+- **DIVI network table corrected:** the first survey had testnet and regtest mixed up. Source and daemon agree on: testnet magic `dfa08d78`, port 51474, genesis `00000f43…`; regtest magic `a1cf7eac`, port 51476, genesis `0000000b…` (docs/chains/divi.md). DIVI dust is 5,460 and the minimum relay fee 10,000 per kB, both from the source.
+- **Swap keys** for a swap use `m/44'/coin'/1'/0/swap_index` as in shared.md; the swap secret is `HMAC-SHA256(swap key, "dex/swap-secret/v1" || swap_id)`, checked against an independent Python implementation.
+
+### Still open
+1. **PEC coin type (deferred by the user, 2026-12-10):** development uses coin type 1 until pectara requests a SLIP-44 entry. `PEC` collides with Phoenix's registry symbol, so a different symbol is probably needed. Revisit before any PEC mainnet release.
+
+## 2026-12-10: wallet scan (M3)
+
+- **Block scan reads blocks up to the verified height only**, one at a time from any connected peer; each block's merkle root is checked against the header at that height on our best chain. On proof-of-stake coins the wallet therefore never counts coins from a block that fewer than 3 distinct-netgroup peers have delivered.
+- **Coinbase and coinstake outputs are flagged and count as spendable after the chain's own maturity** (`coinbase_maturity` in the chain params, 2026-12-10): LTC 100, RDD 30 (testnet 50, regtest 60, from reddcoin's chainparams.cpp). DIVI was set to a conservative 100 at first; see the DIVI entry below (settled).
+- **Addresses are watched from unlock only**, because only the unlocked wallet can derive them (the keystore holds no public keys). Until the first unlock after a start, `wallet.balance` returns "wallet locked". OPEN: store the extended public keys so tracking can start without the password.
+- **Gap limit 20** past the last address handed out, fixed. OPEN: extend it when funds arrive on the last watched address.
+- **The scan starts at the chain's newest checkpoint** (genesis on regtest). A wallet restored on mainnet reports `history_complete: false`. `wallet.rescan` is not built yet.
+- **Mempool is not watched**: `unconfirmed` is always zero.
+
+- **Broadcast waits for a `pong`.** After sending a transaction dexd pings the peer and waits for the answer before closing, because peers can drop messages they have received but not yet handled when the connection closes (found with litecoind: the transaction was never seen).
+- **`wallet.send` uses the coin's default fee rate** (`default_fee_per_kb`, a proposal, not from the chain) unless `fee_per_kb` is given. OPEN: the `[fees]` factor in `dexd.toml` and `feefilter` handling from the M3 spec.
+- **CLI keeps `amount`, `fee_per_kb`, `address`, `coin`, `password` and `words` as text**, so a decimal amount never passes through a floating-point number.
+
+## 2026-12-10: swap engine (M4)
+
+Choices made while building it. All can be changed; none was blocking.
+- **Maker = initiator** (the spec's proposed default): the maker holds the secret, locks coin A first (refund time T1) and claims coin B last. The taker locks coin B (refund time T2) and claims coin A after the secret appears on chain.
+- **Timelocks** follow the spec: `T2 = t0 + max(12h, 4 x (confA + confB))`, `T1 = T2 + max(12h, 4 x confA)`, where `conf = min_confirmations x block time`. The taker refuses terms with `T1 - T2 < 12h`, a refund time more than max(24h, 2x the expected) away, or confirmation counts below its own minimum. The taker funds only before `T2 - max(6h, 3 x confB)`; the maker claims only before `T2 - max(3h, 3 x confB)`; when it is too late the maker does not reveal the secret and refunds instead.
+- **Both parties act on the later of their own clock and the chain's median time**, so a wrong local clock cannot make them act early.
+- **A swap that has not locked anything is dropped after 1 hour without an answer.** A funding that never appears is given up 24h after its refund time.
+- **Fees of claims and refunds** use the coin's default rate (at least its minimum relay fee) on a 400-byte estimate; a spend that does not confirm within 3 block times is rebuilt with a 50% higher fee (up to 8 times).
+- **A proposal received from another party is never accepted automatically.** It waits for `swaps.accept` (until the order book exists in M5). The order id is zero until then.
+- **While a swap is unfinished** `wallet.lock` is refused (error 1300) and the unlock timeout waits, because claims and refunds need the keys.
+- **Messages** are CBOR in an envelope `[version, message]`, protocol version 1, at most 64 KiB, byte strings for 32-byte values. Until the peer network exists (M5) they wait in an outbox (`swaps.outbox`) and arrive through `swaps.receive`.
+- **Regtest values:** RDD regtest uses 6 confirmations (mainnet stays 30) because its regtest can mine proof-of-work only to about height 89, so 30 could never be reached.
+- **Known limit:** the light client does not watch mempools, so a counterparty's claim is seen one confirmation after it is mined, which makes the taker's claim slightly later than strictly needed. Safe, because the gap between the locktimes is at least 12 hours.
+- **Not done yet:** (done later the same day, see the export entry below.)
+
+## 2026-12-10: peer network, first step (M5)
+
+- **Built with rust-libp2p 0.57, only what this step needs:** TCP, Noise, Yamux, request-response (own length-prefixed codec), identify, ping. Kademlia, gossipsub, QUIC, mDNS, AutoNAT, relay, DCUtR and UPnP come with the later M5 steps; none of them changes how swap messages travel.
+- **Identity:** an ed25519 key in `<datadir>/p2p.key` (owner-only, created on first run, never overwritten; a damaged one is reported, not replaced). Not derived from the wallet.
+- **Networks never mix:** protocol names carry the network (`/dex/<net>/swap/1`, `/dex/<net>/id/1`), and a peer whose identify says another network is disconnected. Tested with a regtest and a mainnet node.
+- **A swap's messages are accepted only from that swap's own counterparty** (the peer that proposed, or the peer the proposal was sent to). The counterparty is saved with the swap and survives a restart.
+- **Delivery:** a message counts as delivered when the peer acknowledges it. Sending retries in the background (every 5 s for 2 minutes) so a slow or absent peer never blocks the swap; the machine never depends on delivery, because the chain is the authority and an unanswered handshake ends in 1 hour with nothing locked.
+- **Listening:** `[p2p] listen = ["/ip4/0.0.0.0/tcp/7651"]`, public on purpose (RPC stays local); `--p2p-listen` overrides it for a second dexd on one machine. `[p2p] enabled = false` runs without the network.
+- **Proposals are still never accepted automatically**, even from a connected peer: they wait for `swaps.accept` (listed by `swaps.proposals`) until orders exist.
+- **Bug found and fixed (found by the first swap over the network):** adding a swap's contract script to the light client made it forget everything it had read, so the wallet looked empty until the chain was re-read, and a swap could then abort for lack of funds. Contract scripts are now added without a rescan (they cannot have been paid before the swap started); new wallet addresses still rescan.
+- **Not built yet:** discovery (address book, seeds, DNS seeds, mDNS, peer exchange), the order book, QUIC, NAT traversal, peer scoring and bans, `net.peers` and the pair providers. A peer must be given by its full address.
+
+## 2026-12-10 — M5 step 2: order book
+- Orders are CBOR, signed with the maker's libp2p ed25519 identity; order id = SHA-256 of the unsigned body. Gossipsub per pair (`dex/<net>/orders/1/<PAIR>`) with held-back forwarding until the node validates; snapshots over `/dex/<net>/book/1`.
+- Limits: 50 orders per maker, 20,000 total, 60 orders/min per peer, 30 min unseen drops, 24 h max life. Cancels are remembered so late re-announcements cannot revive orders.
+- Taking requires a direct connection to the maker for now (discovery/DHT comes later). Not yet covered by a real-daemon test.
+
+## 2026-12-10 — M5 step 3: peer discovery (first part)
+- Sources so far: `[p2p] bootstrap` addresses, the remembered-peers file `peers.txt` (written in the data folder, up to 1000), peer exchange (`/dex/<net>/pex/1`, 20 addresses, asked once per connection), addresses peers report through identify, and mDNS (on by default, `mdns = false` to turn off).
+- dexd keeps `target_peers` (default 8) connections by dialling remembered peers, at most 3 at a time, backing off 60 s up to 1 h after failures. Loopback addresses are only kept on regtest.
+- Seeds, DNS seeds, Kademlia pair providers, NAT traversal, QUIC and peer scoring are still to do. Seeds stay empty until the user supplies them.
+
+## 2026-12-10 — M5 step 4: finding makers by pair
+- Kademlia (`/dex/<net>/kad/1`, in-memory store, always server mode until AutoNAT exists) holds provider records under the key `dex/<net>/pair/<PAIR>`. A dexd with live orders on a pair provides it and renews every 10 minutes. Watching a pair looks up providers (again every 5 minutes), connects to up to 3 and takes a snapshot of their orders.
+- `swaps.take` now connects to the maker by peer id when needed. Tested with a real LTC/RDD swap where the maker and taker knew only a common seed.
+
+## 2026-12-10 — M5 step 5: NAT traversal
+- AutoNAT (v1) works out whether other peers can connect to us (`net.info` shows `reachability`: unknown, public or private). When it says private, dexd asks up to two connected peers that offer relaying to carry connections to it (circuit relay v2); the relayed address is then shared through identify, peer exchange and the DHT. DCUtR tries to turn a relayed connection into a direct one.
+- A dexd relays for others only once it has a confirmed external address (libp2p rule): from AutoNAT, UPnP, or `[p2p] external`. Relay limits are libp2p's defaults (short, small connections), enough for swap messages and the upgrade to a direct connection.
+- UPnP port mapping is on by default (`[p2p] upnp`), off on regtest. Private and loopback addresses are not remembered or shared on mainnet/testnet (mDNS is the exception, for the local network).
+- Tested: reaching a peer only through a relay (localhost). Not tested: real UPnP routers, AutoNAT probes (they need public addresses) and hole punching. These need a real network with at least one machine behind a NAT; to be tried when you have two networks available.
+
+## 2026-12-10 — M5 step 6: peer reputation and bans
+- Each peer has a score (zero or below). Invalid gossip costs 20, an invalid order in a snapshot 10, too many orders per minute 5. One point is earned back every 30 s. At -100 the peer is banned: disconnected, blacklisted in gossip, not dialled, refused on reconnect. First ban 1 h, doubling with each repeat up to 24 h.
+- A peer we have an unfinished swap with is never banned automatically (a ban must not get in the way of finishing a swap; the chain rules protect the funds either way). Manual `net.ban` still applies.
+- Connection limits: 128 inbound, 32 half-open inbound, 3 per peer. Bans are kept in memory only, so a restart clears them.
+
+## 2026-12-10 — M5 step 7: 50-peer simulation
+- `crates/dex-net/tests/sim.rs` (run with `--ignored`, about 35 s): 50 peer networks in one process on real localhost sockets, 3 linked seeds, 10 peers that only dial out (as if behind NAT), every other peer told about one seed only.
+- Measured: all 50 had 3+ peers within 2 s (median 0.9 s); an announcement reached 47 of 50 within 0.2 s with no duplicate deliveries (the 3 missing are the remaining peers not yet in the gossip mesh at that moment); after 10 peers left it reached 39 of 40; a new peer had its first peer in about 25 ms and its first order-book answer in about 25 ms; a restart from the remembered peers had 3 peers in about 25 ms. Localhost has no latency, so real-network times will be longer: the spec targets (2 s warm, 10 s cold) still need checking on real hosts.
+- Peers hold more connections than `target_peers` (median 28): that setting only controls when dexd dials by itself; inbound connections and the DHT add more, up to the 128 inbound limit. To be tuned if it proves costly.
+
+## 2026-12-10 — Restart safety
+- The header chain is saved per coin (`headers-<COIN>-<network>.bin` in the data folder, written when the tip moved, checked every 20 s). On start every saved header is checked again like one from a peer; a file for another checkpoint or a damaged one is ignored or cut at the damage.
+- Bug found and fixed by a real-daemon restart test: a swap resumed after a restart did not see its own funding or the counterparty's claim, because the light client did not read already-scanned blocks again for the contract. Adding a contract now reads blocks again from the swap's start height (`watch_contract`).
+- After a restart the wallet is locked, and claims and refunds need its keys. Swaps now say "Unlock your wallet now" in `user_action`, and dexd logs a warning every minute while unfinished swaps wait for the unlock.
+- (Settled below, 2026-12-10: pre-signed claims and refunds.) Was: should an unattended restart (power cut, reboot) be able to finish swaps without the password? Option A (current): no, the user must unlock; the timelocks keep refunds possible later, but a taker who is away past the maker's refund time can lose the claim. Option B: store each swap's keys unencrypted in the database while it runs (finishes unattended, but secrets sit on disk). Option C: pre-sign refunds at lock time (refund works unattended; claims still need the unlock). Not decided; no change made.
+
+## 2026-12-10 — wallet.rescan and gap extension
+- After each unlock or restore, and on `wallet.rescan`, dexd waits until a coin's chain has been read, moves the receive and change counters past the last address that received coins, watches 20 addresses beyond, and reads again until nothing new turns up (BIP44 gap limit 20). Coins further than 20 unused addresses past the last used one are not found; the counters still move forward only, so an address is never handed out twice.
+- Tested on a real litecoind with coins on receive addresses 5, 22, 41, 60 and change addresses 15, 30. One unexplained failure out of 13 runs (a daemon port possibly still held by the run before); not reproduced.
+
+## 2026-12-10 — Mempool watching
+- Each coin has a mempool watcher: a connection of its own to one peer that asks for transaction relay, fetches announced transactions (at most 1500 per 10 s) and keeps those that spend a watched output. A spend is recognised either by a known output or by the redeem script in the input matching a watched contract. Entries leave when mined or after a day. Nothing else of the mempool is kept.
+- What a swap does with it: only a claim of coin B that shows the secret is acted on before it is mined, so the taker can claim coin A at once. Every other unconfirmed spend is ignored until it is mined, because it can still be replaced or dropped and the swap states that react to spends are final. In the real LTC/RDD swap the taker claimed about 15 seconds before the maker's claim was mined.
+- Not done: unconfirmed funding is not shown, and spends are only seen if a connected peer relays transactions (best effort; the block scan is the fallback).
+
+## 2026-12-10 — Pre-signed claims and refunds (user chose option C: "nobody must lose funds")
+- Why it works for claims too: a signature on an HTLC spend covers the redeem script and the outputs, not the unlock script, so the claim can be signed before the secret is known and the secret put in later. `dex_chain::htlc::presign_spend` signs, `complete_presigned` finishes (and first checks the signature against the contract's key, the secret against its hash, and that the saved spend has the expected form). A test shows the finished spend equals a one-go build byte for byte on LTC, RDD and DIVI.
+- When: the refund of our own funding is signed when the funding transaction is built, before it is broadcast. The claim of the other side's coins is signed once their funding is seen. Both are stored in the swap record (`presigned`, saved with the state, before any broadcast).
+- Use: only when the wallet is locked (key access returns `WalletLocked`); with the wallet unlocked spends are built fresh as before, including fee bumps. A locked wallet cannot bump fees, so the pre-signed fee is fixed at 2.25x (claim) and 3.4x (refund) the normal rate, within the 10% cap.
+- Secret on disk: the maker's secret comes from the recovery words and cannot be re-derived while locked, so the maker's pre-signed claim of coin B stores it. It is useless to anyone else (the payout address is signed into the spend, and the taker's coins need the taker's key) and the maker reveals it at the claim anyway. The journal still never holds it.
+- User-visible: a swap with both spends signed ahead says so and no longer asks for an unlock; `wallet.lock` is allowed while only such swaps run (`SwapsActive` otherwise); the 60-second log warning counts only swaps that still need the wallet.
+- Limit: signing happens on a tick after the counterparty's funding is seen. If dexd is stopped and the wallet locked before that tick, the swap behaves as before (waits for an unlock). A hardware or power failure still needs dexd to be started again before the timelocks run out; no wallet password is needed then.
+- Tested: executor tests with wallets that lock mid-swap (both complete; a locked maker is refunded when the taker vanishes) and a real LTC/RDD swap in which the taker restarts and never unlocks.
+
+## 2026-12-10 — Adversarial swap-message tests
+- `crates/dex-swap/tests/adversarial.rs`: random and damaged bytes, nesting bombs and absurd lengths never panic the decoder; the taker refuses 17 kinds of bad terms (bad keys, block-height locktimes, gaps under 12 h, far-future refund times, bad confirmation counts, too late) without building anything; messages for another swap, out of turn, repeated, or after coins are locked change nothing; an underfunded or unconfirmed contract, or a wrong secret on the chain, never makes the taker lock or claim.
+- `crates/dex-node/tests/proposals.rs` (no daemons needed): bad proposals from strangers never reach the user; the waiting list is capped at 64; garbage and messages for unknown swaps are refused.
+- Two gaps found and fixed: a proposal with an invalid public key was queued (now refused on receipt), and one peer could fill the whole proposal list (now at most 8 per peer; this limit has no automated test because it needs a real peer id).
+
+## 2026-12-10 — Order quantity comes back when a swap ends without a trade
+- When dexd accepts a proposal for one of its own orders, it saves what the swap took and the order it came from (`fill.<swap id>` in the database). When the swap ends `Aborted` or `Refunded` (nothing traded), that amount goes back on offer: added to the live order that descends from the original (same pair, side and price; re-announced under a new id), or, if none is left, a new order for just that amount. Nothing is revived once the original order has expired. A completed swap restores nothing. `Failed` swaps restore nothing either, because coins may be at stake.
+- Swaps that ended while dexd was down are settled at the next start (`start_orders`).
+- Tested with unit tests in `crates/dex-node/src/orders.rs`; not covered by a real two-node run.
+
+## 2026-12-10 — DIVI coinbase maturity per network (settled)
+- Read from Divi's `chainparams.cpp` (master): mainnet `nMaturity = 20` (:184), testnet 1 (:400), regtest 20 (:479, matching the 20 measured on a real `divid` regtest). The `CBetaParams` network (maturity 1) is not one dexd uses. Consensus use: `COINBASE_MATURITY()` returns it and the mempool rejects a spend of a coinbase or coinstake with `tip + 1 - height < maturity`, which equals our rule `confirmations >= maturity` (confirmations count the output's own block).
+- Before this, DIVI used 100 on every network, which held back coins that were already spendable.
+
+## 2026-12-10 — swaps.export, swaps.events and the JSON second copy
+- After every save, each swap is also written as `<datadir>/swaps/<swap_id>.json` (written to a temporary file, synced, renamed; mode 0600). It holds terms, contract scripts, refund times, funding outputs and, when signed ahead, our own refund transaction, so a user can broadcast it by hand with any tool after the refund time even if dexd and its database are gone. It never holds a secret or a key; the maker's pre-signed claim (which contains the secret) is deliberately left out and only reported as `claim_signed_ahead`. A failed write is logged and does not stop the swap: the database is the truth.
+- `swaps.export` returns the same JSON. `swaps.events {swap_id, after}` returns the journal (`seq`, `entry`) after a sequence number, for polling. Entries have no timestamps (the journal does not store any).
+- Not done: a push subscription for events (needs the WebSocket front end, M6), and the T-2h / T-30min deadline warnings in the spec, which should come with it.
+
+## 2026-12-10 — No DNS seeds at first; a master node by IP address (user)
+- There will be no DNS seeds to start. Instead there will be one master node with a fixed IP address, used as the way in. It fits the existing bootstrap design (one source among several, never required).
+- `[p2p] bootstrap` now accepts a plain `ip:port` (and `[ipv6]:port`) besides full multiaddresses. A seed given without a peer id is dialed again and again with growing pauses (15 s doubling, at most 15 min) until it answers; the peer id learned on connecting is remembered in `peers.txt` and in the DHT like any other peer, and the seed is skipped while connected. `dex_net::parse_address` does the reading.
+- `dex_net::default_seeds(network)` is the place for addresses that ship inside the binary; empty until the master node's IP is known. `[p2p] default_seeds = true` (the default) uses them. The full form with `/p2p/<peer id>` is preferred there so dexd checks who answers; a bare IP only trusts whoever is at that address (a seed can introduce peers but cannot touch funds).
+- `docs/master-node.md` says how to run the master node (fixed IP, `external` set so it can relay, key backup).
+- OPEN: the master node's IP address and port (to be filled into `default_seeds`), and whether `net.connect` should also take a bare `ip:port` (it still needs `/p2p/<peer id>`).
+
+## 2026-12-10 — Master node address and M6 high-level calls, part 1
+- The master node is `172.237.100.109:7651` (user; port 7651 suggested by me because it is dexd's default and free on the machine checked). It ships in `dex_net::default_seeds` for mainnet and testnet as a bare `ip:port`; pin its `/p2p/<peer id>` there once its identity key is fixed.
+- `swap.quote`, `swap.start`, `swap.status` and the `dex-cli` shortcuts `quote`, `swap`, `balance`, `receive` are done (spec 06, first part). The planner (`crates/dex-node/src/orders/quote.rs`) is pure code with unit tests for rounding in the user's favour, minimums, caps, the 3-order limit and overflow. A real LTC/RDD swap ran from order to completion through `swap.quote` and `swap.start` only.
+- New error codes 1304 `QuoteExpired` and 1305 `NotEnoughLiquidity`.
+- Choices made: a quote is single-use and lasts 60 s; at most 64 quotes are open; a quote on a fixed `get` that the book cannot fully fill still returns what it can, with a warning (a fixed `give` just spends less); fees are estimates from the coin's default fee rate (250 bytes to fund, 400 to claim).
+- Left in M6: the OpenRPC document and its coverage test, the structured `deadline` object and the T-2h / T-30min warnings (need the push subscription), examples in `docs/examples/`, WebSocket subscriptions, and the embedded web UI with `dex-cli ui`.
+
+## 2026-12-10 — WebSocket subscriptions, deadline warnings, OpenRPC and examples (M6, part 2)
+- `swaps.subscribe` pushes swap steps and the T-2h / T-30min warnings. Notifications are produced by the 5-second swap round from the journal, so latency is up to 5 s; nothing is replayed from before the start. Slow connections get a `missed` notice instead of blocking dexd. The polling call `swaps.events` stays. (The spec named the subscription `swaps.events`; that name was already the polling call, so the subscription is `swaps.subscribe`.)
+- The warning fires once per level per run: after a restart inside the window it fires again. A swap deadline is the one in `SwapInfo.deadline`.
+- WebSocket token: header, or protocol `dex.token.<token>` from the same origin only (spec 06). Tested with a raw handshake (101 and echoed protocol; wrong or missing origin and wrong token get 401) and a real WebSocket client.
+- `docs/rpc.json` is generated (`tools/gen_openrpc.py`, no dependencies beyond Python 3) and checked by `crates/dex-rpc/tests/openrpc.rs`. The check covers method names, dangling schema references, summaries and a few error codes; it cannot see changed parameter names, so regenerate after any API edit.
+- Examples in `docs/examples/` were syntax-checked and run against a dexd with no coins (they stop with the right plain-English error); the full run against a regtest pair is the existing ignored end-to-end test, which uses the same calls.
+- Not done in M6 yet: the embedded web UI and `dex-cli ui`, and `orders.events` / book subscriptions.
+
+## 2026-12-10 — Embedded web UI (M6, part 3)
+- Plain HTML/CSS/JS in `crates/dex-rpc/ui/`, embedded with `include_bytes!` behind the `web-ui` feature (default on), served at `/ui/` by a layer in front of the token check. No framework, no build step, no external resources (spec 06 size budget: well under 300 KB).
+- Security: `Host` check (403 for other names), strict CSP, `nosniff`, `no-store`, no framing, GET/HEAD only. The token travels in the URL fragment and lives in sessionStorage. Everything built with `createElement` and `textContent`, never `innerHTML`.
+- Screens: welcome (create or restore), recovery words, backup check, unlock, swap (typed amount on either side, live quote with a 60 s countdown, start), swap progress (WebSocket plus 5 s polling), wallet (receive, send with a dry-run preview first), history, settings (read-only). `dex-cli ui` opens it.
+- Chosen behaviours: the backup check fetches a new challenge after a wrong answer (the server allows one attempt per challenge); navigation is hidden and hash changes are ignored while the recovery words are on screen; the wallet page updates numbers in place so an open address or half-typed payment is never wiped; swaps show three states (In progress, Completed, Ended without a trade) and the plain-English status sentence.
+- Tested: serving rules by integration test (`crates/dex-rpc/tests/ui.rs`); the whole create, backup, lock and unlock flow in headless Chromium against a real dexd; the wallet, swap, progress, history and settings pages in Chromium against canned responses shaped like the documented types (including hostile text in a swap's reason, shown as plain text). Later the same day, with real litecoind and reddcoind (`crates/dex-rpc/tests/ui_live.rs`, ignored, sets up a funded maker and a locked taker): in Chromium a returning user was refused a wrong password, unlocked, got a quote (5 RDD for 1 LTC), started it, and watched the swap go 20% to 100% and show Completed with 16 steps; wallet and history updated; the browser's own WebSocket handshake (token as protocol, origin sent by the browser) opened and subscribed. NOT yet tested: a screen reader, narrow phone screens, refund paths in the UI, and a second browser engine.
+- Not done: `orders.events` / book view and order creation (maker side) in the UI; the UI only takes existing offers.
+
+## 2026-12-10 — Offers in the UI and `book.subscribe` (M6, part 4)
+- New `book.subscribe(pair?)`: `kind: "book"` (a pair's whole book, top 20 per side) and `kind: "own"` (all your own orders). Implemented by a 2-second check that compares the serialized view with what subscribers were last told and sends only on change, and only while someone is subscribed. I chose this over hooking every place the book changes (gossip, snapshots, expiry, fills, cancels): it cannot miss a change source, and costs nothing when nobody listens. Cost: up to 2 s delay and the whole book per message, which is small at 20 per side. When a pair empties, an empty book is sent so a screen can clear it.
+- The Offers page's form uses the API's own wording (pair in alphabetical order, Sell or Buy of the first coin, price in the second coin per first coin), so no price inversion is done in the browser; the preview total uses exact integer arithmetic, and the server's summary is what is shown after publishing. The page watches the chosen pair automatically.
+- Tested: a unit test of the change detection, a WebSocket test of the pair filter, and in Chromium against real litecoind/reddcoind (taker and maker nodes): preview, publish, own list, the book showing the maker's offer and the user's own, the maker's bids seen over the network, a live update on an open page (no reload) when the maker published, and cancel. NOT tested in the browser: the over-balance error on the form (the same error box is used and tested elsewhere), taking an offer by hand (the Swap page does it by quote).
+
+## 2026-12-10 — Release builds (build.sh)
+- One script builds static Linux (x86_64-unknown-linux-musl) and Windows (x86_64-pc-windows-gnu) programs, using zig as the C compiler and linker through wrappers in `tools/zig/`, so the build needs only rustup and zig. `cargo-zigbuild` would have done the same; installing it was not done, and the wrappers are small.
+- The version in `[workspace.package]` goes up by 0.0.1 on every run, before the build, and is restored if the build fails. Tests run first by default.
+- Checked by the script: Linux programs static and reporting the new version; Windows programs import only DLLs that ship with Windows. The Linux `dexd` was also run by hand (node.info, wallet creation). The Windows programs were NOT run: no Windows machine or wine here. Known Windows gap: no owner-only file permissions (see docs/building.md).
+- First run: 0.1.0 to 0.1.1. dexd is 13.4 MB (Linux) and 11.9 MB (Windows); dex-cli about 0.9 MB.
+
+## 2026-12-11: Windows owner-only data folder; master node runs as a service
+- On Windows, `create_private_dir` now replaces the new folder's access list with full control for the current user only (via `icacls` and `whoami`, both built into Windows). Files made inside inherit it, so the wallet, `p2p.key`, `rpc.cookie` and refund files are private. If this fails, the folder is removed and dexd refuses to start. An existing folder is left as the user set it up. Not yet run on a real Windows machine.
+- The master node (172.237.100.109) now runs dexd 0.1.1 as a systemd user service (`~/.config/systemd/user/dexd.service`, linger on, restarts on failure). The 0.1.0 binary is kept as `~/dex/dexd.0.1.0`. Port 7651 is still blocked by the firewall.
+
+## 2026-12-11: Hardening, first part (M7)
+- **Bans survive restarts.** Active bans (peer, time left, times banned) are written to `bans.txt` in the data folder whenever they change, and read back at start; time spent offline counts. Lengths are capped at the normal maximum (a day), unreadable lines are skipped. A ban on a peer we have an unfinished swap with is still never applied automatically (unchanged).
+- **Connection caps.** `[p2p] max_inbound` (default 128) and `max_connections` (default 160, all connections including ours). The gap leaves room for dexd's own dials, so it can always reach a swap partner. dexd refuses to start if `max_connections` is below `max_inbound` or `target_peers`.
+- **`net.connect` takes `ip:port`.** No peer id needed; the id is learned from the encrypted handshake and remembered (`peers.txt`). Giving `/p2p/<id>` still checks who answers. A banned peer found this way is dropped at once.
+- **Robustness tests instead of cargo-fuzz.** There is no nightly Rust here, which cargo-fuzz needs, so `crates/*/tests/robust.rs` feed thousands of damaged variants of real inputs (transactions, HTLC scripts, addresses, headers, blocks, wire payloads and frames, orders, cancellations, swap messages) plus random bytes to every parser that sees untrusted data. They run with `cargo test` and are deterministic. Real fuzzing with coverage guidance remains worth doing when a nightly toolchain is available.
+- Still open in M7: capping memory per peer for swap/book requests beyond the codec limits, a long fuzzing run, and a review of every `unwrap`/`expect`/index on untrusted data.
+- The master node now runs 0.1.2 (hardening part one); 0.1.1 kept as `~/dex/dexd.0.1.1`.
+
+## 2026-12-11: Relay verified against the real master node (through an SSH tunnel)
+- `cargo run -p dex-net --example relay_check -- <relay address>/p2p/<id> [network]` starts two throw-away peers (no wallet, no coins, no coin networks), connects both to a relay, has the relay reserve a slot for one, connects the other through the circuit and sends an acknowledged message.
+- Run against 172.237.100.109 (dexd 0.1.2, mainnet) with its port reached through `ssh -L`: both peers connected in 125 ms, the reservation was confirmed in 0.2 s, the relayed connection took 77 ms, the message was delivered and acknowledged. The server kept nothing (`peers.txt` stayed empty).
+- Not shown by this test: automatic detection that a peer is unreachable (AutoNAT cannot probe through a tunnel and ignores loopback addresses on mainnet), and real hole punching between two machines behind different NATs. Both need port 7651 open from outside (or a second machine behind a real NAT).
+
+## 2026-12-11: Bitcoin (BTC) added
+- `CoinId::Btc`, ticker `BTC`, 8 decimals, BIP44 coin type 0. Mainnet and regtest parameters in `dex-chain` (`docs/chains/btc.md` says how each value was checked). **No testnet**: dexd skips BTC on testnet with a warning.
+- `PowAlgo::Sha256d` selects Bitcoin's proof-of-work and retarget rules (2015-gap window, no overflow shift); Scrypt keeps Litecoin's. Verified with Bitcoin Core's own test cases and a full header sync from genesis against live peers.
+- Checkpoint 979450 (CANDIDATE, as for the other coins): 11 of 12 peers in 11 netgroups, plus two block explorers.
+- **BTC is not in the default `enabled` list.** Fixed swap fees are unsafe on Bitcoin (see btc.md), and "users can never lose coins" comes first. To use it: add `"BTC"` to `[coins] enabled`. Proposal for the next step: fee bumping by replacement, then switch it on by default.
+- New `[coins.fee_per_kb]` setting (whole coins per kB, per coin): used for swaps and for sends with no fee given; refused outside 1x to 1000x the relay minimum. `Node::fee_per_kb` is now the one place that decides the rate.
+- Confirmations for a swap step on BTC: 6 (PROPOSED, same as LTC). Default fee: 20 sat/vB (DEFAULT).
+- Tools: `crates/dex-spv/examples/header_sync.rs` (full header sync check), `block_check.rs` (parse real blocks), `tools/spikes/probe_peers.py` knows `btc`.
+- Regtest against a real Bitcoin Core v32.1.0 then passed: HTLC fund, claim and refund; the light client; and complete BTC to LTC and LTC to BTC swaps (`docs/chains/btc.md`). The binary was fetched from bitcoincore.org into a scratch folder for the tests only, after checking its SHA-256 and 8 builder signatures with keys from the `guix.sigs` repository.
+- Still needed for BTC: fee bumping.
+
+## 2026-12-11: Fee bumping
+- **What it does.** A claim or refund that has not been mined three block intervals after it was first sent is rebuilt with a 50% higher fee (`fee_for`: base x 1.5^attempt, at most 8 steps), saved, and broadcast. It spends the same contract output, so it replaces the earlier version; only one of them can ever be mined, and both pay the same recipient, so a bump can never cost more than its fee.
+- **Bug fixed on the way.** The bump clock used `last_action_at`, which every rebroadcast restarts. On a coin with 10-minute blocks (wait 30 min) the 10-minute rebroadcast meant the bump never came; the same happened when broadcasts kept failing. The machine now times the bump from the first send of each version (`tx_first_sent`, saved with the swap; older saved swaps load with it empty). `crates/dex-swap/tests/bump.rs` covers Bitcoin-speed and Litecoin-speed blocks, failing broadcasts, confirmed spends and old records; with the old rule restored two of those tests fail.
+- **Replaceable spends.** Claims and refunds now use sequence 0xFFFFFFFD (BIP125 opt-in; still not final, so refund locktimes work). Recorded vectors keep the old bytes (`SpendOptions::rbf` is off by default in the library; the executor turns it on).
+- **Limits.** The first version keeps the 10%-of-amount fee limit. Bumped versions may go past it, but never above half of what the contract holds. The signed-ahead spends (used when the wallet is locked) keep their fixed fee (2.25x claim, 3.4x refund of the base rate): they cannot be raised without the key.
+- **Checked on real nodes** (`crates/dex-wallet/tests/regtest.rs`): Bitcoin Core 32.1, ReddCoin Core 4.22 and Litecoin Core 0.21.5 accept the higher-fee replacement, drop the original from the mempool, and refuse a replacement that pays less. Full BTC/LTC swaps still pass.
+- **Litecoin caveat (found by that test).** Litecoin Core 0.21 ships with `-mempoolreplacement=0`. Nodes left on that default refuse the replacement ("txn-mempool-conflict"), so on Litecoin a bump only helps where nodes (or the miner) take replacements. Litecoin fees are small and its blocks fast, so this is a limit, not a blocker; the original keeps being relayed meanwhile. The test runs the node with replacement switched on.
+- **Still open.** BTC stays off by default until the user decides: bumping starts at 20 sat/vB and climbs 1.5x every 30 minutes (about 100 sat/vB after 2 hours, 500 after 4), which is bounded but not a fee estimate. Also untested: a real fee spike, and anchoring bumps to a live fee estimate.
+
+## 2026-12-11: BTC on by default (user decision)
+- The user chose fixed default fees plus bumping for Bitcoin, the same as the other coins; no live fee reading for now. `[coins] enabled` now defaults to BTC, LTC, RDD, DIVI. A `dexd.toml` written by an earlier version keeps its old list: add `"BTC"` by hand. On a busy day set a higher rate with `[coins.fee_per_kb]`. This replaces "BTC is not in the default enabled list" in the Bitcoin entry above.
+- Still open: reading fee levels (needs a design that avoids central services), and the BTC default start rate of 20 sat/vB.
+
+
+## 2026-12-11: Master node opened and pinned as the built-in seed (0.1.4)
+- Port 7651 is open to the internet (a typo in the firewall rule, 17651, delayed it). Checked from outside with `relay_check` (no tunnel): both peers connected in 68 ms, the relay reserved a slot in 0.2 s, and a message passed B to relay to A. A fresh dexd with an empty config reached the server by itself.
+- `MASTER_NODE` in `dex-net` now carries the peer id (`/p2p/12D3KooWCQhL3Mb41r2ezwEgaLh9oPykn2gWzSJ6XUyqgvjSpta7`), so dexd checks who answers; a test requires every shipped seed to name its peer. The id comes from `p2p.key` on the server: keep that file when moving the node.
+- Deployed: the master node runs 0.1.4 (relay and seed only, `enabled = []`, no coin chains). 0.1.3 and older are kept as `~/dex/dexd.0.1.x`.
+
+## 2026-12-11: First real-NAT test (0.1.4 against the live master node)
+- **Setup:** a dexd on a home network (private 192.168.68.64 behind a router, public 92.28.33.121), UPnP off, built-in seed only, no other config. A second dexd on the same machine, with no seed.
+- **AutoNAT works on a real NAT:** 25 s after start dexd logged `reachability unknown -> private`, asked the master node to relay for it, got a reservation, and listened at `/ip4/172.237.100.109/tcp/7651/p2p/<master>/p2p-circuit/p2p/<self>` with no configuration.
+- **Relayed connection works:** the second dexd, given that circuit address, connected to the first through the master node in about 0.1 s.
+- **Bug found and fixed:** `net.connect` to that circuit address answered `error 1303 ... oneshot canceled` although the connection came up. dexd's own background dialing and the requested dial race; the loser is cancelled, and its failure was reported to the caller (and put the peer in backoff) even though the peer was connected. An outgoing-dial failure for a peer that is already connected is now treated as success (no error, no backoff). Fixed in 0.1.5, which now runs on the master node (0.1.4 kept as `~/dex/dexd.0.1.4`).
+- **Not tested:** hole punching (DCUtR). It needs two machines behind two different NATs; here both peers shared one NAT and the second listened only on loopback, so there was nothing to punch. UPnP was switched off to avoid changing the router; it is untested on a real router. IPv6 untested.
+
+## 2026-12-11: Dial race fixed properly; `dex-cli check`; unwrap review (release 0.1.7)
+- **The 0.1.5 dial fix was only half of it.** It covered a failed dial that arrives after the peer is connected. The new test `two_dials_at_once_through_a_relay_both_succeed` (two dials at once to one relayed address, the same race as dexd's 3-second background dialing against `net.connect`) failed every time with it, with the real error `oneshot canceled`: the failure of one dial reached the waiting caller while a sibling dial was still running. dexd now counts its own running dials per peer (`dialing`, `dial_counted`, `still_dialing`) and reports a failure only when the last one has failed; a connection clears the count. Both orders are covered; the test fails without the new logic and passed 6 of 6 runs with it. The 0.1.5 build on the master node has the half fix: harmless there (it does no `net.connect`), but 0.1.6 should replace it.
+- **`dex-cli check`** (no dexd needed): data folder permissions (Unix mode, or the Windows access list via `icacls`, flagging Everyone / Users / Authenticated Users), token file present, dexd answering, wallet, peers, reachability, coin sync. It never prints the token or any key. Exit code 1 when a problem is found. `docs/windows-test.md` is the sheet for the Windows tester. The Windows-only code compiles; it has not run on Windows.
+- **Unwrap/expect/index review of the non-test code of net, spv, swap, chain, node, rpc and dexd** (26 `unwrap`/`expect`/`panic` sites): every one is guarded by a bounds-checked `take`, a startup-only call, a constant, or an earlier emptiness check. Network-announced counts are capped (`count()`, `n.min(1024)`, 8 MB payload limit, 2000 headers, 64 KB / 512 KB request and response frames) and the order-snapshot parser slices with `get`. One site depended on runtime state (`peer.rs`: a duplicate block hash could have reached an `expect`): it now returns an error. Not covered: arithmetic overflow (release builds wrap), and per-peer memory beyond the frame limits (still open).
+
+## 2026-12-11: First test with a friend's Windows dexd: hole punching works; a crash found and fixed (0.1.8)
+- **Setup:** a friend ran dexd (Windows, a home network in another place: LAN 192.168.2.x, a different public address from mine) with the default config. All four coins synced within about 11 s; it found no UPnP router, decided `private` after 25 s and took a relay slot on the master node, as designed.
+- **Hole punching works between two real NATs on different networks.** My dexd learned of the friend's circuit address from the network, connected through the master node, and `dcutr` made a direct connection about 0.1 s later ("direct connection ... made through hole punching"), twice in a row. dexd uses no TCP port reuse setting of its own; libp2p's hole-punch dial does what is needed.
+- **Crash found (all builds up to 0.1.7):** about 25 s later, when AutoNAT said `private` and the first relay reservation succeeded, dexd panicked in libp2p ("entered unreachable code", `handler/either.rs`). Cause, read from libp2p-relay 0.22 source: its relay *server* switches itself on and off with the node's external addresses, and on a switch it sends "status changed" to every connection it has seen, including relayed ones, whose handler is a dummy that cannot take it. Any dexd that holds a relayed connection when its first external address appears dies, and with `panic = "abort"` the whole daemon goes. (My solo NAT test missed it: there the relayed connection came after the reservation.) The master node is exposed to the same bug whenever its external addresses change while a relayed connection exists.
+- **Fix:** dexd sets the relay server's status itself (`sync_relay_status`): off at start; on only while it has an external address that is not a relay's circuit address (confirmed by AutoNAT, mapped by UPnP, or declared by hand), and a change is made only when no relayed connection is open (`relayed_conns`). A node reachable only through a relay no longer advertises relay service, so private peers stop being chosen as relays. A peer reached only by hole punching is never chosen as our relay (`hole_punched`). Manually declared addresses (`[p2p] external`, `net.add_external`) are now recorded by dexd (libp2p emits no event for them).
+- **Tests:** `getting_a_relay_reservation_while_holding_a_relayed_connection_does_not_crash` (fails with the exact libp2p panic when the old automatic behaviour is put back, passes with the fix) and the dial-race tests. After the fix the same real run: hole punch in 0.1 s, `private` at 25 s, reservation on the master node only, no crash, still running after 60 s.
+- **Friend's build:** the Windows dexd in the test was an older build (0.1.7 or earlier) and has the crash; it advertises relay service while private. It should be replaced by 0.1.8.
+
+## 2026-12-11: Fee-spike swap test on real Bitcoin Core
+- `crates/dex-node/tests/swap_fee_spike.rs` (ignored; needs BITCOIND and LITECOIND): a full swap, Bitcoin locked first and Litecoin second. From the moment the taker starts claiming its Bitcoin, the test mines Bitcoin blocks with `generateblock` holding only transactions that pay at least 50 sat/vB (a fee market that rose), and moves the taker's swap clock forward 5 minutes per second (`Node::advance_swap_clock`, a Rust-only test hook; dexd never calls it).
+- **Result:** dexd sent three versions of the claim, 25.6, 38.5 and 57.7 sat/vB (the first is above the nominal 20 because the size estimate is above the real size); the first two sat in the mempool unmined, each was replaced by the next, the third was mined, the swap completed on both sides, the replaced versions were gone, and the taker received 99,982,000 of 100,000,000 satoshis (18,000 fee, far under the half-of-contract cap).
+- **The test catches the original bug:** with the old bump clock (restarted by every rebroadcast) the claim stayed at 25.7 sat/vB for the whole run and the swap never finished: the maker had its Litecoin and the taker's Bitcoin claim never confirmed. That is the loss scenario the bumping exists to prevent.
+- Not covered: a spike that outlasts all bumps (attempt 8 pays 25.6x the base, capped at half the contract), a spike on the refund path, and bumping while the wallet is locked (the signed-ahead spend keeps its fixed fee; a spike then needs the user to unlock the wallet).
+
+
+## 2026-12-11: Wallet scan progress, on the console and in the web page
+- **Why:** a user saw "up to date" on each coin card and, in the same card, "Still reading the chain for older coins…", while the console said every coin was `synced`. Both were true: the console reports the header sync; the wallet scan (whole blocks, looking for the wallet's addresses, once after the first unlock or a restore) is separate and logged nothing.
+- **What now:** `SyncStatus` has `scan_from` and `scan_active`; `wallet.balance` returns `scan_from` (additive; `docs/rpc.md`). The console prints `COIN: reading N blocks for your wallet` when a scan starts (more than 20 blocks behind), a progress line every 10 s (`... | 1,324 of 2,451 (54%)`), and `COIN: wallet scan finished after N s: your balance is complete`. A scan a few blocks behind the tip is normal and silent. The web page shows `Reading blocks for your wallet: 1,820 of 2,540 (72%)` per coin. Pure function `ScanLog::step` is unit-tested.
+- **Measured on mainnet with a new wallet** (checkpoint to tip): LTC 807 blocks in 69 s, RDD 2,451 in 74 s, DIVI 2,573 in about 6.5 min (still running when the test was stopped), BTC about 0.6 blocks/s (237 blocks, several minutes: Bitcoin's blocks are about 1.5 MB). A restore without a creation date scans from the same checkpoints.
+- **Not done:** the wallet page still lets the user try to send during a scan (it warns that the balance may be incomplete); sending is not blocked.
+
+## 2026-12-11: The wallet page looks every 2 seconds while something is syncing
+- The wallet page used to refresh every 10 s, so scan progress and balances lagged dexd by up to 10 s. It now checks every 2 s while any coin is still syncing or the wallet scan is running, and every 10 s otherwise; one request at a time. Swap progress and the order book were already pushed over the WebSocket; chain sync, scan progress and balances are still polled (a subscription for them is a possible later change).
+
+## 2026-12-11: "up to date" only when the wallet has been read too
+- The coin cards and the Settings table said "up to date" as soon as the headers were current, while the wallet scan was still reading blocks. A coin now shows `syncing N%` while headers are behind, `reading blocks N%` while the wallet scan runs, and `up to date` only when both are done (`coinState` in the page script; its six cases were run with node). The console and `coins.list` still say `synced` for the header state alone, which is what they measure.
+- Still open: `swap.start` checks that coins are synced, not that the wallet scan is finished; an incomplete balance during a scan could show as "not enough funds". Worth a warning or a wait in `swap.quote`.
+
+## 2026-12-11: The wallet scan is saved and restored across restarts
+- **Why:** headers were already cached, but the wallet scan (which blocks were read, the coins and history found) lived in memory only, so every restart read every block from the checkpoint again (LTC about 70 s, RDD about 75 s, DIVI about 6.5 min, BTC several minutes).
+- **What is saved:** per coin, `ScanState::snapshot` (origin height, watched scripts, the hashes of the newest 500 blocks read, coins, history, spends with their transactions, paid scripts). It is stored in the redb `meta` table under `scan.v1.<COIN>.<network>`, written at most every 10 s and only when something changed (`ScanState::generation`), and only while the wallet is unlocked.
+- **Security:** the file lists addresses, balances and history, so it is **encrypted and authenticated** with XChaCha20-Poly1305 under a key = HMAC-SHA256(recovery seed, "dexd/local-seal/v1" + label) (`Wallet::seal_local`/`open_local`). The key is never stored and exists only while the wallet is unlocked. Without the seed nobody can read it, and nobody can write one dexd accepts (so no forged "the counterparty locked their coins" for the swap engine); a flipped bit, another wallet, another coin/network all fail to open and are ignored. A replayed older file is harmless: its blocks are checked against the chain and reading carries on from there.
+- **When it is used (`ScanState::restore`, all or nothing, changes nothing on refusal):** it watched every script the wallet watches now (else a new address could have been paid in blocks it read); it started reading no later than this dexd would; it is internally consistent (consecutive blocks, nothing refers to unread blocks, transactions parse with no extra bytes, counts bounded); and its newest blocks are on the best chain — blocks a reorg removed while dexd was off are undone, and if none match it is discarded. A reorg deeper than the 500 kept hashes starts the scan over (`tail_floor`). On any refusal the blocks are read again, as before, and the console says why.
+- **Tests:** unit (exact round trip and identical continuation; every refusal; every truncation; 3,000 random corruptions never panic; reorg while off; deeper-than-tail reorg; generation changes), sealing (every flipped byte refused, wrong wallet, wrong label), and `crates/dex-node/tests/scan_restart.rs` against a real litecoind (restart with the peer gone: balance, history and scanned height come back from disk). Mutations (no superset check, no origin check, no chain check, no tail guard) each make a test fail. The count-bound check is belt and braces: without it the loop still stops at the first missing item.
+- **Also:** the scan report on the console now stays quiet while the header sync is not `synced` (peers coming and going made the verified height jump and printed a false "finished").
+- **Not done:** a swap contract added in the last 10 s before a crash is not in the saved scan, so that restart reads everything again (slow, never wrong). Saving is not done at shutdown (at most 10 s of reading is lost).
+
+## 2026-12-11: First Windows `dex-cli check` result (a tester, release 0.1.8)
+- `dex-cli.exe --datadir C:\dextest\data check` on Windows (x86_64): all checks passed. The `icacls` folder check found one account (`LAPTOP-…\kay_p`, full control), the token file exists, dexd answered on 127.0.0.1:7650, no wallet yet, 1 peer connected 10 s after start, reachability still `unknown` that early. BTC and LTC `synced`; RDD and DIVI `syncing` with height equal to the peers' height: expected, these chains need peers from 3 network groups before blocks count as verified and RDD had 2.
+- Still unverified on Windows: wallet create/unlock, the web UI step (`dex-cli ui` via `cmd /C start`), a swap.
+
+## 2026-12-11: Live events for the web UI (`events.subscribe`)
+- **Why:** the page polled on timers, so scan progress, balances and sync state lagged dexd by up to 10 s. Swap progress and the order book were already pushed.
+- **Design:** a "something changed" push, not a state stream. Each subscriber gets `hello` (all topics, also after a reconnect) and then `changed` with topic names (`wallet`, `coins`, `network`, `history`, `swaps`); the page calls the usual RPC for what it shows. dexd finds changes by hashing what each topic's methods return, twice a second, per subscriber, and only while someone is subscribed (`Node::change_marks`, `ChangeTracker`): no hooks in every place that mutates state, so a new source of change cannot be forgotten, and bursts are coalesced by construction. Cost per tick is a few small serialisations.
+- **Page:** one socket kept across views (`feed` in app.js), reconnecting with 1 s to 10 s backoff; views register with `onChange(topics, fn)` (cleared on page change; the header's wallet-state refresh is kept); a view's redraw is `serial` (one at a time, once more if asked meanwhile). Polling stays as a slow safety net (30 s while the socket is up, the old 2 s/10 s without it).
+- **Tested:** tracker unit tests; an RPC test (hello with all topics, silence while idle, `wallet` after a wallet is created and not `coins`/`network`, a second subscriber gets its own hello, wrong token refused); the page's socket logic run in node against a fake WebSocket (token as sub-protocol, topic dispatch, one failing view does not stop others, kept vs cleared handlers, reconnect and capped backoff, slow poll while connected, `serial` coalescing); and a node client against a real dexd (hello at once; unlock gives `wallet,history` in under a second; while scanning `wallet` about once a second). Not run in a real browser.
+- **Auth note:** a WebSocket from a page needs the same `Origin` as the host for the `dex.token.` sub-protocol (a feature: other sites cannot use it); non-browser clients use the `Authorization` header.
+- **Not done:** orders (`book.subscribe` already pushes them), swap-needs-your-attention notices, per-topic payloads.
+
+## 2026-12-11: Progress rings on the coin badges
+- Each coin's state pill (wallet cards and the Settings table) now starts with a small SVG ring: amber and filling while headers are syncing or the wallet is reading blocks (the arc is the same percentage as the words); a quarter arc that turns slowly while there is nothing to measure yet (connecting); green, full, with a tick once both are done. The words stay (the ring is `aria-hidden`), colours come from CSS variables for light and dark (`--ring-busy`, `--ring-done`), the turning and the pop on completion only run when the system allows motion, and nothing is inline (the rings are built with DOM calls, so the strict Content-Security-Policy is unaffected).
+- Checked: the ring and badge logic in node (arc lengths, clamping, NaN, done), and rendered in headless Chromium in light and dark. Not seen on a live page yet. Not in a release: 0.1.9 does not have it.
+- Fix (same day): the "up to date" badge blinked every few seconds. Cause: every redraw (live notices about peers, heights or balances arrive every few seconds) rebuilt the pill, which replayed the completion pop animation. Now the wallet card only replaces its pill when the words change, and the pop plays only on the busy-to-done transition (class `pop`), never in the Settings table.
+- Wallet cards no longer repeat the scan in words ("Reading blocks for your wallet: N of M" and "Still reading blocks: the balance may be incomplete."): the pill with the ring already says it. Its hover text keeps the numbers and the "balance may be incomplete" note. Other warnings (such as older coins missing after a restore) still show. The console and the `warnings` field of `wallet.balance` are unchanged.
+- The wallet card said "ready to use" under the balance even while the coin was still syncing or the wallet was being read. It now says "ready to use" only when the pill says "up to date", and "found so far" otherwise. Sending is still possible during a scan (a payment can only spend coins the scan has found, and the network rejects one that was already spent); whether to block it, and whether `swap.quote` should wait for the scan, is open.
+- **Sending is switched off while the wallet is being read.** `wallet.send` (also as a dry run) now fails with the new error `1207 WalletScanning` ("still reading blocks for your wallet (N% done), so your balance is not complete yet") while that coin's scan is behind, and the wallet card's Send button is disabled (with a hover note) until it catches up. Checked in `crates/dex-node/tests/send_scanning.rs` (fails with the check removed) and the real-litecoind send test still passes. Not covered: `swap.quote`/`swap.start` do not check the scan yet; coins whose headers are still syncing but whose scan is level are not blocked.
+  - Correction found by the mutation run: the server already refused payments during a scan (inside `build_payment_tx`, as `ChainUnavailable`, "still reading … blocks for your wallet"), so no payment could be built from a partial balance before today either. What is new: the specific code `1207` with the percentage, the refusal before any other work, and the disabled Send button (the page used to let people fill in the form and then fail).
+- **Swaps and offers wait for the wallet scan too** (same day): `require_wallet_read(coin)` (error 1207) is now also checked in `orders_create` (the coin the offer promises: base for sell, quote for buy), `swaps_take` and `swap_start` (the coin the user gives), in addition to `wallet.send`. `swap_quote` does not fail: while the scan is behind it replaces the low-balance warning, which would be wrong, with "still reading blocks for your COIN wallet (N% done). The swap can be started when that has finished." Tested: shared check and progress, offers refused on both sides (`send_scanning.rs`); the real-node swap tests were re-run for regressions. Not covered by a test of their own: the `swap_start` and `swaps_take` refusals (they need a quote or an order in the book, which need the peer network); a maker's incoming-proposal path is protected only by the payment builder's existing check.
+
+## 2026-12-11: phones control a dexd running elsewhere (option 1)
+
+- **Decision:** the phone is a remote control for a dexd that runs on a desktop or an always-on machine. dexd does not run on the phone for now. The phone connects through the same JSON-RPC and `events.subscribe` as the web UI.
+- **Why:** swaps have deadlines, so dexd must stay online. Android kills background apps unless a foreground service keeps them alive, and iOS does not allow a background daemon. A remote control works on both and needs the least new code.
+- **Order of work:** (1) pairing and per-device tokens in dexd, designed for any client (a QR code can carry the address and a one-time code); (2) make the web UI work on a phone, installable as a PWA; (3) a Flutter app later, only if push notifications or biometric approval prove worth a second UI.
+- **Today:** RPC listens on 127.0.0.1 only and refuses other addresses unless `allow_remote = true`; the master token is `rpc.cookie`. An SSH tunnel to the desktop works in principle but is untested, and is not pairing.
+- **Open questions for the pairing proposal:** view-only and spending-limit tokens; whether remote sends need the wallet password each time; HTTPS or VPN requirement for remote access; how a paired device is listed and revoked.
+- **Not decided:** an Android app with dexd inside, and a native mobile app using the Rust core as a library. Both are possible later.
+
+- **Pairing proposal written** (2026-12-11): `docs/pairing-proposal.md`. Nothing decided or built. Open: transport (VPN, pinned self-signed HTTPS), roles (View default), password on every remote send, spending limits.
+
+## 2026-12-11: pairing choices (answers to `docs/pairing-proposal.md`)
+- **Transport:** dexd's own HTTPS with a certificate pinned at pairing (QR carries the fingerprint). VPN support is set aside for now, not rejected. Plain HTTP stays loopback-only. Still unverified: whether iOS Safari and Android Chrome accept this well enough to install the UI as a PWA; test it first on a real phone.
+- **Roles:** the user wants a paired phone to be able to have **full control**. Full means everything except what is never allowed remotely (creating or restoring a wallet, showing recovery words, managing paired devices, shutdown). View and Trade stay available as lower roles.
+- **Password:** every send from a paired device needs the wallet password, typed on the phone, even if the wallet is already unlocked on the desktop.
+- **Spending limits:** agreed that a paired device cannot spend until a limit is set.
+- **Unclear, to confirm before building:** "full control" and "no spending until a limit is set" pull in different directions. Recorded reading: Full is the highest role a user may choose, not the silent default; a new device starts with the role picked at pairing, and spending needs a limit set (which for Full may be "no limit", chosen explicitly).
+- **Answer to the Full-versus-limit question** (2026-12-11): "1 full node" taken as "Full, no limit": a Full device may spend with no limit, chosen explicitly at pairing; the password is still required on every remote send. Please correct this if it was meant differently.
+- Draft role table added to the proposal (section 11); a phone-test page for the pinned certificate is in `tools/phone-cert-test/` (throwaway, not part of dexd).
+
+## 2026-12-11: small hardening while the user was away (not in a release yet)
+- **Crash note:** dexd now writes `crash.log` in its data folder when it panics (time, version, thread, source line, message cut to 1000 characters; no backtrace, no wallet or swap data; owner-only; old notes dropped past 64 KB so a crash loop cannot fill the disk). Release builds abort on a panic, so before this a crash left nothing behind. Tested in `bins/dexd/src/crash.rs`. Not seen with a real crash.
+- **Proposals expire:** a swap proposal from another peer that nobody accepts or rejects is now forgotten after 1 hour. Before, they stayed until restart, so 8 peers (8 each) could fill the 64 waiting slots for good and shut every other proposal out. Tested, and the test fails with the expiry removed. A maker still sees `swaps.proposals` empty after an hour; the taker's own side times out through its normal swap rules.
+- **Other per-peer limits checked, no change needed:** message sizes (64 KB swap messages, 512 KB responses, 1 KB orders, 32 KB gossip), connections (128 incoming, 160 total, 3 per peer, 32 pending), 50 orders per maker and 20,000 in total, 8 waiting proposals per peer and 64 in total.
+- **Taking an offer** now checks the wallet scan before it calls the maker (it used to call first). New test in `orders.rs` (fails with the check removed). `swap_start` is still untested for this: its earlier "chain still syncing" check comes first, and getting past it needs real synced nodes.
+
+## 2026-12-11: DIVI <-> RDD swaps tested on real nodes; a DIVI sync stall fixed
+- **First full swaps with DIVI.** `crates/dex-node/tests/swap_divi.rs` runs complete swaps between two dexd nodes on real `divid` and `reddcoind` (regtest), in both directions (RDD for DIVI, DIVI for RDD). Both pass: both sides paid, balances checked. DIVI had passed only the HTLC-level test before. Run with `DIVID=... REDDCOIND=... cargo test -p dex-node --test swap_divi -- --ignored --nocapture --test-threads=1`. Still not run: BTC or LTC with DIVI, anything with DIVI on testnet or mainnet, anything on Windows.
+- **Bug found by it, fixed (`crates/dex-spv/src/peer.rs`):** DIVI peers do not answer `getheaders`, so dexd asks for `getblocks` and, at the tip, waits for single-block announcements, ending the wait after 5 s of quiet. When blocks arrived more often than every 5 s the wait never ended and dexd's DIVI chain stopped moving (in the test it stuck at block 64 while the node went on to 149, and the swap stalled with the taker's coins never confirming). The wait now also ends 2 s after the first announcement. On the real DIVI chain (about one block a minute) this would have shown up only rarely, but it was a stall nobody would have seen coming. Checked by the swap tests above (the first run stalled, the second did not), the DIVI peer test and the DIVI wallet scan test. No separate unit test: it needs a fast-mining DIVI node, which the swap test provides.
+- Test harness notes: DIVI regtest mines with `setgenerate N` into divid's own wallet, which then sends to dexd's address; RDD regtest can mine only up to about height 89, so the test mines RDD sparingly during the swap.
+
+## 2026-12-11: swap confirmations for RDD and DIVI lowered from 30 to 10
+- **Decision (user):** 30 confirmations (about 30 minutes) was too long to wait. RDD and DIVI now need 10 (about 10 minutes at 60 s blocks). LTC stays 6. PEC stays 30 (not in use yet). Changed in `crates/dex-chain/src/params.rs` and `docs/chains/rdd.md` and `divi.md`. RDD regtest was already 6.
+- **What the number protects against:** a coin's lock being undone by a chain reorganisation after the other side has acted. If the maker reveals the secret by claiming the taker's coins and that lock then vanishes in a reorg, the maker's own coins can still be claimed with the secret. Ten blocks is a shallower margin than thirty on two proof-of-stake chains whose headers a light client cannot fully verify (dexd relies on checkpoints and agreement of peers in different networks). The risk is real but small on chains with honest stake distribution; I could not measure it here.
+- **Side effects, all by design in the existing code:**
+  - Swaps in progress keep the confirmation counts they started with.
+  - A dexd that still uses 30 refuses a proposal asking for 10 ("confirmation counts below its own minimum"), so both sides need the new version. The master node and the tester's Windows copy are older until a new release.
+  - The deep-disagreement pause (`swaps_paused`) uses the same number as its depth, so it now triggers when peers disagree 10 blocks deep instead of 30: more sensitive, so safer.
+  - Timelocks are computed from the confirmation time; the 12-hour floors dominate, so they barely change.
+- Tests: the workspace tests pass. The real-node DIVI and RDD swap tests use regtest values, so they do not exercise 10 as such.
+
+- **Checklist for the first real DIVI <-> RDD swap** written: `docs/two-machine-test.md` (2026-12-11). Not yet followed by anyone. Commands taken from `dex-cli --help` and `docs/rpc.md`; not run against a mainnet dexd.
+
+- **UI guide written** (`docs/ui-guide.md`, 2026-12-11) from the page's code; not checked against a live page.
+
+## 2026-12-11: pairing, stage A built (devices, roles, revoke; no remote listener yet)
+Follows `docs/pairing-proposal.md` and the choices of the same day. What exists now, all on the local listener:
+- **Paired devices** (`crates/dex-rpc/src/devices.rs`): each has its own random 256-bit token, stored only as a SHA-256 hash with a name, a role and a last-seen time in the database (key `devices.v1`); they survive restarts; at most 16. A one-time code (128 bits, two minutes, one use, at most three open) is made by `pair.start`; the phone sends it to `POST /pair` (no token) and waits; the owner approves at this computer (`pair.approve`, or `dex-cli pair`) and only then does the phone get its token. Ten wrong codes in a minute stop all pairing for the rest of it. A phone that gives up leaves no device behind.
+- **Roles:** `view` (default) and `full`. `trade` exists in the code but cannot be chosen (it needs the spending limits not built yet). Each method's need is listed in `devices::classified`; anything unlisted is local-only, and a test (`every_served_method_has_been_classified`) fails when a new method has no entry. Never open to a device: `wallet.create`, `wallet.restore`, `wallet.backup_challenge`, `wallet.confirm_backup`, `node.stop`, `pair.*`, `devices.*`. Checked per call, per call inside a batch, and per notification (`guard.rs`), as error 1400. A call with no login at all is refused.
+- **Revoking** (`devices.revoke`, `dex-cli unpair`): the token stops working at once; calls on an open connection are refused; open subscriptions (`events`, `swaps`, `book`) stop within a second.
+- **Password on every real send from a device** (decided earlier): `wallet.send` gets an optional `password`; a device without the right one gets 1004 before anything else. Local programs do not need it. A dry run needs none.
+- **New error codes** (added, nothing renumbered): 1400 `NotAllowed`, 1401 `PairingFailed`. `dex-cli`: `pair [view|full]`, `devices`, `unpair <id>`. Documented in `docs/rpc.md`; `docs/rpc.json` regenerated (55 methods, 28 error codes).
+- **Tested:** unit tests of the pairing logic, and `crates/dex-rpc/tests/pairing.rs` (6 tests: roles, batches, revoke on an open connection, one-use codes, password on send, all methods classified). Mutation checks: with the guard removed 3 tests fail; with the subscription cut removed the revoke test fails. Also run by hand against a real `dexd` and `dex-cli pair` with `curl` as the phone.
+- **Not built yet:** a listener other computers can reach (HTTPS with a pinned certificate), the page's use over it, the pairing page and QR code, a phone layout, spending limits (`trade`), expiry of device tokens, a per-device password-guess limit (each try costs one wallet unlock, so a thief with a stolen full-role phone can guess passwords slowly; the 16-device and revoke controls are the only brake). Nothing here is reachable from another computer: the master token is still local only, and the local listener refuses other addresses unless `allow_remote` is set (do not set it).
+
+## 2026-12-11: Mobile pairing, stage B (HTTPS listener) built
+
+- `[remote]` in dexd.toml (`enabled = false` by default, `listen = "0.0.0.0:7652"`, `names = []`). When on, dexd serves its web page, `POST /pair` and the JSON-RPC/WebSocket API over TLS (rustls, ring) with a self-signed ECDSA certificate (397 days, regenerated when the names change or it nears expiry; files `remote-cert.der`, `remote-key.der`, `remote-meta.json`, owner-only).
+- The master token (`rpc.cookie`) is never accepted on this listener; only device tokens. The page is served only under a `Host` the certificate covers; the CSP allows only `wss://`. Max 32 connections, 10 s handshake limit.
+- `pair.start` now returns `url` (with `#pair=<code>`) and `fingerprint` when the listener is on; `dex-cli pair` prints a QR code, the address and the fingerprint.
+- Web UI: pairing page (name, waits for approval), device token in localStorage (master token stays in sessionStorage), password field in Send for paired devices, "This device" card in Settings, phone layout (max-width 640px). A paired device cannot create or restore a wallet.
+- Not yet verified: a real phone's behaviour with the self-signed certificate (`tools/phone-cert-test`), the UI in a real mobile browser, Windows build with TLS, size cost of the TLS dependencies.
+- The web UI (Settings → Paired devices) does the whole pairing on the computer: pick a role, scan the QR code, approve the named device, list and remove devices. `pair.start` returns `qr` for this.
+
+## 2026-12-11: Suggested price when making an offer
+
+- Source: other people's offers only (option 1). `book.get` returns `suggested_price`/`suggested_basis`: halfway between the best selling and best buying offer, or the one side that exists, or none. Own offers are ignored. No outside price feed (it would send the user's IP to a third party); an opt-in feed stays a possible later option.
+- The Offers form fills the price box with it only while the person has not typed a price, shows where it came from, and offers a "Use this price" button. It never publishes anything by itself.
+- The form warns when the typed price is more than 10% from the suggestion (10% is my proposed default; the user agreed to option 1 but was not asked again about the figure: change it if wanted).
+- Not covered yet: no suggestion from completed swaps (could be faked).
+
+## 2026-12-12: Outside price hints for empty books (opt-in)
+
+- Decision (user): option 1 with CoinGecko and CoinPaprika, and where only one lists a coin (DIVI is not on CoinPaprika) use CoinGecko alone, labelled as rough.
+- `[prices] enabled = false` by default. When on, dexd asks api.coingecko.com (one request) and api.coinpaprika.com (one per coin it lists) every 10 minutes for US dollar prices of the coins it follows. Those sites see the computer's internet address and the coin names; nothing about the wallet, offers or amounts.
+- Used only when nobody else has offered on the pair, and never to accept an offer, work out an amount or run a swap. Other people's offers always win.
+- Rules (crates/dex-prices): two sources must be within 15% or the coin gets no price; a single source is allowed but labelled; a quote older than 1 hour, or a snapshot older than 30 minutes, is dropped; a price that is not finite, not positive or absurd is dropped. Prices are read as numbers and kept as scaled integers (US dollars times 10^18) only for comparing and dividing; this is a hint, not an amount.
+- Own HTTPS GET (rustls, public web roots from `webpki-roots`): no redirects, no compression, 256 KB and 20 s limits.
+- Measured 2026-12-12: BTC, LTC and RDD agree between the two services to about 0.05%; DIVI only on CoinGecko. RDD trades about $4,800 a day and DIVI about $26,000, so prices are rough.
+- `book.get` gains `suggested_source` (`offers` or `outside`). The UI adds "Small coins trade very little" for outside prices and mentions `[prices]` when there is no suggestion.
+
+## 2026-12-12: Offer form order and price display
+
+- The offer form asks for the pair first, then Sell/Buy, amount and price (user request).
+- Suggested prices are tidied for reading (user request: whole numbers for low-value coins): 100 or more is a whole number, 1 to 100 has two decimals, below 1 keeps four significant digits so a small price never shows as 0. Only the suggestion is rounded. The order book, "Your offers" and the market line show the exact price with trailing zeros dropped, because rounding a price people trade at could hide a real difference.
+
+## 2026-12-12: Offers stay open until cancelled
+
+- User request: offers should by default stay open indefinitely (no auto-cancel). The form has no end time any more.
+- How: the network rule stays (a signed order lives at most 24 hours; dexd now uses 10 minutes, see below), because offers from a dexd that has gone away must leave other people's books soon. Instead dexd signs an "until cancelled" order again (new id, same terms, fresh hour) once under 4 minutes remain, while it runs, the wallet is unlocked, the wallet is fully read and it still holds what all open offers promise on that coin. Otherwise it does not renew and logs why.
+- If the offer ran out (dexd was off, wallet locked), it is kept, hidden from others (`live: false`, shown as "Paused: unlock your wallet"), and republished once the conditions hold. It is never published without the coins being there.
+- `orders.create` without `expires_in` means until cancelled; with `expires_in` the old fixed end applies. `OrderInfo` gains `until_cancelled` and `live`. The saved file gains a third column (old files still load).
+- Not tested: a real renewal with funds (needs a funded wallet; the pieces are tested separately).
+
+## 2026-12-12: Offers live 10 minutes on the network
+
+- Question: should an offer stay visible when its dexd is offline? No: a swap needs both dexd instances online, so such an offer cannot be taken. Decision (user): a signed offer lives 10 minutes (was 1 hour) so a dexd that has gone away leaves other people's books within 10 minutes and the book feels fresh. 5 minutes was considered and set aside for now (more races at renewal, and clock differences between computers would matter more).
+- dexd signs an "until cancelled" offer again once under 4 minutes remain, so about every 6 minutes. A take that names the previous id is still honoured for 2 minutes after a renewal (`replaced` map), so a taker who pressed the button just before a renewal is not refused.
+- Open: check how dexd copes with a computer clock that is a few minutes wrong (offers carry timestamps; the allowed future skew is 5 minutes).
+
+## 2026-12-12: Clock check
+
+- Finding: dexd had no clock check. With offers living 10 minutes, a clock behind by 10 minutes or ahead by more than 5 makes offers invisible to others without any message (offers carry created/expires times; the order rules allow 5 minutes of future skew). A clock more than 2 hours behind also makes the light client reject new blocks. The swap engine itself was already safe (timelocks start from the later of the local clock and each chain's time).
+- Decision (user: "yes please"): measure the difference from the time every coin peer sends in its handshake (`version` message; it was being thrown away). The median over at least three different addresses counts. From 60 s the owner is warned (node.info `clock_warning`, banner on every page, row in Settings, shown to the user in plain English). From 240 s `orders.create` is refused (new error 1600 `ClockWrong`) and "until cancelled" offers are not renewed. dexd never changes the clock.
+- Measured on this machine, 2026-12-12: 23 peers, median 0 s.
+- Not covered: a clock that is wrong in a way the peers cannot see (nothing to compare with when fewer than three coin peers are connected); coin sync with a clock more than 2 hours behind still fails as before, but is now explained by the warning.
+
+## 2026-12-12: Coin badges in the web page
+
+- User request: coin logos so coins are easy to spot. Done as simple round badges drawn in the page (colour and the coin's first letter), not the official logos: the official artwork is the projects' trademarked branding and the page may load nothing from outside, so using it means adding the files ourselves. The ticker is always written next to the badge, so colour is never the only clue. If you want the official logos, supply the image files (SVG preferred) and we can serve them from dexd (`img-src 'self'` already allows it).
+- Shown on: wallet cards, the Swap page's coin choices, the Offers form labels, the order book titles and market line, Settings, History and swap progress. Not in native drop-down lists (they cannot show pictures).
+
+## 2026-12-12 (later): real logos for BTC, LTC and RDD
+
+- User asked for the SVG files. Found in the `cryptocurrency-icons` collection (CC0 1.0): BTC, LTC and RDD (`crates/dex-rpc/ui/coins/`, with a README saying where they came from). Each file was read in full (shapes only, no scripts or links) and a test checks that the served files stay free of script, event handlers and outside links.
+- DIVI and PEC: not in that collection. The Divi desktop wallet's repository (GPL-2.0) has "SVG" files that are really PNG pictures wrapped in SVG, so they are not real vector logos and carry a GPL licence; not used. DIVI keeps the drawn purple badge. To add a real DIVI logo, supply an SVG and see `ui/coins/README.md`.
+- The logos belong to their projects and are shown only to identify each coin.
+
+## 2026-12-12 (later still): RDD logo corrected
+
+- The RDD icon from the CC0 collection was not the right logo (user). Replaced with ReddCoin's official pinwheel from brand.reddcoin.com (`ReddCoin-Pinwheel-CLR-256.svg`, 4 KB, eight paths). The brand site allows community use of the official logo provided nothing is presented as officially produced or endorsed by ReddCoin. dexd uses it only to identify the coin. BTC and LTC still come from the CC0 collection; DIVI and PEC still use the drawn badge.
+
+## 2026-12-12 (and later): DIVI logo
+
+- User pointed to diviproject.org. The site has no SVG logo (only PNGs, mostly wordmarks on transparent backgrounds that do not show). Its favicon is the Divi "D" mark, so `divi.png` is that favicon resized to 64 pixels (4 KB). It is a raster picture, not a vector, but sharp at the sizes used (20-28 px, also on high-density screens). No brand-use terms were found on the site, so the right to show it is not confirmed: if the Divi project says otherwise, remove the file and DIVI falls back to the drawn badge. A real SVG, if the project has one, can replace it (see `ui/coins/README.md`).
+
+## 2026-12-12 (later): PEC re-checked against pectara v0.6.5
+
+- The HTLC spike passes 17/17 on a fresh pecd build. pectara now refuses P2SH in consensus and has the raw-transaction, regtest and error-code features we asked for (`docs/chains/pec.md`, "Re-run against pectara v0.6.5"). pecd needs no more work before dexd adds PEC. Remaining gaps are on the chain's side (mainnet not launched, no compact filters) and are not blockers for regtest and testnet.
+- Next: PEC chain parameters, a P2WSH HTLC with BIP143 signing and the light client, against local regtest and testnet first. Mainnet comes after PEC launches. Development uses BIP44 coin type 1 until the user chooses a number.
+
+## 2026-12-12 (later): RDD chain split, and what dexd does about it
+
+- **Cause (read from `../reddcoin`, commits 841a9bea1, 83e66682b, 0ff9ed634, 2026-12-07/08):** proof-of-stake blocks could carry a coinbase that pays a value (a way to create coins). Block 6,728,799 did. Reddcoin Core 4.22.9.6 enforces the rule, rejects that block and everything built on it, and keeps two earlier blocks (6,725,272 and 6,727,354) valid. Nodes at 4.22.9.5 or older still follow the bad block.
+- **Measured on the live network (22 peers, 2026-12-12):** every 4.22.9.6 peer was on the chain without block 6,728,799 (about 6,734,930); every 4.22.9.5 or older peer was on the chain with it (about 6,735,057, slightly longer). dexd followed the longer one, and its checkpoint (6,731,500, taken 2026-12-11 from peers that were then mostly old) was on it too. Nothing warned, because the conflict check only fires for a rival chain at least as long as ours.
+- **Why a light client cannot see this alone:** it does not validate stake or coinbase values, and "longest chain" picks the wrong one while old nodes outnumber new ones.
+- **Changes (dexd 0.1.17):** (1) `ChainParams::invalid_blocks`: a header with a listed hash is refused, so nothing built on it can connect (RDD lists 6,728,799). (2) `ChainParams::min_peer_software`: RDD peers must report `Reddoshi:4.22.9.6` or newer (compared part by part; `4.22.9` counts as `4.22.9.0`); older peers are turned away and counted. (3) With fewer than 3 qualifying peers RDD shows "Waiting for up-to-date peers" and new swaps are paused. (4) New RDD checkpoint at 6,728,501 (`c77f19bc...6782`), below the split so every peer agrees on it: 24 of 24 peers (10 old, 14 new software) in 24 netgroups. The saved header file is for the old checkpoint, so it is ignored and rebuilt; a saved wallet scan that does not fit the chain is also discarded and re-read.
+- **Not done:** the RDD rule must be revisited when most nodes run 4.22.9.6 or later (the filter then costs nothing), and a new minimum version is a one-line change in `params.rs` if Reddcoin Core releases another consensus fix. Swaps already in progress that locked RDD on the bad chain are not changed by this (see the report to the user).
+
+## 2026-12-12 (later): PEC chain layer (dex-chain), testnet and regtest only
+
+- **Added in `dex-chain`:** PEC testnet and regtest parameters from pectara's `docs/chain-params.json` (magic, ports, HRP `tpec`/`rpec`, genesis hashes, the testnet checkpoint at height 4,000); `segwit_only` (no Base58 addresses either way); `Address::P2wsh` (written, never accepted as a payment destination); BIP143 signing (`Tx::segwit_v0_sighash`, checked against BIP143's official native P2WPKH vector); `Tx::vsize` (fees are charged on virtual size); signing of P2WPKH wallet coins in `build_payment`; and the HTLC as a P2WSH output (`htlc::script_pubkey`, claim witness `<sig> <secret> 01 <script>`, refund witness `<sig> <empty> <script>`, selector exactly 01 or empty because MINIMALIF is consensus).
+- **Evidence:** the claim and the refund that pecd 0.6.5 accepted and mined on regtest are rebuilt byte for byte from their keys and amounts (`tests/pec.rs`, vectors in `tests/vectors/pec.json`, the spike's 2026-12-12 run).
+- **API changes (all callers updated):** `extract_secret` and `complete_presigned` take the chain parameters; `complete_presigned` also takes the amount of the output being spent, because a segwit signature commits to it (the saved pre-signed spend now records it, `value`, 0 for records saved before PEC); the swap executor uses `htlc::script_pubkey(p, &h)` instead of the P2SH script.
+- **Still not done for PEC:** `params(Pec, Mainnet)` is `None` (mainnet has not launched); wallet keys (BIP84 P2WPKH derivation and the coin type: testnet uses 1, mainnet needs the user's choice); the light client (116-byte header, `addrv2`, no compact filters so block scan, checkpoints plus peer agreement because RandomX cannot be checked, witness data in blocks); swap and node wiring; a regtest test with a real `pecd`. Magic bytes are taken in the byte order of the JSON hex string and must be confirmed by a live handshake before the light client is built.
+- **Defaults chosen, not verified with the PEC project:** dust limit 546 base units (pecd has no dust rule), default fee 10 base units per vbyte, 30 confirmations (6 on regtest).
+
+## 2026-12-12 — Offers show the total you receive
+- User asked for the total coins received when making an offer, not only the price for each.
+- The Offers page now says "If someone takes all of it: you give X and you receive Y" (in bold). "Your offers" has a "You get" column (selling: the second coin, buying: the first coin). The order book has a "Worth" column (amount × price in the second coin).
+- Totals are rounded down to 8 decimals and shown as "about" in the form. UI only (`ui/app.js`); no RPC or amounts logic changed.
+
+## 2026-12-12 — Two swap-start fixes found in testing
+- **"DIVI is still syncing (100%)"** appeared and swaps were refused for a few seconds after every new block: the coin briefly shows "syncing" while the verified height catches up one block (the log shows this every minute or so on DIVI). A coin within 2 blocks of the best peer (`CoinStatus::nearly_synced`) no longer blocks a quote warning or `swaps.start`. Three or more blocks behind still waits. Confirmations are counted from the verified height, so this does not weaken any check.
+- **Maker could not fund a swap** (taker saw "the maker cancelled: could not fund the swap: not enough funds: 1000000000 available, 1000001900 needed"). The maker's order was for exactly its whole balance; `orders.create` checked the amount but not the network fee of locking it. It now also requires one funding fee on top (same estimate the quote uses), and `swaps.take` checks the taker's fee too. The error says to offer a little less. The swap itself was safe: it ended before any coins were locked.
+- Not changed: "dexd did not accept this page's access token" is expected after dexd restarts (a new token each start); `dex-cli ui` opens the page again.
+
+## 2026-12-12 — Swap page shows both sides' locks and confirmations
+- User asked for more swap detail so both people get a good experience. `SwapInfo` (`swaps.get`, `swaps.list`, `swaps.events`) gains `sides`: for coin A and coin B, who locks it (`you`/`them`), its state (`waiting`/`locked`/`spent`), confirmations seen, confirmations required, and the lock transaction id. Additive: nothing was removed or renamed.
+- The swap page draws one card per side with a progress bar ("3 of 10 confirmations"). Values are what this dexd last saw on its own light client, so the two people's screens can differ by a block or so. A lock for less than the agreed amount shows as "waiting", the same rule the swap engine uses.
+- Not yet shown: the refund time of each side and the claim steps in words. Candidates for a later pass.
+
+## 2026-12-12 — Swap steps, and History as cards
+- `SwapInfo` gains `steps` (`text`, `state` done/current/todo): five stages for the maker, six for the taker, worded as milestones ("Their RDD is locked"). A refund gets its own ending ("Time limit reached", "Your DIVI is back with you"); a swap that ended before any coins were locked has none. The swap page shows them as circles (green tick when done, blue ring for the current one, grey for the rest) in place of the percentage bar, which stays as a fallback when `steps` is empty. `progress_percent` is unchanged for other front ends.
+- History is a list of cards, one per swap (pair, state, status), not a table: the table was cramped on a phone. The whole card opens the swap.
+- Looked at in a headless browser at 390 px wide (dark and light) and at desktop width, with swaps faked in the page; not yet on a phone.
+- Same day, after the user asked for each confirmation to be visible: the two lock steps carry their confirmations (`confirmations`, `required` on the step, only once the lock is on the chain) and the page draws one dot per confirmation, filled as they arrive, with "7 of 10 confirmations". The lock cards underneath keep the transaction id and no longer repeat the bar. 0.1.19 was built but never handed out or installed; this goes into 0.1.20.
+
+
+## 2026-12-13: Verified trade feed (stage 1: the check)
+
+- **Decided with the user:** dexd will show a live feed of finished swaps on the network, and every entry must be **verified on-chain by the receiver**. A message that merely says "a swap happened" is never shown, because any peer can send one. No random delay before announcing (the confirmations wait is delay enough). Entries are kept on disk, so they survive a restart, and re-checked at startup.
+- **What a report is** (`dex_swap::trade`): for each coin the contract's funding transaction and the claim that spent it, each with a merkle branch and block height. Nothing in it is signed or trusted. The receiver reads the amounts from the funding outputs and the time from the block headers, so the sender cannot choose them.
+- **What the receiver checks:** every transaction is in the block it names (merkle branch against the receiver's own header chain), the claim spends the contract output, the contract is one dexd makes (strict template) and its script hash matches the output, the claim reveals the secret, the secret hash is the same on both chains, A's refund time is at least 12 h after B's, both claims are at least 6 blocks deep. A report that cannot be checked yet (a header not synced) is `Unknown`, not refused. A 64-byte-or-smaller transaction is refused (a known way to pass two joined hashes of the tree off as a transaction).
+- **Cost:** a report is about 3 to 4 KB; checking it is a few hundred hashes. No block is downloaded by the receiver.
+- **Known limit:** a person can swap with themselves between two wallets. That is a real swap on the chains and cannot be told apart from any other; it costs them fees. Defences still to build: minimum size, one entry per secret hash, per-peer rate limits.
+- **Not built in stage 1:** see stage 2 below.
+
+## 2026-12-14: Verified trade feed (stage 2: announcing, gossip, saving, RPC)
+
+- **Announcing:** when a swap of ours completes it is queued. Every 30 s the queue is tried: both claims must be 6 blocks deep on our own chain, then the funding and claim blocks (up to four) are fetched from connected peers of the light client (`SyncHandle::fetch_block`, checked against our header hash and merkle root), the report is built and checked by our own `verify`, shown in our feed, and (unless switched off) published on `dex/<network>/trades/1`. A swap is tried for up to 12 h, then given up. Done swaps are remembered (`trades.announced`, last 500) so a restart does not announce twice; swaps that finished while dexd was off are queued at start (created within 3 days).
+- **Receiving:** the gossip verdict is `Accept` only for a report that checks out and is new. `Ignore` (not passed on, sender not blamed): our headers cannot say yet, already known, either amount under 10000 smallest units (provisional; the real cost to a spammer is fees on two chains), older than 7 days, over the rate limit (30 per peer, 120 in all per 10 minutes). `Reject`: malformed or does not check out.
+- **Saving:** the list (up to 1000 trades, 90 days) is saved as a summary every 30 s when it changed (`trades.feed`). Not re-verified at start: it sits in the same database as the swaps and keys, so anyone who can change it already controls the wallet; re-checking would also need both chains synced before the History page could show anything. This differs from what was first planned.
+- **Old versions:** gossip only reaches peers that joined a topic, and an older dexd never joins this one, so it sees none of the traffic and nobody is penalised.
+- **Switch:** `trades.announce enabled` (saved in `trades.announce`, on by default). Own swaps always show in own feed.
+- **Not built:** the History panel (next).
+
+## 2026-12-14 — Offers come back the moment the wallet is unlocked
+- After a restart, an "until cancelled" offer is hidden ("Paused: unlock your wallet") and was only signed again by the once-a-minute check, so it still said "paused" for up to a minute after the wallet was unlocked. Unlocking now starts a short retry (after 1, 3, 8, 20 and 30 s, stopping as soon as nothing is waiting) that signs the offers again; the coins may not be read yet right after an unlock, so one try is not enough. The regular check carries on as before.
+- The same offer cannot be signed twice if the retry and the regular check meet: whoever takes it out of the list first renews it. The rules for renewing (wallet unlocked, clock right, wallet holds what all offers promise) are unchanged.
+- Not yet seen working on a real unlock: tests pass, but nothing in them unlocks a wallet that holds coins.
+
+## 2026-12-14 — Approximate dollar and BTC values (opt-in)
+- Asked by a tester: show what amounts are worth in dollars and BTC. The outside price services were already built (`[prices]`, used only for a suggested price); this shows their numbers too.
+- **Still off by default**, because the two sites see the computer's address. A Settings toggle (`prices.enable`) switches it on and off, saved in the database (`prices.enabled`); a saved choice beats `[prices]` in dexd.toml, which stays the default for those who never use the toggle. Switching off drops the saved prices at once.
+- `prices.get` gives dollars per whole coin times 10^18 as an integer text, and whether a coin rests on one service only (`rough`). The page works out values with BigInt integers: `units * price / 10^decimals`; BTC is the dollar value divided by BTC's price. Shown as "about $4.20 · 0.000041 BTC" (with "(rough)" when any price used had one source), or "less than $0.01"; the hover text says it is an estimate and how old it is. A coin without a usable price shows nothing.
+- Shown on wallet balances, the offer form's total, the order book's amount column and the recent-swaps list. Not shown on "Your offers" or the swap page (candidates for later).
+- Display only: no price ever feeds an amount, an offer's price, a swap decision or the network. Offers and trade reports stay in coin amounts.
+- Not yet looked at in a browser; the arithmetic was run in Node on sample prices and the RPC against the live services.
+
+## 2026-12-14: faster wallet scan
+
+- A wallet scan read one block per network round trip from one peer (about 10 blocks a second on RDD), so re-reading RDD's 9,700-block window took about 16 minutes. This happens whenever a newly used address must be watched: the saved scan cannot vouch for blocks it read before that address was watched.
+- The scan now keeps up to 4 connections to different peers, asks each for 8 blocks in one `getdata`, and applies the blocks in height order. Nothing about checking changed: each block must have the hash of our header at that height and a matching merkle root, and is dropped if the chain moved while it travelled. A peer that fails is dropped and its blocks are asked for again from another.
+- Tested against real LTC, RDD, DIVI and BTC regtest nodes (scan with a reorg, and the new `get_blocks`). The speed-up on mainnet is not measured yet.
+
+## 2026-12-14: other people's offers survive a restart
+
+- The book of other people's offers was only in memory, so after a restart it stayed empty until peers answered or makers re-announced (up to about 10 minutes if the peers had restarted too). Measured on a fresh node it was quick when peers had the offers, but there was no way to show anything otherwise.
+- dexd now saves the book (other people's offers and the cancellations it knows) every 15 seconds if it changed, and when asked to stop, under `orders.book.v1`. At start each saved offer goes through the same checks as one from the network (signature, times, coins and dust limits, limits per maker, cancellations); your own offers are saved separately and left out.
+- Offers last at most ten minutes, so a reload only helps over a short restart, and what comes back is never older than that. A reloaded offer is `unconfirmed` (shown with a "saved" tag) and is not given to other peers in snapshots until a peer has sent it again, so a stale offer does not spread. A take of a stale offer fails safely, as before.
+- New field `unconfirmed` on book rows (added, nothing renamed).

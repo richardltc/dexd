@@ -1,0 +1,1043 @@
+//! Follows one coin's chain with several peers at once.
+//!
+//! * A manager keeps up to `target_peers` outbound connections, each in a different network group (/16 for
+//!   IPv4, /32 for IPv6), found from the coin's DNS seeds.
+//! * Every peer task feeds the headers it receives into one shared, validated `HeaderChain`.
+//! * Proof-of-work coins (LTC) verify work themselves, so the tip is verified as soon as it is validated.
+//! * Proof-of-stake coins (RDD, DIVI) cannot verify stake. A block counts as **verified** only when at least
+//!   `quorum` peers in distinct network groups have delivered a chain that contains it. If a peer shows a
+//!   different chain at least as long as ours that forks deeper than the confirmation depth, swaps on the coin are
+//!   paused until it resolves.
+
+use crate::backend::{ChainEvent, ChainUtxo};
+use crate::chain::HeaderChain;
+use crate::scan::{ScanState, TxRecord};
+use bitcoin::ScriptBuf;
+use crate::error::SpvError;
+use crate::peer::Peer;
+use dex_chain::ChainParams;
+use dex_chain::params::Hash32;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+const REQUEST_WAIT: Duration = Duration::from_secs(20);
+/// Wallet scan: connections used side by side, and blocks asked for in one request on each.
+const SCAN_PEERS: usize = 4;
+const SCAN_CHUNK: usize = 8;
+const POLL: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Debug)]
+pub struct SyncConfig {
+    /// Outbound connections to keep (default 8).
+    pub target_peers: usize,
+    /// Peers in distinct network groups that must agree on a block before it counts as verified on proof-of-stake chains.
+    pub quorum: usize,
+    /// Peers to use instead of the DNS seeds (for a regtest node, or a trusted node of your own).
+    pub connect: Vec<SocketAddr>,
+    /// Where to keep the header chain between runs (`None`: start from the checkpoint every time).
+    pub cache_path: Option<std::path::PathBuf>,
+}
+
+impl SyncConfig {
+    /// Mainnet and testnet: 8 peers, quorum 3. Regtest has one local node, so quorum 1.
+    pub fn for_network(network: dex_types::Network) -> SyncConfig {
+        match network {
+            dex_types::Network::Regtest => SyncConfig { target_peers: 2, quorum: 1, connect: vec![], cache_path: None },
+            _ => SyncConfig { target_peers: 8, quorum: 3, connect: vec![], cache_path: None },
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SyncStatus {
+    /// "starting", "connecting", "syncing" or "synced"
+    pub state: &'static str,
+    pub peers: usize,
+    pub tip_height: u32,
+    /// Highest block we treat as verified (see the module docs).
+    pub verified_height: u32,
+    /// The highest chain height a connected peer reports.
+    pub peer_height: u32,
+    pub progress: f32,
+    /// True while peers disagree deeply: no new swaps on this coin.
+    pub swaps_paused: bool,
+    /// Highest block the wallet scan has read (None until it has started).
+    pub scanned_height: Option<u32>,
+    /// The first block the wallet scan reads, and whether a scan is running at all (it needs a wallet that has been
+    /// unlocked since dexd started). With `scanned_height` and `verified_height` this gives the scan's progress.
+    pub scan_from: u32,
+    pub scan_active: bool,
+    pub warnings: Vec<String>,
+}
+
+/// A running sync for one coin.
+#[derive(Clone)]
+pub struct SyncHandle {
+    pub params: &'static ChainParams,
+    shared: Arc<Shared>,
+}
+
+impl SyncHandle {
+    /// For each connected peer: its address and its clock minus ours (seconds), from its greeting. Used to notice a
+    /// wrong clock on this computer.
+    pub fn peer_clock_offsets(&self) -> Vec<(IpAddr, i64)> {
+        lock(&self.shared.peers).iter().map(|(a, v)| (a.ip(), v.time_offset)).collect()
+    }
+
+    pub fn status(&self) -> SyncStatus {
+        self.shared.status.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Starts watching scripts (the wallet's addresses). `from_height` is the oldest block that can pay them; it is
+    /// raised to the chain's checkpoint if lower. With `rescan` new scripts are searched for in blocks already
+    /// read; without it only later blocks are (use that for an address just handed out).
+    pub fn watch(&self, scripts: &[ScriptBuf], from_height: u32, rescan: bool) {
+        lock(&self.shared.scan).watch(scripts, from_height, rescan);
+    }
+
+    /// Like `watch(scripts, 0, true)`, then carries on from a saved scan (`ScanState::snapshot`) if it is complete and still
+    /// on the best chain. Both happen under one lock, so the scan cannot read a block in between. Returns the height the
+    /// scan carries on from, or why the saved scan was not used (the chain is then read from the start).
+    pub fn track(&self, scripts: &[ScriptBuf], saved: Option<&[u8]>) -> Option<Result<u32, String>> {
+        let chain = lock(&self.shared.chain);
+        let mut scan = lock(&self.shared.scan);
+        scan.watch(scripts, 0, true);
+        saved.map(|bytes| scan.restore(bytes, self.params, chain.base_height(), |h| chain.hash_at(h)))
+    }
+
+    /// The scan as bytes to save, with the generation it was taken at (see `ScanState::generation`). `None` while it
+    /// has read nothing.
+    pub fn scan_snapshot(&self) -> Option<(u64, Vec<u8>)> {
+        let scan = lock(&self.shared.scan);
+        scan.has_read().then(|| (scan.generation(), scan.snapshot(self.params)))
+    }
+
+    /// Changes whenever the scan's state does.
+    pub fn scan_generation(&self) -> u64 {
+        lock(&self.shared.scan).generation()
+    }
+
+    /// Unspent watched outputs with their confirmation counts.
+    /// Adds contract scripts that cannot have been paid before `from_height` (see `ScanState::watch_contract`).
+    pub fn watch_contract(&self, scripts: &[ScriptBuf], from_height: u32) {
+        lock(&self.shared.scan).watch_contract(scripts, from_height);
+    }
+
+    /// Has the scan read every block up to the verified tip? (Live, not the cached status: right after a rescan starts it is false.)
+    pub fn scan_caught_up(&self) -> bool {
+        let verified = self.verified_tip().0;
+        self.shared.status.lock().map(|s| s.state == "synced").unwrap_or(false) && lock(&self.shared.scan).last_scanned().is_some_and(|(h, _)| h >= verified)
+    }
+
+    /// Reads the chain again from the start for the watched scripts.
+    pub fn rescan(&self) {
+        lock(&self.shared.scan).reset();
+    }
+
+    /// Watched scripts that blocks read so far have paid.
+    pub fn paid_scripts(&self) -> HashSet<ScriptBuf> {
+        lock(&self.shared.scan).paid_scripts().clone()
+    }
+
+    pub fn utxos(&self) -> Vec<ChainUtxo> {
+        let tip = lock(&self.shared.chain).tip_height();
+        lock(&self.shared.scan)
+            .unspent()
+            .map(|(op, u)| ChainUtxo { outpoint: *op, value: u.value, script_pubkey: u.script.clone(), height: Some(u.height), confirmations: tip.saturating_sub(u.height) + 1, coinbase: u.coinbase })
+            .collect()
+    }
+
+    /// Transactions that touched the wallet, oldest first.
+    pub fn history(&self) -> Vec<TxRecord> {
+        lock(&self.shared.scan).history().to_vec()
+    }
+
+    /// Is this output one of the wallet's, and not yet spent in a block we have read?
+    pub fn is_unspent(&self, outpoint: &dex_chain::OutPoint) -> bool {
+        lock(&self.shared.scan).utxos.get(outpoint).is_some_and(|u| u.spent.is_none())
+    }
+
+    /// The value of a wallet output we have seen (spent or not).
+    pub fn value_of(&self, outpoint: &dex_chain::OutPoint) -> Option<u64> {
+        lock(&self.shared.scan).utxos.get(outpoint).map(|u| u.value.0)
+    }
+
+    pub fn is_watched(&self, script: &ScriptBuf) -> bool {
+        lock(&self.shared.scan).is_watched(script)
+    }
+
+    pub fn tip_height(&self) -> u32 {
+        lock(&self.shared.chain).tip_height()
+    }
+
+    /// The best-chain header at `height`, if this client holds it.
+    pub fn header_at(&self, height: u32) -> Option<crate::BlockHeader> {
+        lock(&self.shared.chain).header_at(height)
+    }
+
+    /// The height of the block that paid a watched output (spent or not), if the scan has read it.
+    pub fn output_height(&self, outpoint: &dex_chain::OutPoint) -> Option<u32> {
+        lock(&self.shared.scan).utxos.get(outpoint).map(|u| u.height)
+    }
+
+    /// Downloads the best-chain block at `height` from a connected peer (a few are tried). The block is checked against
+    /// the header we hold: same hash, and its transactions hash to the header's merkle root.
+    pub async fn fetch_block(&self, height: u32) -> Result<crate::Block, SpvError> {
+        let hash = lock(&self.shared.chain).hash_at(height).ok_or_else(|| SpvError::Invalid("that block is not on our chain".into()))?;
+        let addrs: Vec<SocketAddr> = lock(&self.shared.peers).keys().copied().take(3).collect();
+        let mut last = SpvError::Invalid("no peer to ask".into());
+        for addr in addrs {
+            match Peer::connect(addr, self.params, REQUEST_WAIT).await {
+                Ok(mut p) => match p.get_block(hash).await {
+                    Ok(b) => return Ok(b),
+                    Err(e) => last = e,
+                },
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    /// Chain events: new tips, reorgs, and wallet or watched transactions confirmed or removed by a reorg.
+    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<ChainEvent> {
+        self.shared.events.subscribe()
+    }
+
+    /// The best tip as (height, hash, chain time for timelocks).
+    pub fn tip(&self) -> (u32, Hash32, u32) {
+        let c = lock(&self.shared.chain);
+        (c.tip_height(), c.tip_hash(), c.chain_time())
+    }
+
+    /// The block dexd trusts for decisions: the best block at the verified height (on proof-of-stake coins, one that
+    /// enough different peers delivered), as (height, hash, chain time).
+    pub fn verified_tip(&self) -> (u32, Hash32, u32) {
+        let verified = lock(&self.shared.status).verified_height;
+        let c = lock(&self.shared.chain);
+        let height = verified.clamp(c.base_height(), c.tip_height());
+        let hash = c.hash_at(height).unwrap_or_else(|| c.tip_hash());
+        (height, hash, c.chain_time_at(&hash).unwrap_or(0))
+    }
+
+    /// An unconfirmed transaction that spends a watched output, if the mempool watcher saw one. Never final: it may be
+    /// replaced or dropped.
+    pub fn mempool_spend_of(&self, outpoint: &dex_chain::OutPoint) -> Option<dex_chain::Tx> {
+        lock(&self.shared.mempool).spend_of(outpoint).cloned()
+    }
+
+    /// The confirmed transaction that spent a watched output, with its height.
+    pub fn spend_of(&self, outpoint: &dex_chain::OutPoint) -> Option<(dex_chain::Tx, u32)> {
+        lock(&self.shared.scan).spend_of(outpoint).cloned()
+    }
+
+    /// Announces a transaction to up to four connected peers at the same time. Returns how many asked for it.
+    /// Fails if none did (no peers, or all refused or timed out).
+    pub async fn broadcast(&self, tx: &dex_chain::Tx) -> Result<usize, SpvError> {
+        let addrs: Vec<SocketAddr> = lock(&self.shared.peers).keys().copied().take(4).collect();
+        if addrs.is_empty() {
+            return Err(SpvError::NoPeers(self.params.coin.ticker()));
+        }
+        let mut set = tokio::task::JoinSet::new();
+        for addr in addrs {
+            let (params, tx) = (self.params, tx.clone());
+            set.spawn(async move {
+                let mut peer = Peer::connect(addr, params, Duration::from_secs(10)).await?;
+                tokio::time::timeout(Duration::from_secs(10), peer.announce_tx(&tx)).await.map_err(|_| SpvError::Timeout("the transaction request"))?
+            });
+        }
+        let mut ok = 0;
+        while let Some(r) = set.join_next().await {
+            if matches!(r, Ok(Ok(()))) {
+                ok += 1;
+            }
+        }
+        if ok == 0 { Err(SpvError::Timeout("any peer asking for the transaction")) } else { Ok(ok) }
+    }
+
+    /// The lowest block the scan can read: the chain's checkpoint.
+    pub fn scan_floor(&self) -> u32 {
+        lock(&self.shared.chain).base_height()
+    }
+}
+
+struct PeerView {
+    group: u64,
+    height: u32,
+    /// The newest block this peer has delivered or confirmed it has.
+    served_tip: Option<Hash32>,
+    /// The peer's clock minus ours when it greeted us (seconds).
+    time_offset: i64,
+}
+
+struct Shared {
+    params: &'static ChainParams,
+    cfg: SyncConfig,
+    chain: Mutex<HeaderChain>,
+    peers: Mutex<HashMap<SocketAddr, PeerView>>,
+    /// Groups with a connection or a connection attempt in progress.
+    busy_groups: Mutex<HashSet<u64>>,
+    status: Mutex<SyncStatus>,
+    scan: Mutex<ScanState>,
+    /// Unconfirmed spends of watched outputs, from the mempool watcher.
+    mempool: Mutex<crate::mempool::MempoolView>,
+    events: tokio::sync::broadcast::Sender<ChainEvent>,
+    /// Peers turned away because their software is older than the chain's minimum (`ChainParams::min_peer_software`).
+    refused_software: std::sync::atomic::AtomicUsize,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Network group: /16 for IPv4, /32 for IPv6.
+pub fn netgroup(ip: IpAddr) -> u64 {
+    match ip {
+        IpAddr::V4(a) => {
+            let o = a.octets();
+            ((o[0] as u64) << 8) | o[1] as u64
+        }
+        IpAddr::V6(a) => {
+            let o = a.octets();
+            (1 << 40) | u32::from_be_bytes([o[0], o[1], o[2], o[3]]) as u64
+        }
+    }
+}
+
+fn now_secs() -> u32 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as u32).unwrap_or(0)
+}
+
+/// Starts following `params`' chain in the background. Must be called inside a tokio runtime.
+pub fn spawn(params: &'static ChainParams, cfg: SyncConfig) -> SyncHandle {
+    let (base_height, base_hash) = params.checkpoints.last().copied().unwrap_or((0, params.genesis_hash));
+    let mut chain = HeaderChain::new(params, base_height, base_hash);
+    if let Some(path) = &cfg.cache_path {
+        let saved = crate::cache::load(path, params, &base_hash);
+        let n = saved.len();
+        // every saved header is checked again as if a peer had sent it
+        for batch in saved.chunks(2000) {
+            if let Err(e) = chain.add_headers(batch, now_secs()) {
+                tracing::warn!("{}: saved headers stop being valid ({e}); the rest is downloaded again", params.coin.ticker());
+                break;
+            }
+        }
+        if n > 0 {
+            tracing::info!("{}: {} saved headers loaded, tip {}", params.coin.ticker(), dex_types::thousands(chain.len() as u64 - 1), dex_types::thousands(chain.tip_height().into()));
+        }
+    }
+    let start_tip = chain.tip_height();
+    let shared = Arc::new(Shared {
+        params,
+        cfg,
+        chain: Mutex::new(chain),
+        peers: Mutex::new(HashMap::new()),
+        busy_groups: Mutex::new(HashSet::new()),
+        scan: Mutex::new(ScanState::default()),
+        mempool: Mutex::new(crate::mempool::MempoolView::default()),
+        events: tokio::sync::broadcast::channel(256).0,
+        refused_software: Default::default(),
+        status: Mutex::new(SyncStatus { state: "starting", peers: 0, tip_height: start_tip, verified_height: base_height, peer_height: 0, progress: 0.0, swaps_paused: false, scanned_height: None, scan_from: 0, scan_active: false, warnings: vec![] }),
+    });
+    tokio::spawn(manage(shared.clone()));
+    tokio::spawn(scan_task(shared.clone()));
+    tokio::spawn(save_task(shared.clone()));
+    tokio::spawn(mempool_task(shared.clone()));
+    SyncHandle { params, shared }
+}
+
+/// Watches the transactions peers announce for spends of outputs we watch (swap contracts above all), on a connection of
+/// its own that asks the peer to relay. Best effort: if no peer relays, spends are still found when they are mined.
+async fn mempool_task(s: Arc<Shared>) {
+    let coin = s.params.coin.ticker();
+    let mut next = 0usize;
+    loop {
+        if lock(&s.scan).is_idle() {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            continue;
+        }
+        let addrs: Vec<SocketAddr> = {
+            let mut v: Vec<SocketAddr> = lock(&s.peers).keys().copied().collect();
+            v.sort();
+            v
+        };
+        if addrs.is_empty() {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        }
+        let addr = addrs[next % addrs.len()];
+        next += 1;
+        match Peer::connect_with(addr, s.params, Duration::from_secs(600), true).await {
+            Ok(mut peer) => {
+                tracing::debug!("{coin}: watching the mempool through {addr}");
+                if let Err(e) = mempool_session(&s, &mut peer).await {
+                    tracing::debug!("{coin}: mempool watch on {addr} ended: {e}");
+                }
+            }
+            Err(e) => tracing::debug!("{coin}: mempool watch cannot connect to {addr}: {e}"),
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+/// Reads announcements from one peer until the connection fails.
+async fn mempool_session(s: &Arc<Shared>, peer: &mut Peer) -> Result<(), SpvError> {
+    use crate::wire::{MSG_TX, parse_inv};
+    let mut seen: HashSet<Hash32> = HashSet::new();
+    let mut order: std::collections::VecDeque<Hash32> = std::collections::VecDeque::new();
+    // at most this many transactions are fetched in a window of 10 seconds, so a busy network cannot swamp us
+    let (mut window_start, mut fetched) = (Instant::now(), 0usize);
+    let mut last_expire = Instant::now();
+    loop {
+        let m = peer.receive().await?;
+        match m.command.as_str() {
+            "inv" => {
+                let Ok(items) = parse_inv(&m.payload) else { continue };
+                if window_start.elapsed() >= Duration::from_secs(10) {
+                    (window_start, fetched) = (Instant::now(), 0);
+                }
+                let mut want = Vec::new();
+                for (kind, id) in items {
+                    if kind == MSG_TX && !seen.contains(&id) && want.len() < 100 && fetched + want.len() < 1500 {
+                        want.push(id);
+                    }
+                }
+                for id in &want {
+                    seen.insert(*id);
+                    order.push_back(*id);
+                    if order.len() > 100_000
+                        && let Some(old) = order.pop_front()
+                    {
+                        seen.remove(&old);
+                    }
+                }
+                fetched += want.len();
+                if !want.is_empty() {
+                    peer.request_txs(&want).await?;
+                }
+            }
+            "tx" => {
+                // a transaction we cannot read (extension blocks, formats we do not know) is simply not interesting
+                let Ok(tx) = dex_chain::Tx::deserialize(&m.payload, s.params) else { continue };
+                let txid = tx.txid(s.params);
+                let scan = lock(&s.scan);
+                let kept = lock(&s.mempool).consider(&tx, txid, |script| scan.is_watched(script), |op| scan.utxos.get(op).is_some_and(|u| u.spent.is_none()), u64::from(now_secs()));
+                if kept {
+                    tracing::debug!("{}: unconfirmed spend of a watched output: {txid}", s.params.coin.ticker());
+                }
+            }
+            _ => {}
+        }
+        if last_expire.elapsed() >= Duration::from_secs(60) {
+            last_expire = Instant::now();
+            lock(&s.mempool).expire(u64::from(now_secs()));
+        }
+    }
+}
+
+/// Saves the header chain whenever its tip has moved (checked every 20 seconds).
+async fn save_task(shared: Arc<Shared>) {
+    let Some(path) = shared.cfg.cache_path.clone() else { return };
+    let mut saved_tip = lock(&shared.chain).tip_hash();
+    loop {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let (tip, base, headers) = {
+            let c = lock(&shared.chain);
+            if c.tip_hash() == saved_tip {
+                continue;
+            }
+            (c.tip_hash(), c.base_hash(), c.best_headers())
+        };
+        match crate::cache::save(&path, &base, &headers) {
+            Ok(()) => saved_tip = tip,
+            Err(e) => tracing::warn!("{}: cannot save headers: {e}", shared.params.coin.ticker()),
+        }
+    }
+}
+
+impl Shared {
+    /// Recomputes the status from the chain and the peers. Returns the old and new status for logging.
+    fn refresh(&self) -> (SyncStatus, SyncStatus) {
+        let chain = lock(&self.chain);
+        let peers = lock(&self.peers);
+        let tip = chain.tip_height();
+        let base = chain.base_height();
+        let mut warnings = Vec::new();
+
+        // how much of our best chain each network group supports (its best peer)
+        let mut by_group: HashMap<u64, u32> = HashMap::new();
+        let mut conflict = false;
+        let depth = self.params.min_confirmations;
+        for v in peers.values() {
+            let Some(st) = v.served_tip else { continue };
+            let Some(sup) = chain.support_height(&st) else { continue };
+            let e = by_group.entry(v.group).or_insert(base);
+            *e = (*e).max(sup);
+            let h = chain.height_of(&st).unwrap_or(0);
+            if !chain.on_best_chain(&st) && h >= tip && sup + depth < tip {
+                conflict = true;
+            }
+        }
+        let verified = if self.params.pow.is_some() {
+            tip // work is checked on every header
+        } else {
+            let mut sups: Vec<u32> = by_group.values().copied().collect();
+            sups.sort_unstable_by(|a, b| b.cmp(a));
+            sups.get(self.cfg.quorum.saturating_sub(1)).copied().unwrap_or(base)
+        };
+        if self.params.pow.is_none() && peers.len() < self.cfg.quorum {
+            warnings.push(format!("Waiting for peers: {} of {} needed to confirm blocks are connected.", peers.len(), self.cfg.quorum));
+        }
+        let mut waiting_for_software = false;
+        if let Some(min) = &self.params.min_peer_software
+            && peers.len() < self.cfg.quorum
+        {
+            waiting_for_software = true;
+            let refused = self.refused_software.load(std::sync::atomic::Ordering::Relaxed);
+            warnings.push(format!(
+                "Waiting for up-to-date peers: only {} of {} needed run {} {}.{}.{}.{} or newer ({refused} older ones were turned away, because they may be on a chain the current rules reject). New swaps are paused.",
+                peers.len(), self.cfg.quorum, min.name, min.min[0], min.min[1], min.min[2], min.min[3]
+            ));
+        }
+        if conflict {
+            warnings.push("Peers disagree about this coin's chain. New swaps are paused until they agree.".into());
+        }
+        let peer_height = peers.values().map(|v| v.height).max().unwrap_or(0);
+        let state = if peers.is_empty() {
+            "connecting"
+        } else if verified >= tip && (peer_height <= tip + 1 || peer_height == 0) {
+            "synced"
+        } else {
+            "syncing"
+        };
+        let progress = if state == "synced" {
+            1.0
+        } else if peer_height > base {
+            (tip.saturating_sub(base) as f32 / (peer_height - base) as f32).min(1.0)
+        } else {
+            0.0
+        };
+        let (scanned_height, scan_from, scan_active) = {
+            let scan = lock(&self.scan);
+            (scan.last_scanned().map(|(h, _)| h), scan.first_height(base), !scan.is_idle())
+        };
+        let new = SyncStatus { state, peers: peers.len(), tip_height: tip, verified_height: verified, peer_height, progress, swaps_paused: conflict || waiting_for_software, scanned_height, scan_from, scan_active, warnings };
+        let mut st = lock(&self.status);
+        let old = std::mem::replace(&mut *st, new.clone());
+        (old, new)
+    }
+
+    fn log_changes(&self, old: &SyncStatus, new: &SyncStatus) {
+        let coin = self.params.coin.ticker();
+        if new.verified_height != old.verified_height || new.state != old.state {
+            tracing::info!(
+                "{coin}: {} | tip {} verified {} | {} peers",
+                new.state,
+                dex_types::thousands(new.tip_height.into()),
+                dex_types::thousands(new.verified_height.into()),
+                new.peers
+            );
+        }
+        if new.swaps_paused && !old.swaps_paused {
+            tracing::warn!("{coin}: peers disagree about the chain: swaps on {coin} are paused");
+        } else if !new.swaps_paused && old.swaps_paused {
+            tracing::info!("{coin}: peers agree again: swaps resumed");
+        }
+    }
+}
+
+async fn manage(shared: Arc<Shared>) {
+    let coin = shared.params.coin.ticker();
+    {
+        let c = lock(&shared.chain);
+        tracing::info!("{coin}: following the chain from block {} on {}, up to {} peers", dex_types::thousands(c.base_height().into()), shared.params.network, shared.cfg.target_peers);
+    }
+    let mut pool: Vec<SocketAddr> = Vec::new();
+    let mut tried: HashSet<SocketAddr> = HashSet::new();
+    let mut last_resolve: Option<Instant> = None;
+    let mut scan_log = ScanLog::default();
+    loop {
+        let live = lock(&shared.busy_groups).len();
+        if live < shared.cfg.target_peers {
+            if pool.is_empty() && last_resolve.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
+                last_resolve = Some(Instant::now());
+                if tried.len() > 200 {
+                    tried.clear();
+                }
+                pool = if shared.cfg.connect.is_empty() { candidates(shared.params).await } else { shared.cfg.connect.clone() };
+                pool.retain(|a| !tried.contains(a));
+                if pool.is_empty() && !tried.is_empty() {
+                    // everything we know has been tried: start over (a peer may have been busy or still starting up)
+                    tried.clear();
+                    pool = if shared.cfg.connect.is_empty() { candidates(shared.params).await } else { shared.cfg.connect.clone() };
+                }
+                if pool.is_empty() && lock(&shared.peers).is_empty() {
+                    lock(&shared.status).warnings = vec!["Cannot find any peers: check your internet connection.".into()];
+                }
+            }
+            // start connections, one per unused network group
+            let mut started = 0;
+            let mut i = 0;
+            while i < pool.len() && live + started < shared.cfg.target_peers {
+                let addr = pool[i];
+                let group = netgroup(addr.ip());
+                if lock(&shared.busy_groups).insert(group) {
+                    pool.swap_remove(i);
+                    tried.insert(addr);
+                    started += 1;
+                    let s = shared.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = follow_peer(&s, addr, group).await {
+                            tracing::debug!("{}: peer {addr}: {e}", s.params.coin.ticker());
+                        }
+                        lock(&s.peers).remove(&addr);
+                        lock(&s.busy_groups).remove(&group);
+                    });
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        let (old, new) = shared.refresh();
+        shared.log_changes(&old, &new);
+        if let Some(line) = scan_log.step(coin, &new, Instant::now()) {
+            tracing::info!("{line}");
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// Tells the console how far the wallet scan has come. The scan reads whole blocks and can take minutes on coins with
+/// a block a minute, and nothing else in the log shows it (the header sync says "synced" long before).
+#[derive(Default)]
+struct ScanLog {
+    started: Option<Instant>,
+    last: Option<Instant>,
+}
+
+/// A scan more than this many blocks behind the verified tip counts as "reading"; a few blocks behind is normal.
+const SCAN_LOG_BEHIND: u32 = 20;
+
+impl ScanLog {
+    /// What to tell the console now, if anything.
+    fn step(&mut self, coin: &str, st: &SyncStatus, now: Instant) -> Option<String> {
+        let first = st.scan_from;
+        let total = (st.verified_height + 1).saturating_sub(first);
+        let done = st.scanned_height.map_or(0, |h| (h + 1).saturating_sub(first)).min(total);
+        let behind = total - done;
+        if !st.scan_active {
+            self.started = None;
+            self.last = None;
+            return None;
+        }
+        // While peers come and go the verified height drops back to the checkpoint and the numbers mean nothing:
+        // say nothing, and neither announce nor close a scan on them.
+        if st.state != "synced" {
+            return None;
+        }
+        match self.started {
+            None if behind >= SCAN_LOG_BEHIND => {
+                self.started = Some(now);
+                self.last = Some(now);
+                Some(format!("{coin}: reading {} blocks for your wallet", dex_types::thousands(total.into())))
+            }
+            Some(t0) if behind <= 2 => {
+                self.started = None;
+                self.last = None;
+                Some(format!("{coin}: wallet scan finished after {} s: your balance is complete", now.saturating_duration_since(t0).as_secs()))
+            }
+            Some(_) if self.last.is_none_or(|l| now.saturating_duration_since(l) >= Duration::from_secs(10)) => {
+                self.last = Some(now);
+                Some(format!(
+                    "{coin}: reading blocks for your wallet | {} of {} ({}%)",
+                    dex_types::thousands(done.into()),
+                    dex_types::thousands(total.into()),
+                    u64::from(done) * 100 / u64::from(total.max(1))
+                ))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Reads blocks for the wallet: from the scan start up to the verified tip, a window at a time, from several peers at once.
+/// A block is only used if it matches the header at that height on our best chain (the merkle root is
+/// checked when the block is parsed).
+async fn scan_task(s: Arc<Shared>) {
+    let coin = s.params.coin.ticker();
+    let mut pool: Vec<Peer> = Vec::new();
+    loop {
+        // what to read next, after undoing blocks a reorg removed
+        let next = {
+            let chain = lock(&s.chain);
+            let mut scan = lock(&s.scan);
+            if scan.is_idle() {
+                None
+            } else {
+                while let Some((h, hash)) = scan.last_scanned() {
+                    if chain.hash_at(h) == Some(hash) {
+                        break;
+                    }
+                    tracing::info!("{coin}: scanned block {h} left the chain: undoing it");
+                    for txid in scan.rollback(h - 1) {
+                        let _ = s.events.send(ChainEvent::TxUnconfirmed { txid });
+                    }
+                }
+                let verified = lock(&s.status).verified_height;
+                let height = scan.next_height(chain.base_height());
+                chain.hash_at(height).filter(|_| height <= verified).map(|hash| (height, hash))
+            }
+        };
+        let Some((height, hash)) = next else {
+            let scanned = lock(&s.scan).last_scanned().map(|(h, _)| h);
+            lock(&s.status).scanned_height = scanned;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            continue;
+        };
+        if height == 0 {
+            let chain = lock(&s.chain);
+            let mut scan = lock(&s.scan);
+            if chain.hash_at(0) == Some(hash) && scan.next_height(chain.base_height()) == 0 {
+                scan.skip_block(0, hash);
+            }
+            continue;
+        }
+        // Keep a few connections to different peers, and read a window of blocks at once: one request per connection,
+        // several connections side by side. Waiting for the network once per block was the whole cost of a long scan.
+        if pool.len() < SCAN_PEERS {
+            let have: std::collections::HashSet<SocketAddr> = pool.iter().map(|p| p.info.addr).collect();
+            let addrs: Vec<SocketAddr> = lock(&s.peers).keys().copied().filter(|a| !have.contains(a)).take(SCAN_PEERS - pool.len()).collect();
+            let mut set = tokio::task::JoinSet::new();
+            for addr in addrs {
+                let params = s.params;
+                set.spawn(async move { Peer::connect(addr, params, REQUEST_WAIT).await });
+            }
+            while let Some(r) = set.join_next().await {
+                match r {
+                    Ok(Ok(p)) => pool.push(p),
+                    Ok(Err(e)) => tracing::debug!("{coin}: scan peer: {e}"),
+                    Err(_) => {}
+                }
+            }
+        }
+        if pool.is_empty() {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        }
+        let verified = lock(&s.status).verified_height;
+        let wanted: Vec<(u32, Hash32)> = {
+            let chain = lock(&s.chain);
+            let last = verified.min(height.saturating_add((SCAN_CHUNK * pool.len()) as u32 - 1));
+            (height..=last).map_while(|h| chain.hash_at(h).map(|x| (h, x))).collect()
+        };
+        let mut set = tokio::task::JoinSet::new();
+        for chunk in wanted.chunks(SCAN_CHUNK) {
+            let Some(mut p) = pool.pop() else { break };
+            let chunk = chunk.to_vec();
+            set.spawn(async move {
+                let hashes: Vec<Hash32> = chunk.iter().map(|c| c.1).collect();
+                let r = p.get_blocks(&hashes).await;
+                (p, chunk, r)
+            });
+        }
+        let mut got: std::collections::BTreeMap<u32, (Hash32, crate::Block)> = std::collections::BTreeMap::new();
+        while let Some(r) = set.join_next().await {
+            let Ok((p, chunk, r)) = r else { continue };
+            match r {
+                Ok(blocks) => {
+                    pool.push(p);
+                    for ((h, hash), b) in chunk.into_iter().zip(blocks) {
+                        got.insert(h, (hash, b));
+                    }
+                }
+                // this peer is dropped; its blocks are asked for again from another one
+                Err(e) => tracing::debug!("{coin}: reading blocks from {}: {e}", p.info.addr),
+            }
+        }
+        if got.is_empty() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
+        }
+        // use them in order, as far as they run on without a gap
+        let mut h = height;
+        while let Some((hash, block)) = got.remove(&h) {
+            let chain = lock(&s.chain);
+            let mut scan = lock(&s.scan);
+            // the chain may have moved while we waited: only keep the block if it is still where we expect
+            if chain.hash_at(h) != Some(hash) || scan.next_height(chain.base_height()) != h {
+                break;
+            }
+            let before = scan.unspent().count();
+            let touched = scan.apply_block(h, hash, &block, s.params);
+            // mined now: the block scan has them
+            lock(&s.mempool).remove_txs(&touched);
+            for txid in touched {
+                let _ = s.events.send(ChainEvent::TxConfirmed { txid, height: h });
+            }
+            let after = scan.unspent().count();
+            if before != after {
+                tracing::debug!("{coin}: block {h} changed the wallet's coins ({before} -> {after} unspent outputs)");
+            }
+            h += 1;
+        }
+    }
+}
+
+/// Follows one peer until it fails: feeds its headers into the shared chain and records what it has.
+async fn follow_peer(s: &Shared, addr: SocketAddr, group: u64) -> Result<(), SpvError> {
+    let mut peer = Peer::connect(addr, s.params, REQUEST_WAIT).await?;
+    if !peer.info.serves_blocks() {
+        return Err(SpvError::Handshake("the peer does not serve blocks".into()));
+    }
+    if let Some(min) = &s.params.min_peer_software
+        && !min.accepts(&peer.info.user_agent)
+    {
+        // an older node may follow a chain the current rules reject: do not use it, and say so
+        s.refused_software.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Err(SpvError::Handshake(format!("the peer runs {} (needs {} {}.{}.{}.{} or newer)", peer.info.user_agent, min.name, min.min[0], min.min[1], min.min[2], min.min[3])));
+    }
+    lock(&s.peers).insert(addr, PeerView { group, height: peer.info.start_height.max(0) as u32, served_tip: None, time_offset: peer.info.time_offset });
+    tracing::debug!("{}: connected to {addr} ({})", s.params.coin.ticker(), peer.info.user_agent);
+    loop {
+        let locator = lock(&s.chain).locator();
+        let batch = peer.get_headers(&locator).await?;
+        if batch.is_empty() {
+            // Nothing after our best block. Does this peer have our tip? Ask with the tip alone: an empty answer means yes.
+            let tip = lock(&s.chain).tip_hash();
+            let known = lock(&s.peers).get(&addr).and_then(|v| v.served_tip) == Some(tip);
+            if !known
+                && peer.get_headers(&[tip]).await?.is_empty()
+                && let Some(v) = lock(&s.peers).get_mut(&addr)
+            {
+                v.served_tip = Some(tip);
+            }
+            tokio::time::sleep(POLL).await;
+            continue;
+        }
+        let last = batch.last().expect("not empty").hash();
+        let (update, tip) = {
+            let mut chain = lock(&s.chain);
+            let update = chain.add_headers(&batch, now_secs())?;
+            (update, chain.tip_height())
+        };
+        if update.new_tip {
+            let hash = lock(&s.chain).tip_hash();
+            let _ = s.events.send(ChainEvent::NewTip { height: tip, hash });
+        }
+        if let Some(r) = &update.reorg {
+            let _ = s.events.send(ChainEvent::Reorg { fork_height: r.fork_height, old_tip: r.old_tip, new_tip: r.new_tip });
+            tracing::warn!("{}: chain reorganised: blocks above {} replaced, tip now {tip}", s.params.coin.ticker(), r.fork_height);
+        }
+        if let Some(v) = lock(&s.peers).get_mut(&addr) {
+            v.served_tip = Some(last);
+            if update.added > 0 {
+                v.height = v.height.max(tip);
+            }
+        }
+        let (old, new) = s.refresh();
+        s.log_changes(&old, &new);
+    }
+}
+
+/// Peer addresses to try, from the coin's DNS seeds (IP addresses are accepted as they are), in random order.
+async fn candidates(params: &'static ChainParams) -> Vec<SocketAddr> {
+    let mut out: Vec<SocketAddr> = Vec::new();
+    for seed in params.dns_seeds {
+        match tokio::time::timeout(Duration::from_secs(10), tokio::net::lookup_host((*seed, params.default_port))).await {
+            Ok(Ok(addrs)) => out.extend(addrs.filter(|a| a.is_ipv4())),
+            Ok(Err(e)) => tracing::debug!("{}: seed {seed}: {e}", params.coin.ticker()),
+            Err(_) => tracing::debug!("{}: seed {seed}: no answer", params.coin.ticker()),
+        }
+    }
+    out.sort();
+    out.dedup();
+    let mut r = [0u8; 8];
+    for i in (1..out.len()).rev() {
+        let _ = getrandom::fill(&mut r);
+        out.swap(i, (u64::from_le_bytes(r) % (i as u64 + 1)) as usize);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scan_status(scanned: Option<u32>, verified: u32, active: bool) -> SyncStatus {
+        SyncStatus { state: "synced", peers: 8, tip_height: verified, verified_height: verified, peer_height: verified, progress: 1.0, swaps_paused: false, scanned_height: scanned, scan_from: 1_000, scan_active: active, warnings: vec![] }
+    }
+
+    #[test]
+    fn the_scan_is_reported_when_it_starts_every_ten_seconds_and_when_it_finishes() {
+        let (mut log, t0) = (ScanLog::default(), Instant::now());
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        // no wallet scan running (wallet locked or none): silent, whatever the numbers
+        assert_eq!(log.step("DIVI", &scan_status(None, 3_000, false), at(0)), None);
+        // a scan with 2,001 blocks to read starts
+        assert_eq!(log.step("DIVI", &scan_status(None, 3_000, true), at(1)).as_deref(), Some("DIVI: reading 2,001 blocks for your wallet"));
+        // quiet for ten seconds, then a progress line
+        assert_eq!(log.step("DIVI", &scan_status(Some(1_099), 3_000, true), at(5)), None);
+        assert_eq!(log.step("DIVI", &scan_status(Some(1_499), 3_000, true), at(11)).as_deref(), Some("DIVI: reading blocks for your wallet | 500 of 2,001 (24%)"));
+        assert_eq!(log.step("DIVI", &scan_status(Some(1_600), 3_000, true), at(15)), None);
+        // caught up (within two blocks): one closing line, then silence
+        let done = log.step("DIVI", &scan_status(Some(2_999), 3_000, true), at(31)).unwrap();
+        assert!(done.starts_with("DIVI: wallet scan finished after 30 s"), "{done}");
+        assert_eq!(log.step("DIVI", &scan_status(Some(3_000), 3_001, true), at(32)), None);
+        // a few blocks behind the tip is normal and never reported
+        assert_eq!(log.step("DIVI", &scan_status(Some(3_000), 3_015, true), at(40)), None);
+    }
+
+    #[test]
+    fn peers_coming_and_going_do_not_end_or_restart_the_report() {
+        let (mut log, t0) = (ScanLog::default(), Instant::now());
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        assert!(log.step("RDD", &scan_status(Some(1_100), 3_000, true), at(0)).is_some());
+        // peers drop: the verified height falls back to the checkpoint
+        let mut dropped = scan_status(Some(1_100), 1_000, true);
+        dropped.state = "connecting";
+        assert_eq!(log.step("RDD", &dropped, at(5)), None);
+        // peers are back: the report goes on (no second "reading N blocks", no "finished")
+        let line = log.step("RDD", &scan_status(Some(1_300), 3_000, true), at(11)).unwrap();
+        assert!(line.contains("| 301 of 2,001"), "{line}");
+    }
+
+    #[test]
+    fn a_scan_that_was_never_far_behind_is_never_announced() {
+        let (mut log, t0) = (ScanLog::default(), Instant::now());
+        for i in 0..5 {
+            assert_eq!(log.step("BTC", &scan_status(Some(1_990 + i), 2_000, true), t0 + Duration::from_secs(i.into())), None);
+        }
+    }
+
+    use crate::header::BlockHeader;
+    use dex_types::{CoinId, Network};
+
+    fn hdr(prev: &Hash32, n: u32) -> BlockHeader {
+        BlockHeader { version: 4, prev: *prev, merkle_root: [n as u8; 32], time: 1_000 + n, bits: 0x207fffff, nonce: n, accumulator: None }
+    }
+
+    /// An RDD (proof-of-stake) chain of `len` blocks above a root at height 100, with a quorum of 3.
+    fn shared_with_chain(len: u32) -> (Shared, Vec<BlockHeader>) {
+        let params = dex_chain::params(CoinId::Rdd, Network::Regtest).unwrap();
+        let mut chain = HeaderChain::new(params, 100, [9; 32]);
+        let mut prev = [9; 32];
+        let hs: Vec<_> = (0..len).map(|i| { let h = hdr(&prev, i); prev = h.hash(); h }).collect();
+        chain.add_headers(&hs, 2_000_000_000).unwrap();
+        let shared = Shared {
+            params,
+            cfg: SyncConfig { target_peers: 8, quorum: 3, connect: vec![], cache_path: None },
+            chain: Mutex::new(chain),
+            peers: Mutex::new(HashMap::new()),
+            busy_groups: Mutex::new(HashSet::new()),
+            scan: Mutex::new(ScanState::default()),
+            mempool: Mutex::new(crate::mempool::MempoolView::default()),
+            events: tokio::sync::broadcast::channel(16).0,
+            refused_software: Default::default(),
+            status: Mutex::new(SyncStatus { state: "starting", peers: 0, tip_height: 100, verified_height: 100, peer_height: 0, progress: 0.0, swaps_paused: false, scanned_height: None, scan_from: 0, scan_active: false, warnings: vec![] }),
+        };
+        (shared, hs)
+    }
+
+    fn peer(s: &Shared, n: u8, group: u64, tip: Option<Hash32>) {
+        lock(&s.peers).insert(format!("10.0.0.{n}:1").parse().unwrap(), PeerView { group, height: 0, served_tip: tip, time_offset: 0 });
+    }
+
+    #[test]
+    fn proof_of_stake_blocks_need_peers_from_three_groups() {
+        let (s, hs) = shared_with_chain(50); // heights 101..=150
+        let h = |height: u32| hs[(height - 101) as usize].hash();
+        assert_eq!(s.refresh().1.verified_height, 100, "no peers: nothing beyond the checkpoint");
+        peer(&s, 1, 1, Some(h(150)));
+        peer(&s, 2, 2, Some(h(150)));
+        let st = s.refresh().1;
+        assert_eq!(st.verified_height, 100, "two groups are not enough");
+        assert!(st.warnings.iter().any(|w| w.contains("Waiting for peers")));
+        peer(&s, 3, 2, Some(h(150))); // a second peer in group 2 does not count again
+        assert_eq!(s.refresh().1.verified_height, 100);
+        peer(&s, 4, 3, Some(h(120)));
+        assert_eq!(s.refresh().1.verified_height, 120, "the third group has only seen block 120");
+        peer(&s, 5, 3, Some(h(140)));
+        assert_eq!(s.refresh().1.verified_height, 140, "the best peer of each group counts");
+        peer(&s, 6, 4, None);
+        assert_eq!(s.refresh().1.verified_height, 140, "a peer that has delivered nothing supports nothing");
+    }
+
+    #[test]
+    fn a_deep_conflicting_chain_pauses_swaps() {
+        let (s, hs) = shared_with_chain(50);
+        let h = |height: u32| hs[(height - 101) as usize].hash();
+        for (i, g) in [1u64, 2, 3].into_iter().enumerate() {
+            peer(&s, i as u8 + 1, g, Some(h(150)));
+        }
+        // a rival chain forking at height 110 (40 blocks deep, well beyond the 30-block confirmation depth) and as long as ours
+        let mut prev = h(110);
+        let rival: Vec<_> = (0..40u32).map(|i| { let x = hdr(&prev, 1_000 + i); prev = x.hash(); x }).collect();
+        {
+            let mut c = lock(&s.chain);
+            c.add_headers(&rival, 2_000_000_000).unwrap();
+            assert_eq!(c.tip_height(), 150, "equal length: our chain stays best");
+        }
+        peer(&s, 9, 9, Some(rival.last().unwrap().hash()));
+        let st = s.refresh().1;
+        assert!(st.swaps_paused, "{st:?}");
+        assert!(st.warnings.iter().any(|w| w.contains("disagree")));
+        // a rival that forks only 5 blocks back is an ordinary reorg, not a pause
+        lock(&s.peers).remove(&"10.0.0.9:1".parse().unwrap());
+        let mut prev = h(145);
+        let shallow: Vec<_> = (0..5u32).map(|i| { let x = hdr(&prev, 2_000 + i); prev = x.hash(); x }).collect();
+        lock(&s.chain).add_headers(&shallow, 2_000_000_000).unwrap();
+        peer(&s, 9, 9, Some(shallow.last().unwrap().hash()));
+        assert!(!s.refresh().1.swaps_paused);
+    }
+
+    #[test]
+    fn work_chains_are_verified_by_their_own_checks() {
+        let params = dex_chain::params(CoinId::Ltc, Network::Regtest).unwrap();
+        let s = Shared {
+            params,
+            cfg: SyncConfig { target_peers: 8, quorum: 3, connect: vec![], cache_path: None },
+            chain: Mutex::new(HeaderChain::from_genesis(params)),
+            peers: Mutex::new(HashMap::new()),
+            busy_groups: Mutex::new(HashSet::new()),
+            scan: Mutex::new(ScanState::default()),
+            mempool: Mutex::new(crate::mempool::MempoolView::default()),
+            events: tokio::sync::broadcast::channel(16).0,
+            refused_software: Default::default(),
+            status: Mutex::new(SyncStatus { state: "starting", peers: 0, tip_height: 0, verified_height: 0, peer_height: 0, progress: 0.0, swaps_paused: false, scanned_height: None, scan_from: 0, scan_active: false, warnings: vec![] }),
+        };
+        assert!(s.refresh().1.warnings.is_empty(), "no peer-count warning for a proof-of-work coin");
+    }
+
+    #[test]
+    fn a_coin_that_needs_current_software_pauses_swaps_until_enough_peers_qualify() {
+        let base = dex_chain::params(CoinId::Rdd, Network::Regtest).unwrap();
+        let params: &'static ChainParams = Box::leak(Box::new(ChainParams { min_peer_software: Some(dex_chain::params::PeerSoftware { name: "Reddoshi", min: [4, 22, 9, 6] }), ..*base }));
+        let s = Shared {
+            params,
+            cfg: SyncConfig { target_peers: 8, quorum: 3, connect: vec![], cache_path: None },
+            chain: Mutex::new(HeaderChain::new(params, 100, [9; 32])),
+            peers: Mutex::new(HashMap::new()),
+            busy_groups: Mutex::new(HashSet::new()),
+            scan: Mutex::new(ScanState::default()),
+            mempool: Mutex::new(crate::mempool::MempoolView::default()),
+            events: tokio::sync::broadcast::channel(16).0,
+            refused_software: std::sync::atomic::AtomicUsize::new(5),
+            status: Mutex::new(SyncStatus { state: "starting", peers: 0, tip_height: 100, verified_height: 100, peer_height: 0, progress: 0.0, swaps_paused: false, scanned_height: None, scan_from: 0, scan_active: false, warnings: vec![] }),
+        };
+        let st = s.refresh().1;
+        assert!(st.swaps_paused, "no qualifying peers: no new swaps");
+        let w = st.warnings.iter().find(|w| w.contains("up-to-date")).expect("says why");
+        assert!(w.contains("0 of 3") && w.contains("4.22.9.6") && w.contains("5 older"), "{w}");
+    }
+
+    #[test]
+    fn netgroups() {
+        let g = |s: &str| netgroup(s.parse().unwrap());
+        assert_eq!(g("1.2.3.4"), g("1.2.200.9"), "same /16");
+        assert_ne!(g("1.2.3.4"), g("1.3.3.4"));
+        assert_eq!(g("2001:db8::1"), g("2001:db8:ffff::2"), "same /32");
+        assert_ne!(g("2001:db8::1"), g("2001:db9::1"));
+        assert_ne!(g("0.1.0.0"), g("::1"), "v4 and v6 groups never collide");
+    }
+}

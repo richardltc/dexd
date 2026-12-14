@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# Builds dexd and dex-cli as single, self-contained programs for Linux (x86_64, static musl: runs on any distribution)
+# and Windows (x86_64, 10 or later), and raises the version by 0.0.1 each time.
+#
+#   ./build.sh                 bump the patch version, run the tests, build both platforms into dist/<version>/
+#   ./build.sh --no-bump       rebuild the current version (for example after a fix to this script)
+#   ./build.sh --skip-tests    do not run `cargo test --workspace` first
+#   ./build.sh --only linux    (or --only windows) build one platform
+#
+# If anything fails, Cargo.toml and Cargo.lock are put back exactly as they were, so a failed build uses no version.
+# Needs: rustup (with the targets, added automatically) and zig, which does the C compiling and linking for both
+# targets (tools/zig/ holds the small wrappers that make rustc and zig agree). Nothing is committed or published.
+
+set -euo pipefail
+cd "$(dirname "$0")"
+ROOT=$PWD
+export PATH="$ROOT/tools/zig:$HOME/.cargo/bin:$PATH"
+
+BUMP=1; TESTS=1; ONLY=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --no-bump) BUMP=0 ;;
+    --skip-tests) TESTS=0 ;;
+    --only) ONLY="${2:-}"; shift ;;
+    -h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown option: $1 (try --help)" >&2; exit 2 ;;
+  esac
+  shift
+done
+case "$ONLY" in ""|linux|windows) ;; *) echo "--only takes linux or windows" >&2; exit 2 ;; esac
+
+say() { printf '\n==> %s\n' "$*"; }
+die() { printf '\nERROR: %s\n' "$*" >&2; exit 1; }
+
+# ---- tools
+command -v cargo >/dev/null || die "cargo not found (install rustup from https://rustup.rs)"
+command -v rustup >/dev/null || die "rustup not found: the musl and Windows targets need it"
+command -v zig >/dev/null || die "zig not found: it is used as the C compiler and linker for the Linux and Windows builds"
+for t in x86_64-unknown-linux-musl x86_64-pc-windows-gnu; do
+  rustup target list --installed | grep -qx "$t" || { say "adding the Rust target $t"; rustup target add "$t"; }
+done
+
+# ---- version
+current=$(awk '/^\[workspace.package\]/{s=1;next} /^\[/{s=0} s && /^version *=/{gsub(/[" ]/,"",$0); sub(/version=/,"",$0); print; exit}' Cargo.toml)
+[[ "$current" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || die "cannot read a version like 1.2.3 from [workspace.package] in Cargo.toml (got '$current')"
+if [ "$BUMP" = 1 ]; then
+  version="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3] + 1))"
+else
+  version="$current"
+fi
+
+BACKUP=$(mktemp -d "${TMPDIR:-/tmp}/dex-build.XXXXXX")
+cp Cargo.toml "$BACKUP/Cargo.toml"
+[ -f Cargo.lock ] && cp Cargo.lock "$BACKUP/Cargo.lock"
+FINISHED=0
+OUT=""
+restore() {
+  if [ "$FINISHED" != 1 ]; then
+    [ -n "$OUT" ] && rm -rf "$OUT"
+    cp "$BACKUP/Cargo.toml" Cargo.toml
+    [ -f "$BACKUP/Cargo.lock" ] && cp "$BACKUP/Cargo.lock" Cargo.lock
+    printf '\nBuild failed: Cargo.toml and Cargo.lock are back at version %s.\n' "$current" >&2
+  fi
+  rm -rf "$BACKUP"
+}
+trap restore EXIT
+
+if [ "$BUMP" = 1 ]; then
+  say "version $current -> $version"
+  awk -v v="$version" '/^\[workspace.package\]/{s=1} /^\[/ && !/^\[workspace.package\]/{s=0} s && /^version *=/ && !done {print "version = \"" v "\""; done=1; next} {print}' "$BACKUP/Cargo.toml" > Cargo.toml
+  grep -q "^version = \"$version\"" Cargo.toml || die "could not write the new version into Cargo.toml"
+else
+  say "version $version (not bumped)"
+fi
+
+# ---- tests (on this machine's own platform; the cross builds are checked below)
+if [ "$TESTS" = 1 ]; then
+  say "running the tests"
+  cargo test --workspace
+fi
+
+# ---- build
+OUT="$ROOT/dist/$version"
+rm -rf "$OUT"; mkdir -p "$OUT"
+LINUX=x86_64-unknown-linux-musl
+WIN=x86_64-pc-windows-gnu
+
+if [ "$ONLY" != windows ]; then
+  say "building for Linux ($LINUX, static)"
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="$ROOT/tools/zig/cc-linux-musl" \
+  CC_x86_64_unknown_linux_musl="$ROOT/tools/zig/cc-linux-musl" AR_x86_64_unknown_linux_musl="$ROOT/tools/zig/ar" \
+    cargo build --release --target "$LINUX" -p dexd -p dex-cli
+  for b in dexd dex-cli; do cp "target/$LINUX/release/$b" "$OUT/$b-$version-linux-x86_64"; done
+fi
+
+if [ "$ONLY" != linux ]; then
+  say "building for Windows ($WIN)"
+  CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="$ROOT/tools/zig/cc-windows" \
+  CC_x86_64_pc_windows_gnu="$ROOT/tools/zig/cc-windows" AR_x86_64_pc_windows_gnu="$ROOT/tools/zig/ar" \
+    cargo build --release --target "$WIN" -p dexd -p dex-cli
+  for b in dexd dex-cli; do cp "target/$WIN/release/$b.exe" "$OUT/$b-$version-windows-x86_64.exe"; done
+fi
+
+# ---- checks: do these really run anywhere?
+say "checking the results"
+if [ "$ONLY" != windows ]; then
+  for b in dexd dex-cli; do
+    f="$OUT/$b-$version-linux-x86_64"
+    file "$f" | grep -q "statically linked" || die "$f is not statically linked, so it would not run on every distribution"
+    got=$("$f" --version | awk '{print $2}')
+    [ "$got" = "$version" ] || die "$f reports version '$got', expected '$version'"
+    echo "ok  $(basename "$f"): static, reports $got"
+  done
+fi
+if [ "$ONLY" != linux ]; then
+  # only DLLs that ship with Windows 10 or later: no mingw or Visual C++ runtime to install alongside
+  allowed='^(kernel32|advapi32|ntdll|userenv|ws2_32|bcrypt|bcryptprimitives|iphlpapi|oleaut32|ole32|user32|shell32|crypt32|secur32|ncrypt|api-ms-win-[a-z0-9-]+)\.dll$'
+  for b in dexd dex-cli; do
+    f="$OUT/$b-$version-windows-x86_64.exe"
+    file "$f" | grep -q "PE32+ executable" || die "$f is not a 64-bit Windows program"
+    for dll in $(objdump -p "$f" | awk '/DLL Name:/{print tolower($3)}' | sort -u); do
+      [[ "$dll" =~ $allowed ]] || die "$f needs $dll, which does not ship with Windows"
+    done
+    echo "ok  $(basename "$f"): only Windows system DLLs"
+  done
+  if command -v wine >/dev/null 2>&1; then
+    got=$(wine "$OUT/dexd-$version-windows-x86_64.exe" --version 2>/dev/null | tr -d '\r' | awk '{print $2}')
+    [ "$got" = "$version" ] || die "the Windows dexd under wine reports '$got', expected '$version'"
+    echo "ok  Windows dexd runs under wine and reports $got"
+  else
+    echo "note: wine is not installed, so the Windows programs were checked but not run"
+  fi
+fi
+
+# ---- hand over
+( cd "$OUT" && sha256sum -- * > SHA256SUMS )
+{
+  echo "dexd $version"
+  echo "built  $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "rustc  $(rustc --version)"
+  echo "zig    $(zig version)"
+  echo "tests  $([ "$TESTS" = 1 ] && echo passed || echo skipped)"
+} > "$OUT/BUILD-INFO.txt"
+
+FINISHED=1
+say "done: dist/$version/"
+ls -l "$OUT" | awk 'NR>1 {printf "  %10d  %s\n", $5, $9}'

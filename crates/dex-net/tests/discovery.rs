@@ -1,0 +1,157 @@
+//! Finding peers without being told about each one.
+
+use dex_net::{Multiaddr, NetConfig, P2p};
+use dex_types::Network;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+fn cfg(dir: &Path, name: &str) -> NetConfig {
+    NetConfig::new(Network::Regtest, vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()], dir.join(format!("{name}.key")))
+}
+
+async fn addr(p: &P2p) -> Multiaddr {
+    for _ in 0..100 {
+        if let Some(a) = p.info().await.unwrap().listen_addrs.first() {
+            return format!("{a}/p2p/{}", p.peer_id()).parse().unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("not listening");
+}
+
+async fn connected(p: &P2p) -> usize {
+    p.info().await.unwrap().peers.len()
+}
+
+async fn until(what: &str, secs: u64, mut f: impl AsyncFnMut() -> bool) {
+    let t = Instant::now();
+    while !f().await {
+        assert!(t.elapsed() < Duration::from_secs(secs), "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn peers_learn_of_each_other_through_a_common_peer() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = P2p::start(cfg(dir.path(), "a")).unwrap();
+    let seed = addr(&a).await;
+    let (mut cb, mut cc) = (cfg(dir.path(), "b"), cfg(dir.path(), "c"));
+    cb.bootstrap = vec![seed.clone()];
+    cc.bootstrap = vec![seed];
+    let (b, c) = (P2p::start(cb).unwrap(), P2p::start(cc).unwrap());
+    // b and c were only given a's address, yet end up connected to everyone
+    until("b and c to find each other", 40, async || connected(&b).await == 2 && connected(&c).await == 2).await;
+    assert!(b.info().await.unwrap().peers.iter().any(|p| p.peer_id == c.peer_id()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remembered_peers_are_used_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = P2p::start(cfg(dir.path(), "a")).unwrap();
+    let seed = addr(&a).await;
+    let book = dir.path().join("peers.txt");
+    let mut c1 = cfg(dir.path(), "d");
+    c1.bootstrap = vec![seed];
+    c1.peers_path = Some(book.clone());
+    let d = P2p::start(c1).unwrap();
+    until("the first connection", 20, async || connected(&d).await == 1).await;
+    // the address book is written by the maintenance tick
+    until("the address book to be saved", 20, async || std::fs::read_to_string(&book).map(|t| t.contains(&a.peer_id().to_string())).unwrap_or(false)).await;
+    drop(d);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // no bootstrap this time: only what was remembered
+    let mut c2 = cfg(dir.path(), "d");
+    c2.peers_path = Some(book);
+    let t = Instant::now();
+    let d2 = P2p::start(c2).unwrap();
+    until("the reconnection from memory", 20, async || connected(&d2).await == 1).await;
+    println!("reconnected from the address book in {:?}", t.elapsed());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dead_address_does_not_stop_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = P2p::start(cfg(dir.path(), "a")).unwrap();
+    let dead: Multiaddr = format!("/ip4/127.0.0.1/tcp/1/p2p/{}", P2p::start(cfg(dir.path(), "ghost")).unwrap().peer_id()).parse().unwrap();
+    let mut c = cfg(dir.path(), "e");
+    c.bootstrap = vec![dead, addr(&a).await];
+    let e = P2p::start(c).unwrap();
+    until("the live peer", 20, async || connected(&e).await == 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn providers_of_a_key_are_found_through_the_network() {
+    // a - b - c in a line: c is not connected to a, but finds it through b and can then connect
+    let dir = tempfile::tempdir().unwrap();
+    let line = |name: &str| {
+        let mut c = cfg(dir.path(), name);
+        c.target_peers = 0;
+        c
+    };
+    let (a, b, c) = (P2p::start(line("a")).unwrap(), P2p::start(line("b")).unwrap(), P2p::start(line("c")).unwrap());
+    let (addr_a, addr_b) = (addr(&a).await, addr(&b).await);
+    b.dial(addr_a).await.unwrap();
+    c.dial(addr_b).await.unwrap();
+    // let identify tell each node about the other's addresses
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    a.provide("dex/regtest/pair/LTC-RDD").await;
+    until("c to find a", 30, async || {
+        c.find_providers("dex/regtest/pair/LTC-RDD").await.map(|v| v.contains(&a.peer_id())).unwrap_or(false)
+    })
+    .await;
+    assert!(c.find_providers("dex/regtest/pair/LTC-XYZ").await.unwrap().is_empty());
+    c.dial_peer(a.peer_id()).await.expect("c connects to a by id alone");
+    assert!(c.info().await.unwrap().peers.iter().any(|p| p.peer_id == a.peer_id()));
+}
+
+#[test]
+fn addresses_can_be_written_as_ip_and_port() {
+    let ok = |s: &str, want: &str| assert_eq!(dex_net::parse_address(s).unwrap().to_string(), want, "{s}");
+    ok("203.0.113.5:7651", "/ip4/203.0.113.5/tcp/7651");
+    ok(" 203.0.113.5:7651 ", "/ip4/203.0.113.5/tcp/7651");
+    ok("[2001:db8::1]:7651", "/ip6/2001:db8::1/tcp/7651");
+    ok("/ip4/203.0.113.5/tcp/7651", "/ip4/203.0.113.5/tcp/7651");
+    for bad in ["", "203.0.113.5", "example.com:7651", "203.0.113.5:99999", "/nonsense"] {
+        assert!(dex_net::parse_address(bad).is_err(), "{bad:?} must be refused");
+    }
+}
+
+/// The master node case: a peer is given only the IP and port of a seed (no peer id). It connects, learns who it is,
+/// remembers it with its peer id, and the other peers it learns of through it work as usual.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seed_given_only_as_an_ip_and_port_is_enough() {
+    let dir = tempfile::tempdir().unwrap();
+    let seed_node = P2p::start(cfg(dir.path(), "seed")).unwrap();
+    let full = addr(&seed_node).await.to_string();
+    let bare = dex_net::parse_address(full.split("/p2p/").next().unwrap().trim_start_matches("/ip4/").split_once("/tcp/").map(|(ip, port)| format!("{ip}:{port}")).unwrap().as_str()).unwrap();
+    assert!(!bare.to_string().contains("p2p"));
+    let book = dir.path().join("peers.txt");
+    let (mut cb, mut cc) = (cfg(dir.path(), "b"), cfg(dir.path(), "c"));
+    cb.bootstrap = vec![bare.clone()];
+    cb.peers_path = Some(book.clone());
+    cc.bootstrap = vec![bare];
+    let (b, c) = (P2p::start(cb).unwrap(), P2p::start(cc).unwrap());
+    until("both to reach the seed and each other", 40, async || connected(&b).await == 2 && connected(&c).await == 2).await;
+    assert!(b.info().await.unwrap().peers.iter().any(|p| p.peer_id == seed_node.peer_id()));
+    // the seed is now remembered with its peer id
+    until("the seed to be saved with its peer id", 20, async || std::fs::read_to_string(&book).map(|t| t.contains(&seed_node.peer_id().to_string())).unwrap_or(false)).await;
+}
+
+/// A seed that is not up yet is tried again, with growing pauses, until it answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seed_that_starts_later_is_found() {
+    let dir = tempfile::tempdir().unwrap();
+    // reserve a port, then free it: nothing listens there at first
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let mut cb = cfg(dir.path(), "b");
+    cb.bootstrap = vec![dex_net::parse_address(&format!("127.0.0.1:{port}")).unwrap()];
+    let b = P2p::start(cb).unwrap();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(connected(&b).await, 0);
+    let mut sc = cfg(dir.path(), "seed");
+    sc.listen = vec![format!("/ip4/127.0.0.1/tcp/{port}").parse().unwrap()];
+    let _seed = P2p::start(sc).unwrap();
+    until("b to find the seed once it is up", 60, async || connected(&b).await == 1).await;
+}

@@ -1,0 +1,27 @@
+{
+  "coin": "divi",
+  "height": 4340412,
+  "hash": "53ed912889032e6e516db365169c46c0f383a14b3b57d2319993fe8aad2b6528",
+  "time": 1796844923,
+  "depth_below_tip": 1000,
+  "tip_height_bip34": 4341412,
+  "peers_confirming": 12,
+  "netgroups_confirming": 12,
+  "peers_connected": 12,
+  "peer_start_heights": [
+    4341411,
+    4341411,
+    4341411,
+    4341411,
+    4341411,
+    4341411,
+    4341411,
+    4341411,
+    4341411,
+    4341412,
+    4341412,
+    4341412
+  ],
+  "date": "2026-12-10",
+  "height_source": "BIP34 coinbase"
+}

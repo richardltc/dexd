@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# rustc looks for this name when it builds Windows import libraries.
+exec zig dlltool "$@"

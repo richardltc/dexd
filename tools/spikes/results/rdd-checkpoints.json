@@ -1,0 +1,27 @@
+{
+  "coin": "rdd",
+  "height": 6731500,
+  "hash": "03e92fcbce6e0a2bd907627602e8b388eba937b8879365212955f6a42d01b215",
+  "time": 1796842988,
+  "depth_below_tip": 1000,
+  "tip_height_bip34": 6732500,
+  "peers_confirming": 7,
+  "netgroups_confirming": 7,
+  "peers_connected": 12,
+  "peer_start_heights": [
+    6732332,
+    6732332,
+    6732332,
+    6732498,
+    6732498,
+    6732499,
+    6732499,
+    6732499,
+    6732499,
+    6732499,
+    6732499,
+    6732500
+  ],
+  "date": "2026-12-10",
+  "height_source": "BIP34 coinbase"
+}

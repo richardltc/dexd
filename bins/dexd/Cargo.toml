@@ -1,0 +1,27 @@
+[package]
+name = "dexd"
+description = "Peer-to-peer decentralized exchange daemon."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["web-ui"]
+# The web interface at /ui/ on the RPC port (a few tens of KB of static files).
+web-ui = ["dex-rpc/web-ui"]
+
+[dependencies]
+dex-types.workspace = true
+dex-net.workspace = true
+dex-wallet.workspace = true
+dex-store.workspace = true
+dex-rpc.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+toml.workspace = true
+clap.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+

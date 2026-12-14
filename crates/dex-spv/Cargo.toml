@@ -1,0 +1,30 @@
+[package]
+name = "dex-spv"
+description = "dexd's light client: speaks each coin's own peer-to-peer protocol, with no full node and no Electrum server."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# An in-memory `ChainBackend` for tests of code above this crate (the swap engine).
+testing = []
+
+[dependencies]
+dex-types.workspace = true
+dex-chain.workspace = true
+bitcoin.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+getrandom.workspace = true
+tracing.workspace = true
+async-trait = "0.1"
+scrypt = { version = "0.12", default-features = false }
+
+[dev-dependencies]
+hex.workspace = true
+dex-testnodes.workspace = true
+dex-wallet.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tracing-subscriber.workspace = true

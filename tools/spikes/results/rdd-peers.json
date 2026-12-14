@@ -1,0 +1,200 @@
+{
+  "coin": "rdd",
+  "probed": 30,
+  "answered": 18,
+  "date": "2026-12-10",
+  "flags": {
+    "NODE_NETWORK": 18,
+    "NODE_BLOOM": 0,
+    "NODE_WITNESS": 0,
+    "NODE_COMPACT_FILTERS": 0,
+    "NODE_NETWORK_LIMITED": 18,
+    "NODE_MWEB": 0,
+    "NODE_MWEB_LIGHT_CLIENT": 0
+  },
+  "protocol_versions": [
+    80016
+  ],
+  "user_agents": [
+    "/Reddoshi:4.22.8/",
+    "/Reddoshi:4.22.9.5/",
+    "/Reddoshi:4.22.9.6/",
+    "/Reddoshi:4.22.9/"
+  ],
+  "peers": [
+    {
+      "addr": "104.21.93.251:45444",
+      "error": "TimeoutError"
+    },
+    {
+      "addr": "65.182.228.118:45444",
+      "protocol": 80016,
+      "services": 1025,
+      "user_agent": "/Reddoshi:4.22.9/",
+      "start_height": 6729279
+    },
+    {
+      "addr": "172.67.217.95:45444",
+      "error": "TimeoutError"
+    },
+    {
+      "addr": "65.18.175.115:45444",
+      "error": "ConnectionResetError"
+    },
+    {
+      "addr": "86.8.45.103:45444",
+      "protocol": 80016,
+      "services": 1025,
+      "user_agent": "/Reddoshi:4.22.9.6/",
+      "start_height": 6732179
+    },
+    {
+      "addr": "101.176.135.216:45444",
+      "error": "TimeoutError"
+    },
+    {
+      "addr": "86.149.36.4:45444",
+      "error": "TimeoutError"
+    },
+    {
+      "addr": "85.209.49.24:45444",
+      "protocol": 80016,
+      "services": 1025,
+      "user_agent": "/Reddoshi:4.22.9.5/",
+      "start_height": 6732348
+    },
+    {
+      "addr": "77.164.222.171:45444",
+      "error": "ConnectionRefusedError"
+    },
+    {
+      "addr": "54.243.117.197:45444",
+      "error": "TimeoutError"
+    },
+    {
+      "addr": "202.61.248.197:45444",
+      "protocol": 80016,
+      "services": 1025,
+      "user_agent": "/Reddoshi:4.22.8/",
+      "start_height": 6732348
+    },
+    {
+      "addr": "121.181.185.217:45444",
+      "protocol": 80016,
+      "services": 1025,
+      "user_agent": "/Reddoshi:4.22.9/",
+      "start_height": 6732348
+    },
+    {
+      "addr": "141.224.194.38:45444",
+      "error": "TimeoutError"
+    },
+    {
+      "addr": "63.135.28.45:45444",
+      "protocol": 80016,
+      "services": 1025,
+      "user_agent": "/Reddoshi:4.22.9.5/",
+      "start_height": 6732348
+    },
+    {
+      "addr": "73.15.113.236:45444",
+      "error": "TimeoutError"
+    },
+    {
+      "addr": "31.220.84.18:45444",
+      "protocol": 80016,
+      "services": 1025,
+      "user_agent": "/Reddoshi:4.22.9.5/",
+      "start_height": 6732348
+    },
+    {
+      "addr": "178.69.65.24:45444",
+      "protocol": 80016,
+      "services": 1025,
+      "user_agent": "/Reddoshi:4.22.9.5/",
+      "start_height": 6732348
+    },
+    {
+      "addr": "206.189.232.141:45444",
+      "protocol": 80016,
+      "services": 1025,
+      "user_agent": "/Reddoshi:4.22.9/",
+      "start_height": 6732348
+    },
+    {
+      "addr": "38.86.84.153:45444",
+      "protocol": 80016,
+      "services": 1025,
+      "user_agent": "/Reddoshi:4.22.9/",
+      "start_height": 6732348
+    },
+    {
+      "addr": "198.199.107.80:45444",
+      "protocol": 80016,
+      "services": 1025,
+      "user_agent": "/Reddoshi:4.22.9.6/",
+      "start_height": 6732179
+    },
+    {
+      "addr": "159.89.33.41:45444",
+      "protocol": 80016,
+      "services": 1025,
+      "user_agent": "/Reddoshi:4.22.9.6/",
+      "start_height": 6732179
+    },
+    {
+      "addr": "85.214.100.73:45444",
+      "protocol": 80016,
+      "services": 1025,
+      "user_agent": "/Reddoshi:4.22.9/",
+      "start_height": 6732348
+    },
+    {
+      "addr": "72.230.168.138:45444",
+      "protocol": 80016,
+      "services": 1025,
+      "user_agent": "/Reddoshi:4.22.9.6/",
+      "start_height": 6732179
+    },
+    {
+      "addr": "188.226.148.5:45444",
+      "protocol": 80016,
+      "services": 1025,
+      "user_agent": "/Reddoshi:4.22.9.6/",
+      "start_height": 6732179
+    },
+    {
+      "addr": "92.206.178.196:45444",
+      "protocol": 80016,
+      "services": 1025,
+      "user_agent": "/Reddoshi:4.22.9.5/",
+      "start_height": 6732348
+    },
+    {
+      "addr": "5.39.127.23:45444",
+      "protocol": 80016,
+      "services": 1025,
+      "user_agent": "/Reddoshi:4.22.9.6/",
+      "start_height": 6732179
+    },
+    {
+      "addr": "157.211.131.14:45444",
+      "error": "TimeoutError"
+    },
+    {
+      "addr": "128.199.171.158:45444",
+      "protocol": 80016,
+      "services": 1025,
+      "user_agent": "/Reddoshi:4.22.9.6/",
+      "start_height": 6732179
+    },
+    {
+      "addr": "47.201.173.87:45444",
+      "error": "OSError"
+    },
+    {
+      "addr": "24.22.55.136:45444",
+      "error": "TimeoutError"
+    }
+  ]
+}

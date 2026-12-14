@@ -1,0 +1,43 @@
+[package]
+name = "dex-rpc"
+description = "dexd's JSON-RPC 2.0 interface (HTTP and WebSocket, localhost-only by default)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["web-ui"]
+# The web interface served at /ui/ (static files embedded in the binary).
+web-ui = []
+
+[dependencies]
+dex-types.workspace = true
+dex-node.workspace = true
+dex-wallet.workspace = true
+dex-store.workspace = true
+jsonrpsee.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "sync"] }
+tracing.workspace = true
+zeroize.workspace = true
+getrandom.workspace = true
+bitcoin.workspace = true
+hex.workspace = true
+tower.workspace = true
+bytes.workspace = true
+http-body.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+rcgen.workspace = true
+time.workspace = true
+http-body-util.workspace = true
+
+qrcode.workspace = true
+
+[dev-dependencies]
+jsonrpsee = { workspace = true, features = ["ws-client", "client-core"] }
+tempfile.workspace = true
+dex-net.workspace = true
+dex-testnodes.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

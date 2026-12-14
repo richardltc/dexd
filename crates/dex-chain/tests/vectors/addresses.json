@@ -1,0 +1,326 @@
+{
+ "ltc": {
+  "mainnet": [
+   {
+    "address": "LViVkX6krNAn6qL4oyreN7pTK1z6n81DE3",
+    "script_pubkey": "76a9147317308df78d409144c1f5b17f4d6f2d8b6b0cc588ac",
+    "kind": "p2pkh"
+   },
+   {
+    "address": "LTAHkZbHBHsDSkmBEALMFMcJubDMngjihj",
+    "script_pubkey": "76a914570f9c60494033d613dc443586852d0bcb70df2788ac",
+    "kind": "p2pkh"
+   },
+   {
+    "address": "LdSYk2Bnb2sGrahgu7kDmrDSpN4DTWXdBi",
+    "script_pubkey": "76a914c7d409a33cbe841f1cb95f151629a62a4390abd388ac",
+    "kind": "p2pkh"
+   },
+   {
+    "address": "MNfpAxFmqximqx5m16bgmjqKJLTivb9nfH",
+    "script_pubkey": "a914a203bbeb1a31d3eb55ffdd12209a624e32c8730187",
+    "kind": "p2sh"
+   },
+   {
+    "address": "MQCW6wKMhijYcZX9Fd5diaLFL5aq1sn3ub",
+    "script_pubkey": "a914b2c9abd466a4be809122e77ea89bd54659a4ce5187",
+    "kind": "p2sh"
+   },
+   {
+    "address": "MAWca1jhsBqWCJELwDiEHyJ966DQ727nwq",
+    "script_pubkey": "a9141ca4cbb8bfad822ba54a622a4d7b50e89042f59d87",
+    "kind": "p2sh"
+   },
+   {
+    "address": "ltc1q30hdj2t5sfe2c6aw6zqpygz8zg27xgtaqy5uz0",
+    "script_pubkey": "00148beed929748272ac6baed0801220471215e3217d",
+    "kind": "p2wpkh"
+   },
+   {
+    "address": "ltc1qzg0x38ezklmf9xxxkyu3h0lsdeqxmsfzgx9x75",
+    "script_pubkey": "0014121e689f22b7f69298c6b1391bbff06e406dc122",
+    "kind": "p2wpkh"
+   },
+   {
+    "address": "ltc1q60x0uvu670am4fa490g899hp9gttu6dfhgqz4y",
+    "script_pubkey": "0014d3ccfe339af3fbbaa7b52bd07296e12a16be69a9",
+    "kind": "p2wpkh"
+   }
+  ],
+  "testnet": [
+   {
+    "address": "mp4yX5nZ6c74iB3msFirPpMf9p4KZgbMmN",
+    "script_pubkey": "76a9145dcf56de34c23ab81ea034678928ca0094f901af88ac",
+    "kind": "p2pkh"
+   },
+   {
+    "address": "mjKKczVFfYAFptJ84umGsGLaXNfRy6t5GD",
+    "script_pubkey": "76a91429ad506717033c198822dc39e0d0013b22aef4af88ac",
+    "kind": "p2pkh"
+   },
+   {
+    "address": "mmX24Ph2oFgma1gCVxK8iCGVVWUNJWQSra",
+    "script_pubkey": "76a91441d3e5a8bbc947d7d30fc0a4c45fabeecbc51f4888ac",
+    "kind": "p2pkh"
+   },
+   {
+    "address": "QVU1nvc1KuVzoLcjS2aisyW8yu7FwJx5gp",
+    "script_pubkey": "a9146137359d540bb98d1dee4bd89491bea9fac490ef87",
+    "kind": "p2sh"
+   },
+   {
+    "address": "QNjgmkMRC2bhWYWRn1Mi8XC7vbqULxPAV4",
+    "script_pubkey": "a91417651b6420679bc91cc22bc0c3b47162b79e8cd887",
+    "kind": "p2sh"
+   },
+   {
+    "address": "QNB6wjhURNtRHqBAvETtcN2L4sUgkFBe3R",
+    "script_pubkey": "a914113b8ee6da889e723a5bc410a590ea74d2efc85b87",
+    "kind": "p2sh"
+   },
+   {
+    "address": "tltc1q585rmxug2n82wp9p8q24sckjtrj3n9tndg2awv",
+    "script_pubkey": "0014a1e83d9b8854cea704a138155862d258e5199573",
+    "kind": "p2wpkh"
+   },
+   {
+    "address": "tltc1q4pr6py8ktuzera5wmf39an8c0dlmtvax0gt7hx",
+    "script_pubkey": "0014a847a090f65f0591f68eda625eccf87b7fb5b3a6",
+    "kind": "p2wpkh"
+   },
+   {
+    "address": "tltc1q9nfdf6twfrnjdtlpws5cnl2503lcuav8xwef6k",
+    "script_pubkey": "00142cd2d4e96e48e726afe1742989fd547c7f8e7587",
+    "kind": "p2wpkh"
+   }
+  ],
+  "regtest": [
+   {
+    "address": "mi94UTzXdTdkFqmD2JQCfLv49yYarsHBYz",
+    "script_pubkey": "76a9141cc46274dca3e5ac6c8ce4617d245904f60fb8eb88ac",
+    "kind": "p2pkh"
+   },
+   {
+    "address": "moqeL8DmcZzq3Wi1sfpcmFmyUXY6KdCmcL",
+    "script_pubkey": "76a9145b49e9e9004b45d4c3be1492d10de9ec20f5313388ac",
+    "kind": "p2pkh"
+   },
+   {
+    "address": "mtbMm7MVYY4rQCQ9Tri7rJPGZypiBsrrrA",
+    "script_pubkey": "76a9148f6ee34bbcd763370a1cc7982681d025c6e538a688ac",
+    "kind": "p2pkh"
+   },
+   {
+    "address": "QfBvSiXhZ775e6viQNQYAoXgkwKB7uRqr4",
+    "script_pubkey": "a914cbdd58e53642cbb314dbf3e3f0ec2ec98cece53487",
+    "kind": "p2sh"
+   },
+   {
+    "address": "QPBjRdvmXk81eGRRdvxwSBtAdbstEWscCR",
+    "script_pubkey": "a9141c5223079f81463fcdea6cfb03db0f1c4217bdcc87",
+    "kind": "p2sh"
+   },
+   {
+    "address": "Qd5BtGq3YTb8xiK6t68ctpy2BQ1zv7oqDE",
+    "script_pubkey": "a914b4a712b960b69981f926d7f28eb72ea194c406fa87",
+    "kind": "p2sh"
+   }
+  ]
+ },
+ "rdd": {
+  "mainnet": [
+   {
+    "address": "ReA5cQgpcu71VdLbWW2GviT6DoWh8WdgsN",
+    "script_pubkey": "76a9143cc3565a6a0d4ed4f05c7a732a192128f9e855b688ac",
+    "kind": "p2pkh"
+   },
+   {
+    "address": "RYzma2xVXPcfrvBmnd4m3oAHCAgdT99ksU",
+    "script_pubkey": "76a9140427e7a8f674abee3d0eda5b236addadc4b0b3ee88ac",
+    "kind": "p2pkh"
+   },
+   {
+    "address": "RiXeKB374nujFwadZWKVxHzpr6gaZ1muHb",
+    "script_pubkey": "76a9146cb7dfe61aa77235981b793ef06d3a053428907188ac",
+    "kind": "p2pkh"
+   },
+   {
+    "address": "35nnw3vXqpzUY6iseaZR5MotdzxBF3EkWy",
+    "script_pubkey": "a9142cf82783ddf0f3d6a6a22a94ba0e7f6522cc5ceb87",
+    "kind": "p2sh"
+   },
+   {
+    "address": "3EfFiL7qJU9DZrcyTSqFkeXnpU49oWKEty",
+    "script_pubkey": "a9148e445068be96903d0a9837a23b05eb37ca83b35d87",
+    "kind": "p2sh"
+   },
+   {
+    "address": "37MnWqRJVHuQY12f6DoCxTsqNCedz6wXFp",
+    "script_pubkey": "a9143e2da88a3436eda1e3d87229c5880d457c14a10a87",
+    "kind": "p2sh"
+   }
+  ],
+  "testnet": [
+   {
+    "address": "mgntLKY5qKFunB3ztm8jpnnYNELpneFXGq",
+    "script_pubkey": "76a9140dfb7989d10ad1f9f94efde589a9372629949bae88ac",
+    "kind": "p2pkh"
+   },
+   {
+    "address": "mxmjL634dKoJTsEF3JnqHR2SQcdSNnCqM6",
+    "script_pubkey": "76a914bd458e1f5deb2fb33326c1e7f7d21c8915494ce388ac",
+    "kind": "p2pkh"
+   },
+   {
+    "address": "mkCQKx4c1sCRzSTpmmq42tDfbYBGqpXAxb",
+    "script_pubkey": "76a914335674e67be1a54f816334e7f05998192df81ded88ac",
+    "kind": "p2pkh"
+   },
+   {
+    "address": "2NFVd1eUhoMXqprWDifypjip1BUQXviF7ew",
+    "script_pubkey": "a914f40bcf4c55d57dcf755a6958eacecaca80c9fffb87",
+    "kind": "p2sh"
+   },
+   {
+    "address": "2N4kARJ1mgny42gEs3AZeC49ZQ5z5FyRS5S",
+    "script_pubkey": "a9147e2277aa013db270138bc2d31499cb0876425dd087",
+    "kind": "p2sh"
+   },
+   {
+    "address": "2N9xFpdhBf85iJbYwnbLoRZiLZvWFHcEAv2",
+    "script_pubkey": "a914b74498fc0e41a87ff4453a13c3086b60b6d3a43787",
+    "kind": "p2sh"
+   }
+  ],
+  "regtest": [
+   {
+    "address": "rLJMCfX6m9LpMHUHVUmBnkfV4rSrnVh96g",
+    "script_pubkey": "76a9149a47cd40eb907f3f2450929edf70beb732a97b2388ac",
+    "kind": "p2pkh"
+   },
+   {
+    "address": "rSuTXdFqtj1sp95hnorHEejHM9CQK5Lfvs",
+    "script_pubkey": "76a914e2bc65862bf6291f54a4b66d0a07ce5c27cadcb088ac",
+    "kind": "p2pkh"
+   },
+   {
+    "address": "rPWQT7WD9mqg6fzBPuC8fPEMmNGy69XKf3",
+    "script_pubkey": "76a914bd77e20468fd971fc8e9e820e70e3bb695584b2888ac",
+    "kind": "p2pkh"
+   },
+   {
+    "address": "3Cm4xKVAdxdzZSYXQtyyGCQWGaKHLfWeXb",
+    "script_pubkey": "a914796d93c9f3dd5880dc50fe86c993f31d01e7aafb87",
+    "kind": "p2sh"
+   },
+   {
+    "address": "3ECF4oL7LU8DtoRbz2PGURc9oS2VXYeMnH",
+    "script_pubkey": "a91489288b00367f76d222f8f3168443ef479c4c72a487",
+    "kind": "p2sh"
+   },
+   {
+    "address": "32SujmvDbA3HLcwaUFtvDAYeTTcpPHaGy5",
+    "script_pubkey": "a914084d238785f9b26d062aafbc8068b1fd493ac01987",
+    "kind": "p2sh"
+   }
+  ]
+ },
+ "divi": {
+  "mainnet": [
+   {
+    "address": "DGAKbUaehWoBazffWSt1ngS8eD1i4KNeub",
+    "script_pubkey": "76a91478e4b29fbf3a1991ba5a21afbd9bd43521983dbc88ac",
+    "kind": "p2pkh"
+   },
+   {
+    "address": "D9H7V4qgrVHrst3NXKRKjKw4KJ3HpUPEgB",
+    "script_pubkey": "76a9142d649ea1b8cba2f4b73fe000942605ab43a916e088ac",
+    "kind": "p2pkh"
+   },
+   {
+    "address": "DQYwADPEyApdx3Q7TDR3MdnFagAZoaUAuS",
+    "script_pubkey": "76a914d4ec8afa908ab46807931fdbc56548a296c251bf88ac",
+    "kind": "p2pkh"
+   },
+   {
+    "address": "6SQbbvMLjBhyyRdLs1rSnxRvo1aXQYK8nn",
+    "script_pubkey": "a91483c612c7cf620a93c43f1d60d0267688355c5bae87",
+    "kind": "p2sh"
+   },
+   {
+    "address": "6dBNrdYuwGENnKQNiuTm3M5sUHB4vAGSeg",
+    "script_pubkey": "a914f9ef68cab1fce00149d5f489351dee141e5192d387",
+    "kind": "p2sh"
+   },
+   {
+    "address": "6VazpLJqCa7RwCA4VYjib4QjpFHLfPsULX",
+    "script_pubkey": "a914a6a5fd08e541241b050204a82cf921321e6bc4fd87",
+    "kind": "p2sh"
+   }
+  ],
+  "testnet": [
+   {
+    "address": "xxdd4iUc1ueYeYTq1XMswqzzdcwUEBfREr",
+    "script_pubkey": "76a914121d3f6bcb899f1c9b7f2d59a92502c6d77c8de088ac",
+    "kind": "p2pkh"
+   },
+   {
+    "address": "y8WFQ3DKdvHi5nHHWjQMHoXiXbUaUjJvD3",
+    "script_pubkey": "76a9147e6981dca858406b0e7aa3f0caeec3fa0db1da4188ac",
+    "kind": "p2pkh"
+   },
+   {
+    "address": "yKc9dSn9qK7kU923FoFWmkChJ6v8dm723D",
+    "script_pubkey": "76a914f83092316912308df3e853f54ce69a37178a949b88ac",
+    "kind": "p2pkh"
+   },
+   {
+    "address": "8wJS2jPNzse8quG5cF2xFu6ncpbsvYWwvJ",
+    "script_pubkey": "a914b925d3642dd989a384e223096a613d98272c3b1687",
+    "kind": "p2sh"
+   },
+   {
+    "address": "8u6kZ6kesFB3oWGvyzckca3dvKUU1TPnsM",
+    "script_pubkey": "a914a1000b9c639c812b24be813187b1f9cb8f6079b687",
+    "kind": "p2sh"
+   },
+   {
+    "address": "8fN6dfZTD7E2cscP3QSUkihWwP6ck3XnSQ",
+    "script_pubkey": "a9140a5548e0b28112390a5cd1059a441e7f089017b387",
+    "kind": "p2sh"
+   }
+  ],
+  "regtest": [
+   {
+    "address": "xzPdjgNFmD4xHdVaAGvrXcFpBYByBVYxjd",
+    "script_pubkey": "76a91425683c93276dc5e47cfaacfa4a060ac9caeb54c488ac",
+    "kind": "p2pkh"
+   },
+   {
+    "address": "y1AecU3tUjBzry7XP3uweSKJxvUaAnCfVw",
+    "script_pubkey": "76a9142debaf9440b0f43c1f2056a8aa5daea8ba08d61f88ac",
+    "kind": "p2pkh"
+   },
+   {
+    "address": "yJPumMoVPupvWVaFRPgBrzG416Fu43GG2M",
+    "script_pubkey": "76a914eae7e18b6da289ac96640512a9a124b12acbda2e88ac",
+    "kind": "p2pkh"
+   },
+   {
+    "address": "8poQNXFwXvjLV6mApAULcCvDAuENs35xjA",
+    "script_pubkey": "a91471d79f9c0d00e7b38c33624b8ae7bd76542ad3b187",
+    "kind": "p2sh"
+   },
+   {
+    "address": "91Z9StGscUgzzjT2UkUHQnv9mCZChDv3HK",
+    "script_pubkey": "a914e7ceb99ca5e5795c18f8b4c657db455f2cbc225587",
+    "kind": "p2sh"
+   },
+   {
+    "address": "8y9V6rs13eFKeAxuaEsw8gbU3kbBytWDe8",
+    "script_pubkey": "a914cd64e5b936ec421db6b1a75f88adf0867be3256b87",
+    "kind": "p2sh"
+   }
+  ]
+ }
+}

@@ -1,0 +1,8 @@
+/target
+/dist
+*.bak
+.env*
+*.cookie
+*.dat
+*.swp
+.impeccable/

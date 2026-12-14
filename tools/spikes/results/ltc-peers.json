@@ -1,0 +1,241 @@
+{
+  "coin": "ltc",
+  "probed": 30,
+  "answered": 30,
+  "date": "2026-12-10",
+  "flags": {
+    "NODE_NETWORK": 30,
+    "NODE_BLOOM": 1,
+    "NODE_WITNESS": 30,
+    "NODE_COMPACT_FILTERS": 25,
+    "NODE_NETWORK_LIMITED": 29,
+    "NODE_MWEB": 29,
+    "NODE_MWEB_LIGHT_CLIENT": 25
+  },
+  "protocol_versions": [
+    70015,
+    70016,
+    70017
+  ],
+  "user_agents": [
+    "/LitecoinCore:0.21.2.1/",
+    "/LitecoinCore:0.21.2.2/",
+    "/LitecoinCore:0.21.4/",
+    "/LitecoinCore:0.21.5.5/",
+    "/LitecoinCore:0.21.5.7/",
+    "/LitecoinCore:0.21.5.8/",
+    "/Satoshi:0.13.2/"
+  ],
+  "peers": [
+    {
+      "addr": "185.186.78.244:9333",
+      "protocol": 70017,
+      "services": 25166921,
+      "user_agent": "/LitecoinCore:0.21.5.8/",
+      "start_height": 3227492
+    },
+    {
+      "addr": "137.186.12.219:9333",
+      "protocol": 70017,
+      "services": 25166921,
+      "user_agent": "/LitecoinCore:0.21.5.8/",
+      "start_height": 3227492
+    },
+    {
+      "addr": "66.216.18.212:9333",
+      "protocol": 70017,
+      "services": 25166921,
+      "user_agent": "/LitecoinCore:0.21.5.5/",
+      "start_height": 3227492
+    },
+    {
+      "addr": "8.209.88.114:9333",
+      "protocol": 70017,
+      "services": 25166921,
+      "user_agent": "/LitecoinCore:0.21.5.7/",
+      "start_height": 3227492
+    },
+    {
+      "addr": "80.79.7.108:9333",
+      "protocol": 70016,
+      "services": 16778249,
+      "user_agent": "/LitecoinCore:0.21.2.2/",
+      "start_height": 3227492
+    },
+    {
+      "addr": "31.172.182.51:9333",
+      "protocol": 70017,
+      "services": 25166921,
+      "user_agent": "/LitecoinCore:0.21.5.8/",
+      "start_height": 3227492
+    },
+    {
+      "addr": "158.220.103.193:9333",
+      "protocol": 70017,
+      "services": 25166921,
+      "user_agent": "/LitecoinCore:0.21.4/",
+      "start_height": 3227492
+    },
+    {
+      "addr": "138.124.126.135:9333",
+      "protocol": 70017,
+      "services": 25166921,
+      "user_agent": "/LitecoinCore:0.21.5.8/",
+      "start_height": 3227492
+    },
+    {
+      "addr": "148.251.92.91:9333",
+      "protocol": 70017,
+      "services": 25166921,
+      "user_agent": "/LitecoinCore:0.21.5.8/",
+      "start_height": 3227492
+    },
+    {
+      "addr": "3.76.174.197:9333",
+      "protocol": 70017,
+      "services": 25166921,
+      "user_agent": "/LitecoinCore:0.21.5.8/",
+      "start_height": 3227492
+    },
+    {
+      "addr": "64.23.162.201:9333",
+      "protocol": 70017,
+      "services": 25166921,
+      "user_agent": "/LitecoinCore:0.21.5.8/",
+      "start_height": 3227492
+    },
+    {
+      "addr": "77.235.26.96:9333",
+      "protocol": 70017,
+      "services": 25166921,
+      "user_agent": "/LitecoinCore:0.21.4/",
+      "start_height": 3227492
+    },
+    {
+      "addr": "5.9.177.133:9333",
+      "protocol": 70017,
+      "services": 25166921,
+      "user_agent": "/LitecoinCore:0.21.5.8/",
+      "start_height": 3227492
+    },
+    {
+      "addr": "138.201.221.250:9333",
+      "protocol": 70017,
+      "services": 25166921,
+      "user_agent": "/LitecoinCore:0.21.5.8/",
+      "start_height": 3227492
+    },
+    {
+      "addr": "31.172.68.224:9333",
+      "protocol": 70017,
+      "services": 25166921,
+      "user_agent": "/LitecoinCore:0.21.4/",
+      "start_height": 3227492
+    },
+    {
+      "addr": "99.56.151.125:9333",
+      "protocol": 70017,
+      "services": 25166921,
+      "user_agent": "/LitecoinCore:0.21.4/",
+      "start_height": 3227492
+    },
+    {
+      "addr": "141.95.124.212:9333",
+      "protocol": 70017,
+      "services": 25166921,
+      "user_agent": "/LitecoinCore:0.21.5.8/",
+      "start_height": 3227492
+    },
+    {
+      "addr": "13.114.94.85:9333",
+      "protocol": 70017,
+      "services": 25166921,
+      "user_agent": "/LitecoinCore:0.21.5.8/",
+      "start_height": 3227492
+    },
+    {
+      "addr": "185.214.153.161:9333",
+      "protocol": 70017,
+      "services": 25166921,
+      "user_agent": "/LitecoinCore:0.21.5.8/",
+      "start_height": 3227492
+    },
+    {
+      "addr": "195.201.196.51:9333",
+      "protocol": 70016,
+      "services": 16778249,
+      "user_agent": "/LitecoinCore:0.21.2.1/",
+      "start_height": 3227492
+    },
+    {
+      "addr": "24.99.84.12:9333",
+      "protocol": 70015,
+      "services": 13,
+      "user_agent": "/Satoshi:0.13.2/",
+      "start_height": 3227492
+    },
+    {
+      "addr": "23.149.168.151:9333",
+      "protocol": 70017,
+      "services": 25166921,
+      "user_agent": "/LitecoinCore:0.21.5.8/",
+      "start_height": 3227492
+    },
+    {
+      "addr": "78.46.174.124:9333",
+      "protocol": 70017,
+      "services": 25166921,
+      "user_agent": "/LitecoinCore:0.21.4/",
+      "start_height": 3227492
+    },
+    {
+      "addr": "198.13.136.60:9333",
+      "protocol": 70017,
+      "services": 25166921,
+      "user_agent": "/LitecoinCore:0.21.5.8/",
+      "start_height": 3227492
+    },
+    {
+      "addr": "144.202.57.156:9333",
+      "protocol": 70017,
+      "services": 25166921,
+      "user_agent": "/LitecoinCore:0.21.5.8/",
+      "start_height": 3227492
+    },
+    {
+      "addr": "84.32.248.239:9333",
+      "protocol": 70017,
+      "services": 25166921,
+      "user_agent": "/LitecoinCore:0.21.5.8/",
+      "start_height": 3227492
+    },
+    {
+      "addr": "45.82.67.134:9333",
+      "protocol": 70016,
+      "services": 16778249,
+      "user_agent": "/LitecoinCore:0.21.2.2/",
+      "start_height": 3227492
+    },
+    {
+      "addr": "135.181.56.49:9333",
+      "protocol": 70016,
+      "services": 16778249,
+      "user_agent": "/LitecoinCore:0.21.2.2/",
+      "start_height": 3227492
+    },
+    {
+      "addr": "50.125.114.46:9333",
+      "protocol": 70017,
+      "services": 25166921,
+      "user_agent": "/LitecoinCore:0.21.5.8/",
+      "start_height": 3227492
+    },
+    {
+      "addr": "173.212.197.63:9333",
+      "protocol": 70017,
+      "services": 25166921,
+      "user_agent": "/LitecoinCore:0.21.4/",
+      "start_height": 3227492
+    }
+  ]
+}

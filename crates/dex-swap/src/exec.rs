@@ -1,0 +1,629 @@
+//! The executor: the only place where a swap meets the outside world. It looks at both chains, feeds events to
+//! the pure machine, **saves the new state first**, and only then performs the actions (send a message, watch a
+//! script, build and sign a transaction, broadcast). Everything it needs comes in through traits, so tests run it
+//! against `MockBackend` and a fake wallet.
+
+use crate::machine::*;
+use crate::timing::propose_timelocks;
+use crate::types::*;
+use async_trait::async_trait;
+use bitcoin::ScriptBuf;
+use bitcoin::hashes::{Hash, sha256};
+use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
+use dex_chain::htlc::{HtlcParams, SpendOptions, build_claim, build_refund, complete_presigned, extract_secret, presign_spend, script_pubkey};
+use dex_chain::{ChainParams, OutPoint, Tx, Txid};
+use dex_spv::ChainBackend;
+use dex_store::Store;
+use dex_types::{Amount, CoinId, DexError, ErrorCode, Network};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+use zeroize::Zeroizing;
+
+/// What the executor needs from the wallet. The swap keys are re-derived from the recovery words on demand and
+/// are never stored by the swap engine.
+#[async_trait]
+pub trait SwapWallet: Send + Sync {
+    /// A fresh swap index from a persistent counter, never reused.
+    fn next_swap_index(&self) -> Result<u32, DexError>;
+    fn swap_key(&self, coin: CoinId, index: u32) -> Result<Zeroizing<[u8; 32]>, DexError>;
+    fn swap_secret(&self, coin: CoinId, index: u32, swap_id: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, DexError>;
+    /// Where claimed and refunded coins go.
+    fn receive_script(&self, coin: CoinId) -> Result<ScriptBuf, DexError>;
+    fn fee_per_kb(&self, coin: CoinId) -> Amount;
+    /// Builds and signs a transaction paying exactly `amount` to `script` from the wallet's coins, and reserves
+    /// the inputs it spends. Returns `InsufficientFunds` when the wallet cannot pay.
+    async fn fund(&self, coin: CoinId, script: ScriptBuf, amount: Amount) -> Result<Tx, DexError>;
+}
+
+#[async_trait]
+pub trait SwapTransport: Send + Sync {
+    /// Sends a message to the counterparty. Delivery is best effort: the machine never depends on it.
+    async fn send(&self, swap_id: &[u8; 32], msg: SwapMessage);
+}
+
+pub struct Env {
+    pub store: Arc<Store>,
+    pub network: Network,
+    pub a: Arc<dyn ChainBackend>,
+    pub b: Arc<dyn ChainBackend>,
+    pub wallet: Arc<dyn SwapWallet>,
+    pub transport: Arc<dyn SwapTransport>,
+    /// The local clock, in Unix seconds.
+    pub clock: Arc<dyn Fn() -> u32 + Send + Sync>,
+    /// Where a plain-JSON second copy of each swap is written after every save (no secrets), as a way back if the
+    /// database is lost. `None` writes no copies.
+    pub copy_dir: Option<std::path::PathBuf>,
+}
+
+/// A funding output seen on a chain; kept so that a spend can still be found after the output is gone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fund {
+    pub txid: [u8; 32],
+    pub vout: u32,
+    pub value: u64,
+    pub confirmations: u32,
+}
+
+/// Everything saved for one swap.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Record {
+    pub state: SwapState,
+    pub swap_index: u32,
+    pub network: Network,
+    pub fund_a: Option<Fund>,
+    pub fund_b: Option<Fund>,
+    /// Where the light client starts looking for each HTLC.
+    pub watch_from: [u32; 2],
+    /// Spends signed ahead of time, while the wallet was unlocked, so that a claim or refund still goes out if dexd
+    /// restarts and nobody unlocks the wallet in time. Keyed by `purpose_key`.
+    #[serde(default)]
+    pub presigned: BTreeMap<String, Presigned>,
+}
+
+/// A claim or refund signed in advance. The signature does not cover the unlock script, so for a claim the secret
+/// is put in when it is known.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Presigned {
+    /// The spend without its unlock script (serialized).
+    pub skeleton: Vec<u8>,
+    pub sig: Vec<u8>,
+    /// Only for the maker's claim of coin B: the secret, which is derived from the recovery words and so cannot be
+    /// re-derived while the wallet is locked. It is only worth something to the maker's own claim (the payout
+    /// address is signed into the spend) and the maker reveals it at that claim anyway.
+    pub secret: Option<Vec<u8>>,
+    /// The amount of the output this spend takes (a segwit signature commits to it; 0 in records saved before PEC).
+    #[serde(default)]
+    pub value: u64,
+}
+
+/// The HTLC of one side as agreed in the terms.
+fn htlc_of(state: &SwapState, side: Side) -> Option<HtlcParams> {
+    let t = state.terms.as_ref()?;
+    let p = &state.proposal;
+    let pk = |k: &Key33| PublicKey::from_slice(&k.0).ok();
+    Some(match side {
+        Side::A => HtlcParams { secret_hash: t.secret_hash, recipient: pk(&p.taker_recipient_pk_a)?, refund: pk(&t.maker_refund_pk_a)?, locktime: t.t1 },
+        Side::B => HtlcParams { secret_hash: t.secret_hash, recipient: pk(&t.maker_recipient_pk_b)?, refund: pk(&p.taker_refund_pk_b)?, locktime: t.t2 },
+    })
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// A swap as plain JSON: its terms, contracts, funding and the refund transaction if one was signed ahead. It never
+/// holds a secret or a key (the swap's secret and keys come from the recovery words), so it is safe to keep around,
+/// and everything needed to finish the swap by hand is in it.
+pub fn export_json(rec: &Record) -> serde_json::Value {
+    use serde_json::json;
+    let st = &rec.state;
+    let side_json = |side: Side, fund: &Option<Fund>| {
+        let coin = if side == Side::A { st.proposal.coin_a } else { st.proposal.coin_b };
+        let amount = if side == Side::A { st.proposal.amount_a } else { st.proposal.amount_b };
+        let h = htlc_of(st, side);
+        let p = params(coin, rec.network).ok();
+        let refund = h.zip(p).and_then(|(h, p)| {
+            let saved = rec.presigned.get(purpose_key(if side == Side::A { BuildPurpose::RefundA } else { BuildPurpose::RefundB }))?;
+            let skeleton = Tx::deserialize(&saved.skeleton, p).ok()?;
+            complete_presigned(p, &skeleton, Amount(saved.value), &saved.sig, &h, None).ok().map(|tx| hex(&tx.serialize(p)))
+        });
+        json!({
+            "coin": coin.ticker(),
+            "amount_units": amount,
+            "redeem_script": h.map(|h| hex(dex_chain::htlc::redeem_script(&h).as_bytes())),
+            "contract_script_pubkey": h.zip(p).map(|(h, p)| hex(script_pubkey(p, &h).as_bytes())),
+            "refund_not_before_unix": h.map(|h| h.locktime),
+            "funding": fund.as_ref().map(|f| json!({"txid": Txid(f.txid).to_string(), "vout": f.vout, "value_units": f.value})),
+            // our own signed refund, ready to broadcast with any tool once the refund time has passed
+            "signed_refund_tx": refund,
+        })
+    };
+    json!({
+        "format": 1,
+        "swap_id": hex(&st.swap_id()),
+        "network": rec.network.name(),
+        "role": if st.role == Role::Maker { "maker" } else { "taker" },
+        "phase": st.phase.name(),
+        "reason": st.reason,
+        "created_at": st.created_at,
+        "swap_index": rec.swap_index,
+        "secret_hash": st.terms.as_ref().map(|t| hex(&t.secret_hash)),
+        "confirmations_required": st.terms.as_ref().map(|t| json!({"a": t.n_a, "b": t.n_b})),
+        "a": side_json(Side::A, &rec.fund_a),
+        "b": side_json(Side::B, &rec.fund_b),
+        "claim_signed_ahead": rec.presigned.keys().any(|k| k.starts_with("claim")),
+    })
+}
+
+/// Writes `bytes` to `path` so that a crash leaves either the old file or the new one, readable by the owner only.
+fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension("json.tmp");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let mut f = opts.open(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, path)
+}
+
+fn purpose_key(p: BuildPurpose) -> &'static str {
+    match p {
+        BuildPurpose::FundA => "fund_a",
+        BuildPurpose::FundB => "fund_b",
+        BuildPurpose::ClaimA => "claim_a",
+        BuildPurpose::ClaimB => "claim_b",
+        BuildPurpose::RefundA => "refund_a",
+        BuildPurpose::RefundB => "refund_b",
+    }
+}
+
+pub struct Swap {
+    env: Arc<Env>,
+    pub rec: Record,
+}
+
+fn pubkey(sk: &[u8; 32]) -> Result<Key33, DexError> {
+    let sk = SecretKey::from_slice(sk).map_err(|_| DexError::new(ErrorCode::Internal, "invalid swap key"))?;
+    Ok(Key33(PublicKey::from_secret_key(&Secp256k1::signing_only(), &sk).serialize()))
+}
+
+fn chain_err(e: impl std::fmt::Display) -> DexError {
+    DexError::new(ErrorCode::ChainUnavailable, format!("chain error: {e}"))
+}
+
+fn params(coin: CoinId, network: Network) -> Result<&'static ChainParams, DexError> {
+    dex_chain::params(coin, network).ok_or_else(|| DexError::new(ErrorCode::CoinNotSupported, format!("{} is not supported on {}", coin.ticker(), network.name())))
+}
+
+fn event_name(e: &Event) -> &'static str {
+    match e {
+        Event::Message(SwapMessage::Propose(_)) => "message:propose",
+        Event::Message(SwapMessage::Accept { .. }) => "message:accept",
+        Event::Message(SwapMessage::Reject { .. }) => "message:reject",
+        Event::Message(SwapMessage::Ack { .. }) => "message:ack",
+        Event::Message(SwapMessage::FundingNotice { .. }) => "message:funding_notice",
+        Event::Message(SwapMessage::Abort { .. }) => "message:abort",
+        Event::Observed { .. } => "observed",
+        Event::TxBuilt { .. } => "tx_built",
+        Event::BuildFailed { .. } => "build_failed",
+        Event::Tick => "tick",
+        Event::UserAbort => "user_abort",
+    }
+}
+
+/// Bytes assumed for a claim or refund when working out its fee. Real ones are 300 to 360 bytes (one P2SH input with
+/// the redeem script, one P2PKH output), so this is on the safe side: too low a fee is refused by every node.
+const SPEND_SIZE_ESTIMATE: u64 = 400;
+
+/// A fresh random swap id.
+pub fn new_swap_id() -> Result<[u8; 32], DexError> {
+    let mut id = [0u8; 32];
+    getrandom::fill(&mut id).map_err(|e| DexError::new(ErrorCode::Internal, format!("no randomness: {e}")))?;
+    Ok(id)
+}
+
+impl Swap {
+    pub fn id(&self) -> [u8; 32] {
+        self.rec.state.swap_id()
+    }
+
+    fn coin(&self, side: Side) -> CoinId {
+        match side {
+            Side::A => self.rec.state.proposal.coin_a,
+            Side::B => self.rec.state.proposal.coin_b,
+        }
+    }
+
+    fn backend(&self, side: Side) -> &Arc<dyn ChainBackend> {
+        match side {
+            Side::A => &self.env.a,
+            Side::B => &self.env.b,
+        }
+    }
+
+    fn fund_slot(&mut self, side: Side) -> &mut Option<Fund> {
+        match side {
+            Side::A => &mut self.rec.fund_a,
+            Side::B => &mut self.rec.fund_b,
+        }
+    }
+
+    /// The two HTLCs as agreed, once the terms are known. `None` if a key is not a valid public key.
+    fn htlc(&self, side: Side) -> Option<HtlcParams> {
+        htlc_of(&self.rec.state, side)
+    }
+
+    /// The maker accepts a proposal that already passed the order checks: it picks its keys, derives the secret
+    /// and the timelocks, saves the swap and answers with `Accept`.
+    pub async fn accept(env: Arc<Env>, proposal: Proposal, n_a: u32, n_b: u32) -> Result<Swap, DexError> {
+        let idx = env.wallet.next_swap_index()?;
+        let secret = env.wallet.swap_secret(proposal.coin_a, idx, &proposal.swap_id)?;
+        let secret_hash = sha256::Hash::hash(&secret[..]).to_byte_array();
+        let kb = env.wallet.swap_key(proposal.coin_b, idx)?;
+        let ka = env.wallet.swap_key(proposal.coin_a, idx)?;
+        let (pa, pb) = (params(proposal.coin_a, env.network)?, params(proposal.coin_b, env.network)?);
+        let (ta, tb) = (env.a.tip().await.map_err(chain_err)?, env.b.tip().await.map_err(chain_err)?);
+        // timelocks count from the later of the local clock and each chain's time
+        let t0 = (env.clock)().max(ta.chain_time).max(tb.chain_time);
+        let (t1, t2) = propose_timelocks(t0, n_a.saturating_mul(pa.target_block_secs), n_b.saturating_mul(pb.target_block_secs));
+        let terms = Terms { secret_hash, maker_refund_pk_a: pubkey(&ka)?, maker_recipient_pk_b: pubkey(&kb)?, t1, t2, n_a, n_b };
+        let now = (env.clock)();
+        let (state, actions) = SwapState::new_maker(proposal, terms, now);
+        let rec = Record { state, swap_index: idx, network: env.network, fund_a: None, fund_b: None, watch_from: [ta.height.saturating_sub(6), tb.height.saturating_sub(6)], presigned: BTreeMap::new() };
+        let mut swap = Swap { env, rec };
+        swap.save("created")?;
+        swap.run_actions(actions).await?;
+        Ok(swap)
+    }
+
+    /// The taker proposes a swap for an order.
+    pub async fn propose(env: Arc<Env>, swap_id: [u8; 32], order_id: [u8; 32], coin_a: CoinId, coin_b: CoinId, amount_a: u64, amount_b: u64) -> Result<Swap, DexError> {
+        let idx = env.wallet.next_swap_index()?;
+        let ka = env.wallet.swap_key(coin_a, idx)?;
+        let kb = env.wallet.swap_key(coin_b, idx)?;
+        let proposal = Proposal { swap_id, order_id, coin_a, coin_b, amount_a, amount_b, taker_recipient_pk_a: pubkey(&ka)?, taker_refund_pk_b: pubkey(&kb)? };
+        let (ta, tb) = (env.a.tip().await.map_err(chain_err)?, env.b.tip().await.map_err(chain_err)?);
+        let (state, actions) = SwapState::new_taker(proposal, (env.clock)());
+        let rec = Record { state, swap_index: idx, network: env.network, fund_a: None, fund_b: None, watch_from: [ta.height.saturating_sub(6), tb.height.saturating_sub(6)], presigned: BTreeMap::new() };
+        let mut swap = Swap { env, rec };
+        swap.save("created")?;
+        swap.run_actions(actions).await?;
+        Ok(swap)
+    }
+
+    /// Loads every unfinished swap after a restart. The caller then ticks each one.
+    pub fn load_all(env: &Arc<Env>) -> Result<Vec<Swap>, DexError> {
+        let mut out = Vec::new();
+        for (_, bytes) in env.store.list_swaps()? {
+            match decode_record(&bytes) {
+                Ok(rec) if !rec.state.phase.is_final() => out.push(Swap { env: env.clone(), rec }),
+                Ok(_) => {}
+                // a record we cannot read must never be silently dropped: say so loudly
+                Err(e) => tracing::error!("a saved swap could not be read: {e}"),
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn load(env: &Arc<Env>, id: &[u8; 32]) -> Result<Option<Swap>, DexError> {
+        match env.store.load_swap(id)? {
+            None => Ok(None),
+            Some(b) => Ok(Some(Swap { env: env.clone(), rec: decode_record(&b)? })),
+        }
+    }
+
+    fn save(&self, what: &str) -> Result<(), DexError> {
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&self.rec, &mut bytes).map_err(|e| DexError::new(ErrorCode::Storage, format!("cannot encode swap: {e}")))?;
+        let journal = format!("{what} -> {}", self.rec.state.phase.name());
+        self.env.store.save_swap(&self.id(), &bytes, journal.as_bytes())?;
+        // the second copy is a convenience: the database above is the truth
+        if let Some(dir) = &self.env.copy_dir {
+            let copy = serde_json::to_vec_pretty(&export_json(&self.rec)).unwrap_or_default();
+            let path = dir.join(format!("{}.json", hex(&self.id())));
+            if let Err(e) = std::fs::create_dir_all(dir).and_then(|()| write_private(&path, &copy)) {
+                tracing::warn!("cannot write the second copy of swap {}: {e}", hex_short(&self.id()));
+            }
+        }
+        Ok(())
+    }
+
+    async fn side_ctx(&self, side: Side) -> Result<SideCtx, DexError> {
+        let be = self.backend(side);
+        let tip = be.tip().await.map_err(chain_err)?;
+        let p = params(self.coin(side), self.rec.network)?;
+        Ok(SideCtx { chain_time: tip.chain_time, min_conf: p.min_confirmations, target_secs: p.target_block_secs, paused: be.status().swaps_paused })
+    }
+
+    /// Looks at the chain: the HTLC output for each side, or its spend.
+    async fn observe_side(&mut self, side: Side) -> Result<Option<HtlcObs>, DexError> {
+        let Some(h) = self.htlc(side) else { return Ok(None) };
+        let p = params(self.coin(side), self.rec.network)?;
+        let script = script_pubkey(p, &h);
+        let be = self.backend(side).clone();
+        be.watch(std::slice::from_ref(&script), self.rec.watch_from[if side == Side::A { 0 } else { 1 }]).await.map_err(chain_err)?;
+        let utxos = be.utxos(std::slice::from_ref(&script)).await.map_err(chain_err)?;
+        if let Some(u) = utxos.iter().filter(|u| u.script_pubkey == script).max_by_key(|u| u.value) {
+            let f = Fund { txid: u.outpoint.txid.0, vout: u.outpoint.vout, value: u.value.0, confirmations: u.confirmations };
+            *self.fund_slot(side) = Some(f.clone());
+            return Ok(Some(HtlcObs { txid: f.txid, vout: f.vout, value: f.value, confirmations: f.confirmations, spend: None }));
+        }
+        let known = match side {
+            Side::A => self.rec.fund_a.clone(),
+            Side::B => self.rec.fund_b.clone(),
+        };
+        if let Some(f) = known {
+            let op = OutPoint { txid: Txid(f.txid), vout: f.vout };
+            if let Some(seen) = be.spend_of(&op).await.map_err(chain_err)? {
+                let secret = extract_secret(p, &seen.tx, &op, &h);
+                // An unconfirmed spend can still be replaced or dropped. Only one kind is acted on at once: a claim of B
+                // that shows the secret (the taker can then claim A without waiting for a block). Everything else
+                // waits until it is mined.
+                if seen.height.is_none() && !(side == Side::B && secret.is_some()) {
+                    return Ok(None);
+                }
+                return Ok(Some(HtlcObs { txid: f.txid, vout: f.vout, value: f.value, confirmations: f.confirmations, spend: Some(SpendObs { confirmations: seen.confirmations, secret }) }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The claim and the refund this party can make: the maker claims B and refunds A, the taker claims A and refunds B.
+    fn own_spends(&self) -> [BuildPurpose; 2] {
+        match self.rec.state.role {
+            Role::Maker => [BuildPurpose::ClaimB, BuildPurpose::RefundA],
+            Role::Taker => [BuildPurpose::ClaimA, BuildPurpose::RefundB],
+        }
+    }
+
+    /// Signs one spend ahead of time and keeps it in the record (the caller saves). Quietly does nothing if the wallet
+    /// is locked or the spend cannot be built; the normal path then applies. Returns whether something was stored.
+    fn presign(&mut self, purpose: BuildPurpose, utxo: (OutPoint, Amount)) -> bool {
+        let name = purpose_key(purpose);
+        if self.rec.presigned.contains_key(name) {
+            return false;
+        }
+        let side = purpose.side();
+        let coin = self.coin(side);
+        let claim = matches!(purpose, BuildPurpose::ClaimA | BuildPurpose::ClaimB);
+        let (Ok(p), Some(h)) = (params(coin, self.rec.network), self.htlc(side)) else { return false };
+        let Ok(key) = self.env.wallet.swap_key(coin, self.rec.swap_index) else { return false };
+        let Ok(sk) = SecretKey::from_slice(&key[..]) else { return false };
+        let Ok(to) = self.env.wallet.receive_script(coin) else { return false };
+        // a fixed fee, set well above the normal rate because it cannot be raised later without the key
+        let fee = self.fee_for(coin, if claim { 2 } else { 3 }, SPEND_SIZE_ESTIMATE);
+        let (skeleton, sig) = match presign_spend(p, utxo, &h, &sk, &to, fee, (self.env.clock)(), Self::spend_options(0), claim) {
+            Ok(x) => x,
+            Err(e) => {
+                tracing::warn!("swap {}: cannot sign the {name} ahead of time: {e}", hex_short(&self.id()));
+                return false;
+            }
+        };
+        let secret = if purpose == BuildPurpose::ClaimB {
+            match self.env.wallet.swap_secret(self.coin(Side::A), self.rec.swap_index, &self.id()) {
+                Ok(s) => Some(s.to_vec()),
+                Err(_) => return false,
+            }
+        } else {
+            None
+        };
+        self.rec.presigned.insert(name.to_string(), Presigned { skeleton: skeleton.serialize(p), sig, secret, value: utxo.1.0 });
+        true
+    }
+
+    /// Signs ahead every spend of ours whose funding output is known and that is not signed yet.
+    fn presign_known(&mut self) {
+        let mut stored = false;
+        for purpose in self.own_spends() {
+            let fund = match purpose.side() {
+                Side::A => self.rec.fund_a.clone(),
+                Side::B => self.rec.fund_b.clone(),
+            };
+            if let Some(f) = fund {
+                stored |= self.presign(purpose, (OutPoint { txid: Txid(f.txid), vout: f.vout }, Amount(f.value)));
+            }
+        }
+        if stored && let Err(e) = self.save("presigned") {
+            tracing::error!("cannot save the pre-signed spends: {e}");
+        }
+    }
+
+    /// The spend signed ahead of time, finished with the secret when it is a claim. Used when the wallet is locked.
+    fn finish_presigned(&self, purpose: BuildPurpose, secret: Option<[u8; 32]>) -> Result<Vec<u8>, (String, bool)> {
+        let locked = || ("the wallet is locked and this spend was not signed ahead of time: unlock the wallet".to_string(), false);
+        let side = purpose.side();
+        let (p, h) = (params(self.coin(side), self.rec.network).map_err(|e| (e.message, false))?, self.htlc(side).ok_or_else(locked)?);
+        let saved = self.rec.presigned.get(purpose_key(purpose)).ok_or_else(locked)?;
+        let skeleton = Tx::deserialize(&saved.skeleton, p).map_err(|e| (format!("the saved spend is unreadable: {e}"), false))?;
+        let claim = matches!(purpose, BuildPurpose::ClaimA | BuildPurpose::ClaimB);
+        let secret = if claim {
+            match secret.or_else(|| saved.secret.as_deref().and_then(|s| <[u8; 32]>::try_from(s).ok())) {
+                Some(s) => Some(s),
+                None => return Err(("the secret is not known yet".to_string(), false)),
+            }
+        } else {
+            None
+        };
+        let tx = complete_presigned(p, &skeleton, Amount(saved.value), &saved.sig, &h, secret.as_ref()).map_err(|e| (e.to_string(), false))?;
+        Ok(tx.serialize(p))
+    }
+
+    /// One round: look at the chains, then let the machine act. Call this every few seconds and after a restart.
+    pub async fn tick(&mut self) -> Result<(), DexError> {
+        if self.rec.state.phase.is_final() {
+            return Ok(());
+        }
+        let a = self.observe_side(Side::A).await?;
+        let b = self.observe_side(Side::B).await?;
+        self.presign_known();
+        self.handle(Event::Observed { a, b }).await?;
+        self.handle(Event::Tick).await
+    }
+
+    /// A message from the counterparty.
+    pub async fn on_message(&mut self, m: SwapMessage) -> Result<(), DexError> {
+        self.handle(Event::Message(m)).await
+    }
+
+    pub async fn abort(&mut self) -> Result<(), DexError> {
+        self.handle(Event::UserAbort).await
+    }
+
+    pub async fn handle(&mut self, first: Event) -> Result<(), DexError> {
+        let mut queue = VecDeque::from([first]);
+        let mut rounds = 0;
+        while let Some(ev) = queue.pop_front() {
+            rounds += 1;
+            if rounds > 32 {
+                break;
+            }
+            let ctx = StepContext { now: (self.env.clock)(), a: self.side_ctx(Side::A).await?, b: self.side_ctx(Side::B).await? };
+            let (next, actions) = step(&self.rec.state, &ev, &ctx);
+            if next != self.rec.state {
+                if next.phase.name() != self.rec.state.phase.name() {
+                    let id = self.id();
+                    tracing::info!("swap {}: {} -> {}{}", hex_short(&id), self.rec.state.phase.name(), next.phase.name(), next.reason.as_deref().map(|r| format!(" ({r})")).unwrap_or_default());
+                }
+                self.rec.state = next;
+                // saved BEFORE any action runs
+                self.save(event_name(&ev))?;
+            }
+            for follow_up in self.run_actions(actions).await? {
+                queue.push_back(follow_up);
+            }
+        }
+        Ok(())
+    }
+
+    /// Performs actions; returns the events they produce (the results of builds).
+    async fn run_actions(&mut self, actions: Vec<Action>) -> Result<Vec<Event>, DexError> {
+        let mut out = Vec::new();
+        for action in actions {
+            match action {
+                Action::Send(m) => self.env.transport.send(&self.id(), m).await,
+                Action::Watch { side } => {
+                    if let (Some(h), Ok(p)) = (self.htlc(side), params(self.coin(side), self.rec.network)) {
+                        let from = self.rec.watch_from[if side == Side::A { 0 } else { 1 }];
+                        if let Err(e) = self.backend(side).watch(&[script_pubkey(p, &h)], from).await {
+                            tracing::warn!("cannot watch the swap's contract yet: {e}");
+                        }
+                    }
+                }
+                Action::Build { purpose, attempt, secret } => out.push(self.build(purpose, attempt, secret).await),
+                Action::Broadcast { side, raw } => self.broadcast(side, &raw).await?,
+            }
+        }
+        Ok(out)
+    }
+
+    async fn broadcast(&mut self, side: Side, raw: &[u8]) -> Result<(), DexError> {
+        let p = params(self.coin(side), self.rec.network)?;
+        let sent = match Tx::deserialize(raw, p) {
+            Ok(tx) => self.backend(side).broadcast(&tx).await.map(|_| ()).map_err(|e| e.to_string()),
+            Err(e) => Err(format!("saved transaction is unreadable: {e}")),
+        };
+        if let Err(e) = sent {
+            tracing::warn!("broadcast failed, will retry: {e}");
+            // retry on the next tick instead of waiting out the rebroadcast timer
+            self.rec.state.last_action_at = None;
+            self.save("broadcast_failed")?;
+        }
+        Ok(())
+    }
+
+    /// How claims and refunds are built. They allow replacement (so a fee bump can take the place of an earlier
+    /// version even on nodes that only replace transactions which ask for it). The 10% fee limit holds for the first
+    /// version; once a version has failed to confirm, a higher fee is better than none, up to half of the contract.
+    fn spend_options(attempt: u32) -> SpendOptions {
+        SpendOptions { rbf: true, allow_high_fee: attempt >= 1 }
+    }
+
+    fn fee_for(&self, coin: CoinId, attempt: u32, size: u64) -> Amount {
+        let mut fee = self.env.wallet.fee_per_kb(coin).0.saturating_mul(size) / 1000;
+        for _ in 0..attempt.min(8) {
+            fee = fee.saturating_mul(3) / 2;
+        }
+        Amount(fee.max(1))
+    }
+
+    async fn build(&mut self, purpose: BuildPurpose, attempt: u32, secret: Option<[u8; 32]>) -> Event {
+        match self.try_build(purpose, attempt, secret).await {
+            Ok(raw) => Event::TxBuilt { purpose, raw },
+            Err((reason, permanent)) => Event::BuildFailed { purpose, reason, permanent },
+        }
+    }
+
+    async fn try_build(&mut self, purpose: BuildPurpose, attempt: u32, secret: Option<[u8; 32]>) -> Result<Vec<u8>, (String, bool)> {
+        let soft = |e: DexError| (e.message, false);
+        let side = purpose.side();
+        let coin = self.coin(side);
+        let p = params(coin, self.rec.network).map_err(soft)?;
+        let h = self.htlc(side).ok_or_else(|| ("the contract is not known yet".to_string(), false))?;
+        match purpose {
+            BuildPurpose::FundA | BuildPurpose::FundB => {
+                let amount = if side == Side::A { self.rec.state.proposal.amount_a } else { self.rec.state.proposal.amount_b };
+                let tx = self.env.wallet.fund(coin, script_pubkey(p, &h), Amount(amount)).await.map_err(|e| (e.message.clone(), e.code == ErrorCode::InsufficientFunds))?;
+                // never trust the wallet blindly: the funding must pay exactly the contract
+                let pays = tx.outputs.iter().any(|o| o.script_pubkey == script_pubkey(p, &h) && o.value.0 == amount);
+                if !pays {
+                    return Err(("the funding transaction does not pay the contract".into(), true));
+                }
+                // sign our refund of this funding now, before it is even broadcast, while the wallet is surely unlocked
+                if let Some(vout) = tx.outputs.iter().position(|o| o.script_pubkey == script_pubkey(p, &h) && o.value.0 == amount) {
+                    let refund = if side == Side::A { BuildPurpose::RefundA } else { BuildPurpose::RefundB };
+                    self.presign(refund, (OutPoint { txid: tx.txid(p), vout: vout as u32 }, Amount(amount)));
+                }
+                Ok(tx.serialize(p))
+            }
+            _ => {
+                let claim = matches!(purpose, BuildPurpose::ClaimA | BuildPurpose::ClaimB);
+                let fund = match side {
+                    Side::A => self.rec.fund_a.clone(),
+                    Side::B => self.rec.fund_b.clone(),
+                }
+                .ok_or_else(|| ("the contract's funding has not been seen yet".to_string(), false))?;
+                let key = match self.env.wallet.swap_key(coin, self.rec.swap_index) {
+                    Ok(k) => k,
+                    // locked (for instance after a restart nobody has unlocked yet): use what was signed ahead
+                    Err(e) if e.code == ErrorCode::WalletLocked => return self.finish_presigned(purpose, secret),
+                    Err(e) => return Err(soft(e)),
+                };
+                let sk = SecretKey::from_slice(&key[..]).map_err(|_| ("invalid swap key".to_string(), true))?;
+                let to = self.env.wallet.receive_script(coin).map_err(soft)?;
+                // never more than half of what the contract holds: a high fee is better than losing everything, but not
+                // better than keeping half
+                let fee = Amount(self.fee_for(coin, attempt, SPEND_SIZE_ESTIMATE).0.min(fund.value / 2));
+                let utxo = (OutPoint { txid: Txid(fund.txid), vout: fund.vout }, Amount(fund.value));
+                let now = (self.env.clock)();
+                let tx = if claim {
+                    // the maker's claim has no secret in the action: it is re-derived from the wallet, never stored
+                    let s = match secret {
+                        Some(s) => s,
+                        None => {
+                            let d = self.env.wallet.swap_secret(self.rec.state.proposal.coin_a, self.rec.swap_index, &self.id()).map_err(soft)?;
+                            *d
+                        }
+                    };
+                    build_claim(p, utxo, &h, &s, &sk, &to, fee, now, Self::spend_options(attempt))
+                } else {
+                    build_refund(p, utxo, &h, &sk, &to, fee, now, Self::spend_options(attempt))
+                }
+                .map_err(|e| (e.to_string(), false))?;
+                Ok(tx.serialize(p))
+            }
+        }
+    }
+}
+
+pub fn decode_record(bytes: &[u8]) -> Result<Record, DexError> {
+    ciborium::from_reader(bytes).map_err(|e| DexError::new(ErrorCode::Storage, format!("saved swap is damaged: {e}")))
+}
+
+fn hex_short(id: &[u8; 32]) -> String {
+    id[..4].iter().map(|b| format!("{b:02x}")).collect()
+}

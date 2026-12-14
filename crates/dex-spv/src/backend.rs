@@ -1,0 +1,141 @@
+//! The only way the rest of dexd sees a chain (docs/spec/03-light-client.md).
+
+use crate::error::SpvError;
+use async_trait::async_trait;
+use bitcoin::ScriptBuf;
+use dex_chain::params::Hash32;
+use dex_chain::{OutPoint, Tx, Txid};
+use dex_types::{Amount, CoinId};
+use tokio::sync::broadcast;
+
+/// Best verified tip. `chain_time` is what timelocks compare with (median time past, per the chain's params).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainTip {
+    pub height: u32,
+    pub hash: Hash32,
+    pub chain_time: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainUtxo {
+    pub outpoint: OutPoint,
+    pub value: Amount,
+    pub script_pubkey: ScriptBuf,
+    /// `None` while only in a mempool (never trusted for swap decisions).
+    pub height: Option<u32>,
+    pub confirmations: u32,
+    /// From a coinbase or coinstake transaction: spendable only once it has matured.
+    pub coinbase: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeenTx {
+    pub tx: Tx,
+    pub height: Option<u32>,
+    pub confirmations: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChainEvent {
+    NewTip { height: u32, hash: Hash32 },
+    /// The chain switched: everything above `fork_height` on the old branch is gone.
+    Reorg { fork_height: u32, old_tip: Hash32, new_tip: Hash32 },
+    TxSeen { txid: Txid },
+    TxConfirmed { txid: Txid, height: u32 },
+    /// A confirmed transaction left the chain in a reorg.
+    TxUnconfirmed { txid: Txid },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScanStrategy {
+    BlockScan,
+    CompactFilters,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BackendStatus {
+    pub peers: usize,
+    pub synced_height: u32,
+    pub verified_height: u32,
+    /// 0.0 to 1.0
+    pub progress: f32,
+    pub strategy: ScanStrategy,
+    pub warnings: Vec<String>,
+    /// Peers disagree about the chain: swaps must not take irreversible steps until they agree.
+    pub swaps_paused: bool,
+}
+
+#[async_trait]
+pub trait ChainBackend: Send + Sync {
+    fn coin(&self) -> CoinId;
+    async fn tip(&self) -> Result<ChainTip, SpvError>;
+    /// Start watching scripts (wallet addresses, HTLC scripts). Idempotent; survives restarts.
+    async fn watch(&self, scripts: &[ScriptBuf], from_height: u32) -> Result<(), SpvError>;
+    /// Unspent outputs paying any watched script, with confirmation counts.
+    async fn utxos(&self, scripts: &[ScriptBuf]) -> Result<Vec<ChainUtxo>, SpvError>;
+    /// The confirmed or mempool transaction spending `outpoint`, if seen (used to read a swap secret).
+    async fn spend_of(&self, outpoint: &OutPoint) -> Result<Option<SeenTx>, SpvError>;
+    /// Relay to several peers; returns once at least two have asked for it.
+    async fn broadcast(&self, tx: &Tx) -> Result<Txid, SpvError>;
+    fn subscribe(&self) -> broadcast::Receiver<ChainEvent>;
+    fn status(&self) -> BackendStatus;
+}
+
+/// `ChainBackend` over the live light client.
+pub struct SpvBackend {
+    handle: crate::sync::SyncHandle,
+}
+
+impl SpvBackend {
+    pub fn new(handle: crate::sync::SyncHandle) -> SpvBackend {
+        SpvBackend { handle }
+    }
+}
+
+#[async_trait]
+impl ChainBackend for SpvBackend {
+    fn coin(&self) -> CoinId {
+        self.handle.params.coin
+    }
+
+    /// The verified tip: swap decisions never rest on a block peers have not agreed on.
+    async fn tip(&self) -> Result<ChainTip, SpvError> {
+        let (height, hash, chain_time) = self.handle.verified_tip();
+        Ok(ChainTip { height, hash, chain_time })
+    }
+
+    async fn watch(&self, scripts: &[ScriptBuf], from_height: u32) -> Result<(), SpvError> {
+        // Contract scripts only exist from the moment a swap starts: only blocks from `from_height` are read again for them,
+        // so the wallet's view is not blanked (a full rescan would take minutes), yet a swap resumed after a restart still
+        // finds its own funding and the counterparty's claim.
+        self.handle.watch_contract(scripts, from_height);
+        Ok(())
+    }
+
+    async fn utxos(&self, scripts: &[ScriptBuf]) -> Result<Vec<ChainUtxo>, SpvError> {
+        Ok(self.handle.utxos().into_iter().filter(|u| scripts.contains(&u.script_pubkey)).collect())
+    }
+
+    async fn spend_of(&self, outpoint: &OutPoint) -> Result<Option<SeenTx>, SpvError> {
+        let tip = self.handle.tip_height();
+        if let Some((tx, height)) = self.handle.spend_of(outpoint) {
+            return Ok(Some(SeenTx { tx, height: Some(height), confirmations: tip.saturating_sub(height) + 1 }));
+        }
+        // not mined yet: a spend announced to us (never final)
+        Ok(self.handle.mempool_spend_of(outpoint).map(|tx| SeenTx { tx, height: None, confirmations: 0 }))
+    }
+
+    async fn broadcast(&self, tx: &Tx) -> Result<Txid, SpvError> {
+        self.handle.broadcast(tx).await?;
+        Ok(tx.txid(self.handle.params))
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<ChainEvent> {
+        self.handle.subscribe()
+    }
+
+    fn status(&self) -> BackendStatus {
+        let s = self.handle.status();
+        BackendStatus { peers: s.peers, synced_height: s.tip_height, verified_height: s.verified_height, progress: s.progress, strategy: ScanStrategy::BlockScan, warnings: s.warnings, swaps_paused: s.swaps_paused }
+    }
+}

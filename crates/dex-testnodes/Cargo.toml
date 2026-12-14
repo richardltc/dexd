@@ -1,0 +1,10 @@
+[package]
+name = "dex-testnodes"
+description = "Test helper: runs real coin daemons on regtest in scratch folders. Never published, never used by dexd."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+serde_json.workspace = true

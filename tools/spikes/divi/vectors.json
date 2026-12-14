@@ -1,0 +1,139 @@
+{
+  "coin": "divi",
+  "network": "regtest",
+  "daemon": "3.0.0.0",
+  "redeem_script_hex": "6382012088a82042576fbf7b6462b34601b0e2ff2dc57847fb961176efb8bf16d452b2026491cf882102e5740e63bad28081ed7cf654dd6c19029ca03382fc05ab5f5dda81f2c55b845b6704c8841a6bb1752102ec6d499aefd540e90357f1004a136049d1f7df5ad99c44c46e3ed4169e40acb668ac",
+  "redeem_script_len": 118,
+  "locktime": 1796900040,
+  "keys": {
+    "funding": "0x1111",
+    "recipient": "0x2222",
+    "refund": "0x3333"
+  },
+  "funding": {
+    "claim": {
+      "hex": "0100000001e86391cf69e46cf57098b102c28395684a3c9b5c48812cef4f30d2c10bb6fe0a000000006a473044022014fb7132923ee0e0a712e02188dab4b35c56d41b0f10f7e4b20fdfb1130a2a41022021d077fe15654a480ef0992a91ed4cb8d48982eeece2af075ac3f4dcc5cbb9a30121027592aab5d43618dda13fba71e3993cd7517a712d3da49664c06ee1bd3d1f70afffffffff0200e40b540200000017a9146465e01b4bee3d16443bfe1a3420ac4b2dd4f54387607d69f4140000001976a914925d4028880bd0c9d68fbc7fc7dfee976698629c88ac00000000",
+      "txid": "b9e48a6b0892040db374f1c01959193e3b122672ce0938cbd879e998380103bf"
+    },
+    "refund": {
+      "hex": "0100000001c4bc67de5c529a67a8fef93d328ff7c0cef07405e1ac6b02b2400b145c99cb35010000006a473044022025ff2c81f98b62f801d902d0e29ef7d2525988c995c37da2d08aea76cec035800220259b679b4e9ed575c1ae3b2aac51109688c8dae03c2a1b6b86d3f0d15f95550b0121027592aab5d43618dda13fba71e3993cd7517a712d3da49664c06ee1bd3d1f70afffffffff0200e40b540200000017a914cb448ca574f164b4976620ec0086e42ab282107787607d69f4140000001976a914925d4028880bd0c9d68fbc7fc7dfee976698629c88ac00000000",
+      "txid": "4257bb98e69cbfb7dbd1e75a8f86797d2afb9531b44be7cc2bdeda387f197dd2"
+    },
+    "badsize": {
+      "hex": "0100000001a1ef8296dbb6453f5b63694e66501728e389e1faacf19b1db20584b48b2ce3e9000000006b483045022100c206077ae352a98c9ec277586c8a7eae520fa8f81b43d1a706aebb0416f59c95022068b0057c175821cf19ebe0f21ffc0901fb458cf50a6dcfa8301eda819f64c7aa0121027592aab5d43618dda13fba71e3993cd7517a712d3da49664c06ee1bd3d1f70afffffffff0200e40b540200000017a9149e93c248563a45e8c221fa247f5a0885680e4fb387607d69f4140000001976a914925d4028880bd0c9d68fbc7fc7dfee976698629c88ac00000000",
+      "txid": "389f84aeb3fa1c109a01b4c422acc502e17fd1989ef19cd4f1fa39b174969261"
+    },
+    "mall": {
+      "hex": "010000000145230e00a341fcfabaab1b7407026c119b17f4b5f7087733562234f25ec29353010000006b483045022100de6289494fc42f5629c1c2e6e39205e44c5603321179c17a4451e22f169d273102206f214920c48847da71a7479af80b66e0d14ed3966dc91df305d7dbe99ea9ef220121027592aab5d43618dda13fba71e3993cd7517a712d3da49664c06ee1bd3d1f70afffffffff0200e40b540200000017a9147273f01cda3b33615f0aa643eeab8ccb4ffa517787607d69f4140000001976a914925d4028880bd0c9d68fbc7fc7dfee976698629c88ac00000000",
+      "txid": "254cf2b28f6f4fa34f288a34c352e9d53b6f78a760a73ecd6697fee662c91633"
+    }
+  },
+  "claim": {
+    "hex": "0100000001bf03013898e979d8cb3809ce7226123b3e195919c0f174b30d0492086b8ae4b900000000e3483045022100da03addae49c82d0356d35a343d8baab1c80794c62be7876485bf326ebf136be0220237a266905a256ffa525f276025e8bd6e546d030580dafadf90a9d6d7a14624d0120e01ac024215e9e7ee6df9f0c73283ed68ed33c1531b4165b8909aa7c45dd7a21514c766382012088a82042576fbf7b6462b34601b0e2ff2dc57847fb961176efb8bf16d452b2026491cf882102e5740e63bad28081ed7cf654dd6c19029ca03382fc05ab5f5dda81f2c55b845b6704c8841a6bb1752102ec6d499aefd540e90357f1004a136049d1f7df5ad99c44c46e3ed4169e40acb668acffffffff01605d0a54020000001976a914925d4028880bd0c9d68fbc7fc7dfee976698629c88ac00000000",
+    "txid": "df646d5d97c77f39de542652f33bcd11eccf1fd8712d9b99668b941560f6e18d",
+    "secret": "e01ac024215e9e7ee6df9f0c73283ed68ed33c1531b4165b8909aa7c45dd7a21"
+  },
+  "refund": {
+    "hex": "0100000001d27d197f38dade2bcce74bb43195fb2a7d79868f5ae7d1dbb7bf9ce698bb574200000000c147304402206ddca13ec71a69b34421994870848d2b64ec64bebac7838e60bcc3fcfb50c16102205467a12b22e18043d0af28925aba917c2e48ec57932633f9d44cc5e0f3cd634501004c766382012088a82021f6fa6f550c97f6b523de22eac8204616549415f1696732c5806b36aeff2d36882102e5740e63bad28081ed7cf654dd6c19029ca03382fc05ab5f5dda81f2c55b845b6704c8841a6bb1752102ec6d499aefd540e90357f1004a136049d1f7df5ad99c44c46e3ed4169e40acb668acfeffffff01605d0a54020000001976a914925d4028880bd0c9d68fbc7fc7dfee976698629c88acc8841a6b",
+    "txid": "e196476d1953bdf4aac47a98a1949772a7986098094cab809f1d7ed51327a832",
+    "locktime": 1796900040
+  },
+  "height_at_test": 47,
+  "checks": [
+    {
+      "check": "node wallet sent 4 coins to our P2PKH key (confirmed)",
+      "ok": true,
+      "detail": "[100000000000, 100000000000, 100000000000, 100000000000] sats"
+    },
+    {
+      "check": "funding tx for 'claim' HTLC (P2SH, standard) accepted",
+      "ok": true,
+      "detail": "b9e48a6b0892040db374f1c01959193e3b122672ce0938cbd879e998380103bf"
+    },
+    {
+      "check": "funding tx for 'refund' HTLC (P2SH, standard) accepted",
+      "ok": true,
+      "detail": "4257bb98e69cbfb7dbd1e75a8f86797d2afb9531b44be7cc2bdeda387f197dd2"
+    },
+    {
+      "check": "funding tx for 'badsize' HTLC (P2SH, standard) accepted",
+      "ok": true,
+      "detail": "389f84aeb3fa1c109a01b4c422acc502e17fd1989ef19cd4f1fa39b174969261"
+    },
+    {
+      "check": "funding tx for 'mall' HTLC (P2SH, standard) accepted",
+      "ok": true,
+      "detail": "254cf2b28f6f4fa34f288a34c352e9d53b6f78a760a73ecd6697fee662c91633"
+    },
+    {
+      "check": "claim with a WRONG secret is rejected",
+      "ok": true,
+      "detail": "16: mandatory-script-verify-flag-failed (Script failed an OP_EQUALVERIFY operation)"
+    },
+    {
+      "check": "claim with a 31-byte secret whose hash matches is rejected (OP_SIZE 32 works)",
+      "ok": true,
+      "detail": "16: mandatory-script-verify-flag-failed (Script failed an OP_EQUALVERIFY operation)"
+    },
+    {
+      "check": "claim with the right secret is accepted (standard, mempool)",
+      "ok": true,
+      "detail": "df646d5d97c77f39de542652f33bcd11eccf1fd8712d9b99668b941560f6e18d"
+    },
+    {
+      "check": "claim transaction is confirmed",
+      "ok": true,
+      "detail": "df646d5d97c77f39de542652f33bcd11eccf1fd8712d9b99668b941560f6e18d"
+    },
+    {
+      "check": "the secret is readable from the on-chain scriptSig",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "refund BEFORE the locktime is rejected",
+      "ok": true,
+      "detail": "64: non-final"
+    },
+    {
+      "check": "chain time is past the locktime after waiting and mining 12 blocks",
+      "ok": true,
+      "detail": "tip time 1796900044 > 1796900040"
+    },
+    {
+      "check": "refund with nLockTime below the script's locktime is rejected (CLTV)",
+      "ok": true,
+      "detail": "64: non-mandatory-script-verify-flag (No error)"
+    },
+    {
+      "check": "refund with a final nSequence (0xffffffff) is rejected (CLTV)",
+      "ok": true,
+      "detail": "64: non-mandatory-script-verify-flag (No error)"
+    },
+    {
+      "check": "CONSENSUS: a BLOCK containing a refund with nLockTime below the script's locktime is refused",
+      "ok": true,
+      "detail": "failed to generate a valid block  (control below shows the same path accepts the correct refund)"
+    },
+    {
+      "check": "CONSENSUS: a BLOCK containing a refund with a final nSequence (0xffffffff) is refused",
+      "ok": true,
+      "detail": "failed to generate a valid block  (control below shows the same path accepts the correct refund)"
+    },
+    {
+      "check": "CONSENSUS: a block containing the correct refund (control) is accepted",
+      "ok": true,
+      "detail": "22416696dbdf33c277e1d68ab4168bccf461a609060b8e709ced115d4689f82e"
+    },
+    {
+      "check": "refund AFTER the locktime is accepted",
+      "ok": true,
+      "detail": "e196476d1953bdf4aac47a98a1949772a7986098094cab809f1d7ed51327a832"
+    },
+    {
+      "check": "refund transaction is confirmed",
+      "ok": true,
+      "detail": "e196476d1953bdf4aac47a98a1949772a7986098094cab809f1d7ed51327a832"
+    }
+  ]
+}

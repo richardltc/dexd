@@ -1,0 +1,27 @@
+{
+  "coin": "ltc",
+  "height": 3227350,
+  "hash": "3d75d757792588f5d78fa707a726fe08367e28148e89387fc62eba00089207c2",
+  "time": 1796872393,
+  "depth_below_tip": 200,
+  "tip_height_bip34": 3227550,
+  "peers_confirming": 6,
+  "netgroups_confirming": 6,
+  "peers_connected": 12,
+  "peer_start_heights": [
+    3227548,
+    3227548,
+    3227548,
+    3227548,
+    3227549,
+    3227549,
+    3227549,
+    3227549,
+    3227549,
+    3227549,
+    3227549,
+    3227549
+  ],
+  "date": "2026-12-10",
+  "height_source": "BIP34 coinbase"
+}

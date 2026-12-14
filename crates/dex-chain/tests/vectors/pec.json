@@ -1,0 +1,117 @@
+{
+  "coin": "pec",
+  "network": "regtest",
+  "daemon": "0.0.0-dev",
+  "p2sh_output_accepted": false,
+  "redeem_script_hex": "6382012088a820739ef9bbbb0fb779d202073bddcd32c588412011903b9b18b5ddae4cc41a1fdf882102e5740e63bad28081ed7cf654dd6c19029ca03382fc05ab5f5dda81f2c55b845b670492fc1c6bb1752102ec6d499aefd540e90357f1004a136049d1f7df5ad99c44c46e3ed4169e40acb668ac",
+  "redeem_script_len": 118,
+  "locktime": 1797061778,
+  "keys": {
+    "funding": "0x1111",
+    "recipient": "0x2222",
+    "refund": "0x3333"
+  },
+  "funding": {
+    "hex": "020000000001013d33332cea405dcd109668d0197dca7e116148e70fe0161875ef40f4193768ca0000000000ffffffff0518293101000000002200209fb5f3470608258899d4661612292335ab382d18739202a7684d28193811598d182931010000000022002004fd71dfd62a73013c2663b6e0b5e7c4916ac8c971d52e7e659dfe0084259cc818293101000000002200208c1327cc46f47a0d58ef81ba2113e95d04670734ef114db8e2ec5c6825e212e318293101000000002200202934a37bd140cf0a996d6068b539a3ac48368493b898a6c912f36381adcfa08e1829310100000000160014925d4028880bd0c9d68fbc7fc7dfee976698629c0247304402205f3191f118a0021e2a2b76729229264385e471b09791724f0d81687e79797f6502203fa3855a16d6d2cb1f947e8a040bf4faade78e567c761f0d2d80c5f4ec3cd8bf0121027592aab5d43618dda13fba71e3993cd7517a712d3da49664c06ee1bd3d1f70af00000000",
+    "txid": "703f730d1df87d4278041a17272f3e6bacc69c20aea5393c414d50373d589708"
+  },
+  "claim": {
+    "hex": "020000000001010897583d37504d413c39a5ae209cc6ac6b3e2f27171a0478427df81d0d733f700000000000ffffffff019015310100000000160014925d4028880bd0c9d68fbc7fc7dfee976698629c04473044022043147fb77ca56ff422067f2dd116fd63e5feee35afd46f668a88b3a1c6edaef002202a5002bb47e068d67040227168cf2497418b313e9d566b2a7a608619d6abe21b01206a5e83573a37110bc29a7b5ea439f8a53deaf9a461d502cddaa63114fb6477b10101766382012088a820739ef9bbbb0fb779d202073bddcd32c588412011903b9b18b5ddae4cc41a1fdf882102e5740e63bad28081ed7cf654dd6c19029ca03382fc05ab5f5dda81f2c55b845b670492fc1c6bb1752102ec6d499aefd540e90357f1004a136049d1f7df5ad99c44c46e3ed4169e40acb668ac00000000",
+    "txid": "1d4d7b15ae6496f0cdba9bbb768f2f959f2034b4df6ad42cc13098e315de9497",
+    "secret": "6a5e83573a37110bc29a7b5ea439f8a53deaf9a461d502cddaa63114fb6477b1"
+  },
+  "refund": {
+    "hex": "020000000001010897583d37504d413c39a5ae209cc6ac6b3e2f27171a0478427df81d0d733f700100000000feffffff019015310100000000160014925d4028880bd0c9d68fbc7fc7dfee976698629c0347304402202a645faa306b55720174f31651e2b6bf382fbee1303dd181cf7e31b9a8fa68af022043dc623e5f24cf2dfe68476bc4f19bc0cf4609b005f65bb145c08214a10684740100766382012088a820f3ef086ccbbda84481fafe2fce8ac7dc9837fd25e0cdac067ebf388c9b81cdaa882102e5740e63bad28081ed7cf654dd6c19029ca03382fc05ab5f5dda81f2c55b845b670492fc1c6bb1752102ec6d499aefd540e90357f1004a136049d1f7df5ad99c44c46e3ed4169e40acb668ac92fc1c6b",
+    "txid": "0a1c692dbb4d7943155655f35869347d318faec671854d089eb991da8fe8e9d6",
+    "locktime": 1797061778
+  },
+  "height_at_test": 151,
+  "consensus_block_level_check": "not run: PEC has no generateblock; relying on spec.md:122 (script flags are consensus)",
+  "checks": [
+    {
+      "check": "our Bech32 encoder produces an address the node accepts (rpec1q..., witness v0)",
+      "ok": true,
+      "detail": "rpec1qjfw5q2ygp0gvn450h3lu0hlwjanfsc5uvmjyrr"
+    },
+    {
+      "check": "wallet paid 100 PEC to our P2WPKH key (confirmed)",
+      "ok": true,
+      "detail": "100000000 base units"
+    },
+    {
+      "check": "funding tx (4 x P2WSH HTLC outputs) accepted",
+      "ok": true,
+      "detail": "703f730d1df87d4278041a17272f3e6bacc69c20aea5393c414d50373d589708"
+    },
+    {
+      "check": "txid does not depend on the witness (stable)",
+      "ok": true,
+      "detail": "703f730d1df87d4278041a17272f3e6bacc69c20aea5393c414d50373d589708"
+    },
+    {
+      "check": "P2WSH funding output confirmed",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "claim with a WRONG secret is rejected",
+      "ok": true,
+      "detail": "transaction not accepted: input 0: Script failed an OP_EQUALVERIFY operation [mandatory-script-verify-flag-failed (Script failed an OP_EQUALVERIFY operation); code equal_verify]"
+    },
+    {
+      "check": "claim with a 31-byte secret whose hash matches is rejected (OP_SIZE 32 works)",
+      "ok": true,
+      "detail": "transaction not accepted: input 0: Script failed an OP_EQUALVERIFY operation [mandatory-script-verify-flag-failed (Script failed an OP_EQUALVERIFY operation); code equal_verify]"
+    },
+    {
+      "check": "claim with the right secret is accepted (mempool)",
+      "ok": true,
+      "detail": "1d4d7b15ae6496f0cdba9bbb768f2f959f2034b4df6ad42cc13098e315de9497"
+    },
+    {
+      "check": "claim transaction is confirmed",
+      "ok": true,
+      "detail": "1d4d7b15ae6496f0cdba9bbb768f2f959f2034b4df6ad42cc13098e315de9497"
+    },
+    {
+      "check": "the secret is readable from the on-chain witness",
+      "ok": true,
+      "detail": "4 witness items"
+    },
+    {
+      "check": "refund BEFORE the locktime is rejected",
+      "ok": true,
+      "detail": "transaction not accepted: it is locked until a later block or time [non-final; code locked; may be accepted later]"
+    },
+    {
+      "check": "median time past has passed the locktime after waiting and mining 12 blocks",
+      "ok": true,
+      "detail": "mtp 1797061783 > 1797061778"
+    },
+    {
+      "check": "refund with nLockTime below the script's locktime is rejected (CLTV)",
+      "ok": true,
+      "detail": "transaction not accepted: input 0: Locktime requirement not satisfied [mandatory-script-verify-flag-failed (Locktime requirement not satisfied); code unsatisfied_locktime; may be accepted later]"
+    },
+    {
+      "check": "refund with a final nSequence (0xffffffff) is rejected (CLTV)",
+      "ok": true,
+      "detail": "transaction not accepted: input 0: Locktime requirement not satisfied [mandatory-script-verify-flag-failed (Locktime requirement not satisfied); code unsatisfied_locktime; may be accepted later]"
+    },
+    {
+      "check": "non-minimal OP_IF selector (0x02) is rejected (MINIMALIF)",
+      "ok": true,
+      "detail": "transaction not accepted: input 0: OP_IF/NOTIF argument must be minimal [mandatory-script-verify-flag-failed (OP_IF/NOTIF argument must be minimal); code minimalif]"
+    },
+    {
+      "check": "refund AFTER the locktime is accepted",
+      "ok": true,
+      "detail": "0a1c692dbb4d7943155655f35869347d318faec671854d089eb991da8fe8e9d6"
+    },
+    {
+      "check": "refund transaction is confirmed",
+      "ok": true,
+      "detail": "0a1c692dbb4d7943155655f35869347d318faec671854d089eb991da8fe8e9d6"
+    }
+  ]
+}

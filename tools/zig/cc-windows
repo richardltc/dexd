@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# C compiler and linker for x86_64-pc-windows-gnu, using zig (which brings its own mingw-w64 runtime, linked statically).
+args=()
+for a in "$@"; do
+  case "$a" in
+    --target=*|-lgcc|-lgcc_s) ;;
+    # the stack unwinder: zig ships LLVM's libunwind instead of libgcc_eh
+    -lgcc_eh) args+=(-lunwind) ;;
+    # zig links its own mingw-w64 runtime (and the universal C runtime that every Windows 10 has)
+    -lmsvcrt|-lmingwex|-lmingw32) ;;
+    # rustc hands a module-definition file over as -Wl,<file>.def; zig wants it as an ordinary input
+    # zig ships no winpthread, and the Rust standard library does not need it here
+    -l:libpthread.a) ;;
+    # libsynchronization is the import library for WaitOnAddress and friends, which live in this API set
+    -lsynchronization) args+=(-lapi-ms-win-core-synch-l1-2-0) ;;
+    -Wl,*.def) args+=("${a#-Wl,}") ;;
+    *) args+=("$a") ;;
+  esac
+done
+exec zig cc -target x86_64-windows-gnu "${args[@]}"

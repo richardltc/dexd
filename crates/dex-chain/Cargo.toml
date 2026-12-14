@@ -1,0 +1,16 @@
+[package]
+name = "dex-chain"
+description = "Chain rules for dexd: parameters, transactions, addresses and the HTLC script. Pure code, no networking."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dex-types.workspace = true
+bitcoin.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+hex.workspace = true
+proptest.workspace = true

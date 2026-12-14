@@ -1,0 +1,1324 @@
+//! Orders and the order book on the node: creating and cancelling our own orders, keeping the book fed from the
+//! network (gossip per pair plus a snapshot from peers when a pair is first watched), and starting a swap by taking
+//! someone's order.
+
+use crate::swaps::PeerTarget;
+use crate::{Node, locked, unix_now};
+use dex_net::book::{Inserted, OrderBook, RateLimiter};
+use dex_net::order::{Cancel, OrderBody, Side, SignedOrder, parse_pair, topic};
+use dex_net::{BookRequest, GossipIn, PeerEvent, PeerId, Verdict};
+use dex_swap::Proposal;
+use dex_types::{Amount, CoinId, DexError, ErrorCode, Price, Rounding};
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+type OrderId = [u8; 32];
+
+const TAG_ORDER: u8 = 1;
+const TAG_CANCEL: u8 = 2;
+const REQ_SNAPSHOT: u8 = 1;
+/// Orders in one snapshot answer.
+const SNAPSHOT_LIMIT: usize = 200;
+const OWN_ORDERS_KEY: &str = "orders.own";
+/// Other people's orders (and the cancellations dexd has heard of), saved so a restart shows them again at once.
+const BOOK_KEY: &str = "orders.book.v1";
+/// How often the book is saved, if it changed.
+const BOOK_SAVE_EVERY: Duration = Duration::from_secs(15);
+
+fn fill_key(swap_id: &[u8; 32]) -> String {
+    format!("fill.{}", hex::encode(swap_id))
+}
+/// How long a signed order lives on the network. Short, so an offer from a dexd that has gone away leaves other
+/// people's books quickly; "until cancelled" offers are signed again before they run out.
+const DEFAULT_LIFETIME: u64 = 600;
+/// An "until cancelled" order is signed again once less than this many seconds remain.
+const RENEW_WITHIN: u64 = 240;
+/// After an order is signed again, a take that still names the old id is honoured for this long (a taker who pressed the
+/// button a moment before the renewal).
+const REPLACED_GRACE: Duration = Duration::from_secs(120);
+const REANNOUNCE: Duration = Duration::from_secs(600);
+
+fn provider_key(network: dex_types::Network, pair: &str) -> String {
+    format!("dex/{}/pair/{pair}", network.name())
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[derive(Clone)]
+struct Own {
+    order: SignedOrder,
+    /// What can still be taken (BASE smallest units).
+    remaining: u64,
+    /// "Until cancelled": dexd signs the order again before it expires, for as long as it runs, the wallet is unlocked and
+    /// the coins are there. The network still only ever sees an order that lives ten minutes, so an offer from a dexd that has
+    /// gone away disappears from other people's books within ten minutes.
+    renew: bool,
+}
+
+mod quote;
+pub use quote::{FeeEstimate, Quote, QuoteFill, StartResult};
+
+#[derive(Default)]
+pub struct OrdersHub {
+    quotes: Mutex<HashMap<String, quote::StoredQuote>>,
+    book: Mutex<OrderBook>,
+    own: Mutex<HashMap<OrderId, Own>>,
+    watched: Mutex<HashSet<String>>,
+    rate: Mutex<RateLimiter>,
+    /// Orders that were signed again: old id -> (new id, when). So a take of the old id still finds the order.
+    replaced: Mutex<HashMap<OrderId, (OrderId, std::time::Instant)>>,
+    /// Live notifications for `book.subscribe`.
+    pushes: BookPushes,
+}
+
+struct BookPushes(tokio::sync::broadcast::Sender<BookPush>);
+
+impl Default for BookPushes {
+    fn default() -> Self {
+        BookPushes(tokio::sync::broadcast::channel(64).0)
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct OrderInfo {
+    pub order_id: String,
+    pub maker: String,
+    pub pair: String,
+    /// `sell` or `buy`, of the pair's first coin.
+    pub side: String,
+    pub base_amount_units: u64,
+    pub min_base_amount_units: u64,
+    /// Quote coins per base coin, 8 decimals.
+    pub price: String,
+    pub expires_at: u64,
+    /// Your own order only: it stays until you cancel it (dexd renews it while it runs and the wallet is unlocked). When
+    /// false it ends at `expires_at`.
+    pub until_cancelled: bool,
+    /// Your own order only: other people can see it right now. An "until cancelled" order is not visible while its
+    /// wallet is locked or dexd was off for a while: it comes back by itself once the wallet is unlocked.
+    pub live: bool,
+    pub own: bool,
+    /// Plain English.
+    pub summary: String,
+    /// Another person's order that dexd remembered from before it was restarted and no peer has confirmed since. It may
+    /// already be taken or cancelled; taking it fails safely if so. Clears by itself when a peer sends it again.
+    pub unconfirmed: bool,
+}
+
+/// What `book.subscribe` delivers when something changed.
+#[derive(Clone, Debug, Serialize)]
+pub struct BookPush {
+    /// `book`: the order book of `pair` changed (`book` holds it whole). `own`: your own orders changed (`own` holds them all).
+    pub kind: String,
+    pub pair: Option<String>,
+    pub book: Option<BookView>,
+    pub own: Option<Vec<OrderInfo>>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct BookPair {
+    pub pair: String,
+    pub orders: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct BookView {
+    pub pair: String,
+    /// Orders selling the first coin, cheapest first.
+    pub asks: Vec<OrderInfo>,
+    /// Orders buying the first coin, highest price first.
+    pub bids: Vec<OrderInfo>,
+    /// A price to start from when making an offer on this pair, worked out from other people's offers (never your own),
+    /// as quote coins per base coin. `null` when nobody else has offered anything. It is only a suggestion.
+    pub suggested_price: Option<String>,
+    /// Where `suggested_price` comes from, in plain English.
+    pub suggested_basis: Option<String>,
+    /// `offers` (other people's offers on this pair) or `outside` (an outside price service, only when switched on).
+    pub suggested_source: Option<String>,
+}
+
+/// A starting price from the best other-people's selling and buying prices (both times 10^8): halfway between them when
+/// both exist, else the one that exists. `None` when there is neither, or the result would be zero.
+pub fn suggest_price(best_ask: Option<u128>, best_bid: Option<u128>) -> Option<(u128, &'static str)> {
+    let (v, basis) = match (best_ask, best_bid) {
+        (Some(a), Some(b)) => ((a + b) / 2, "halfway between the best buying offer and the best selling offer from other people"),
+        (Some(a), None) => (a, "the best selling offer from other people (nobody is buying yet)"),
+        (None, Some(b)) => (b, "the best buying offer from other people (nobody is selling yet)"),
+        (None, None) => return None,
+    };
+    (v > 0).then_some((v, basis))
+}
+
+fn price_of(o: &SignedOrder) -> Option<Price> {
+    Price::new(o.body.price_num, o.body.price_den)
+}
+
+fn coins_of(o: &SignedOrder) -> Option<(CoinId, CoinId)> {
+    parse_pair(&o.body.pair)
+}
+
+fn info_of(o: &SignedOrder, own: bool, remaining: Option<u64>) -> Option<OrderInfo> {
+    let (base, quote) = coins_of(o)?;
+    let p = price_of(o)?;
+    let amount = remaining.unwrap_or(o.body.base_amount);
+    let price = p.to_decimal(u32::from(base.decimals()), u32::from(quote.decimals()));
+    let fmt = |c: CoinId, u: u64| Amount(u).format(c.decimals());
+    let (verb, side) = match o.body.side {
+        Side::Sell => ("Selling", "sell"),
+        Side::Buy => ("Buying", "buy"),
+    };
+    Some(OrderInfo {
+        order_id: hex::encode(o.id()),
+        maker: o.maker_id().map(|m| m.to_string()).unwrap_or_default(),
+        pair: o.body.pair.clone(),
+        side: side.into(),
+        base_amount_units: amount,
+        min_base_amount_units: o.body.min_base_amount,
+        price: price.clone(),
+        expires_at: o.body.expires_at,
+        until_cancelled: false,
+        live: o.body.expires_at > unix_now(),
+        own,
+        summary: format!("{verb} {} {base} at {price} {quote} each (at least {})", fmt(base, amount), fmt(base, o.body.min_base_amount)),
+        unconfirmed: false,
+    })
+}
+
+/// Orders sorted by price: lower first, compared exactly.
+fn by_price(a: &SignedOrder, b: &SignedOrder) -> std::cmp::Ordering {
+    let (x, y) = (a.body.price_num as u128 * b.body.price_den as u128, b.body.price_num as u128 * a.body.price_den as u128);
+    x.cmp(&y).then_with(|| a.id().cmp(&b.id()))
+}
+
+fn parse_order_id(s: &str) -> Result<OrderId, DexError> {
+    hex::decode(s.trim()).ok().and_then(|v| OrderId::try_from(v).ok()).ok_or_else(|| DexError::new(ErrorCode::InvalidParams, "order_id must be 64 hex characters"))
+}
+
+fn bad(msg: impl Into<String>) -> DexError {
+    DexError::new(ErrorCode::InvalidParams, msg)
+}
+
+impl Node {
+    fn orders_check_coins(&self, o: &SignedOrder) -> Result<(CoinId, CoinId), String> {
+        let (base, quote) = coins_of(o).ok_or("the pair is not valid")?;
+        let (pb, pq) = (dex_chain::params(base, self.settings.network), dex_chain::params(quote, self.settings.network));
+        let (Some(pb), Some(pq)) = (pb, pq) else { return Err("a coin of the pair is not supported on this network".into()) };
+        let price = price_of(o).ok_or("the price is not valid")?;
+        if Amount(o.body.min_base_amount) < pb.dust_limit() {
+            return Err("the smallest amount is below the dust limit".into());
+        }
+        match price.quote_for_base(Amount(o.body.min_base_amount), Rounding::Down) {
+            Some(q) if q >= pq.dust_limit() => Ok((base, quote)),
+            _ => Err("the smallest amount is worth less than the dust limit of the other coin".into()),
+        }
+    }
+
+    /// Counts misbehaviour against a peer (without waiting for the network task).
+    fn penalize_peer(&self, peer: PeerId, points: i32) {
+        if let Ok(p2p) = self.p2p() {
+            let p2p = p2p.clone();
+            tokio::spawn(async move { p2p.penalize(peer, points).await });
+        }
+    }
+
+    /// Checks an order from the network and puts it in the book.
+    fn ingest_order(&self, bytes: &[u8], from: Option<PeerId>, topic_name: Option<&str>) -> Verdict {
+        let now = unix_now();
+        if let Some(p) = from
+            && !lock(&self.orders.rate).allow(p, now)
+        {
+            tracing::debug!("orders: {p} sends too many orders; ignoring");
+            self.penalize_peer(p, 5);
+            return Verdict::Ignore;
+        }
+        let Ok(order) = SignedOrder::from_bytes(bytes) else { return Verdict::Reject };
+        if let Some(t) = topic_name
+            && t != topic(self.settings.network, &order.body.pair)
+        {
+            return Verdict::Reject;
+        }
+        if self.orders_check_coins(&order).is_err() {
+            return Verdict::Reject;
+        }
+        match lock(&self.orders.book).insert(order.clone(), now) {
+            Ok(Inserted::New) => {
+                tracing::debug!("orders: new order {} on {}", hex::encode(&order.id()[..4]), order.body.pair);
+                Verdict::Accept
+            }
+            // renewed: pass it on so far-away peers keep it alive too
+            Ok(Inserted::Refreshed) => Verdict::Accept,
+            Err(e) if e.is_sender_fault() => Verdict::Reject,
+            Err(_) => Verdict::Ignore,
+        }
+    }
+
+    fn ingest_cancel(&self, bytes: &[u8]) -> Verdict {
+        let Ok(c) = Cancel::from_bytes(bytes) else { return Verdict::Reject };
+        let r = lock(&self.orders.book).cancel(&c, unix_now());
+        match r {
+            Ok(_) => Verdict::Accept,
+            Err(e) if e.is_sender_fault() => Verdict::Reject,
+            Err(_) => Verdict::Ignore,
+        }
+    }
+
+    pub(crate) fn handle_gossip(&self, g: GossipIn) {
+        if g.topic == crate::trades::topic(self.settings.network) {
+            let v = self.ingest_trade(&g.data, Some(g.from));
+            let _ = g.verdict.send(v);
+            return;
+        }
+        let verdict = match g.data.split_first() {
+            Some((&TAG_ORDER, rest)) => self.ingest_order(rest, Some(g.from), Some(&g.topic)),
+            Some((&TAG_CANCEL, rest)) => self.ingest_cancel(rest),
+            _ => Verdict::Reject,
+        };
+        let _ = g.verdict.send(verdict);
+    }
+
+    /// A peer asks for the orders of a pair.
+    pub(crate) fn handle_book_request(&self, r: BookRequest) {
+        let answer = match r.data.split_first() {
+            Some((&REQ_SNAPSHOT, pair)) => match std::str::from_utf8(pair) {
+                Ok(pair) if parse_pair(pair).is_some() => {
+                    let mut out = Vec::new();
+                    let book = lock(&self.orders.book);
+                    // what dexd only remembers from before a restart is not passed on until a peer has confirmed it
+                    for o in book.by_pair(pair, SNAPSHOT_LIMIT).into_iter().filter(|o| !book.is_restored(&o.id())) {
+                        let b = o.to_bytes();
+                        out.extend_from_slice(&(b.len() as u16).to_be_bytes());
+                        out.extend_from_slice(&b);
+                    }
+                    out
+                }
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
+        let _ = r.reply.send(answer);
+    }
+
+    /// Asks one peer for its orders on `pair` and adds the valid ones to the book.
+    async fn pull_snapshot(&self, peer: PeerId, pair: &str) {
+        let Ok(p2p) = self.p2p() else { return };
+        let mut req = vec![REQ_SNAPSHOT];
+        req.extend_from_slice(pair.as_bytes());
+        let Ok(data) = p2p.book_request(peer, req).await else { return };
+        let (mut rest, mut n) = (&data[..], 0);
+        while rest.len() >= 2 && n < SNAPSHOT_LIMIT {
+            let len = u16::from_be_bytes([rest[0], rest[1]]) as usize;
+            let Some(body) = rest.get(2..2 + len) else { break };
+            match self.ingest_order(body, Some(peer), None) {
+                Verdict::Accept => n += 1,
+                Verdict::Reject => self.penalize_peer(peer, 10),
+                Verdict::Ignore => {}
+            }
+            rest = &rest[2 + len..];
+        }
+        tracing::debug!("orders: {n} orders on {pair} from {peer}");
+    }
+
+    pub(crate) async fn on_peer_event(self: &Arc<Self>, e: PeerEvent) {
+        if let PeerEvent::Connected(peer) = e {
+            let pairs: Vec<String> = lock(&self.orders.watched).iter().cloned().collect();
+            for pair in pairs {
+                let node = self.clone();
+                tokio::spawn(async move { node.pull_snapshot(peer, &pair).await });
+            }
+        }
+    }
+
+    /// Loads saved orders and starts the loops that keep the book fresh. Call once, after `start_p2p`.
+    pub async fn start_orders(self: &Arc<Self>) {
+        let raw = self.store.get_meta(OWN_ORDERS_KEY).ok().flatten();
+        // the newest format has a third column (until cancelled); older files have two
+        let saved: Vec<(Vec<u8>, u64, bool)> = raw
+            .as_ref()
+            .and_then(|b| ciborium::from_reader::<Vec<(Vec<u8>, u64, bool)>, _>(&b[..]).ok())
+            .or_else(|| raw.as_ref().and_then(|b| ciborium::from_reader::<Vec<(Vec<u8>, u64)>, _>(&b[..]).ok()).map(|v| v.into_iter().map(|(b, r)| (b, r, false)).collect()))
+            .unwrap_or_default();
+        let now = unix_now();
+        for (bytes, remaining, renew) in saved {
+            let Ok(o) = SignedOrder::from_bytes(&bytes) else { continue };
+            if o.check(now).is_ok() && lock(&self.orders.book).insert(o.clone(), now).is_ok() {
+                lock(&self.orders.own).insert(o.id(), Own { order: o, remaining, renew });
+            } else if renew && o.body.expires_at <= now {
+                // it ran out while dexd was off: keep it, hidden from others, and sign it again once the wallet is unlocked
+                lock(&self.orders.own).insert(o.id(), Own { order: o, remaining, renew });
+            }
+        }
+        // swaps that ended while dexd was down still owe their share back to the order book
+        if let Ok(rows) = self.store.list_swaps() {
+            for (id, bytes) in rows {
+                if let Ok(rec) = dex_swap::exec::decode_record(&bytes)
+                    && rec.state.phase.is_final()
+                {
+                    self.release_fill(&id, matches!(rec.state.phase, dex_swap::Phase::Aborted | dex_swap::Phase::Refunded)).await;
+                }
+            }
+        }
+        self.load_book();
+        let pairs: HashSet<String> = lock(&self.orders.own).values().map(|o| o.order.body.pair.clone()).collect();
+        for pair in pairs {
+            if let Err(e) = self.watch_pair(&pair).await {
+                tracing::warn!("orders: cannot watch {pair}: {}", e.message);
+            }
+        }
+        // save other people's orders now and then (and when dexd is asked to stop), so a restart shows them at once
+        let node = Arc::downgrade(self);
+        let mut stop = self.shutdown_requested();
+        tokio::spawn(async move {
+            let mut last: Vec<u8> = Vec::new();
+            loop {
+                let stopping = tokio::select! {
+                    _ = tokio::time::sleep(BOOK_SAVE_EVERY) => false,
+                    _ = stop.changed() => true,
+                };
+                let Some(n) = node.upgrade() else { break };
+                n.save_book(&mut last);
+                if stopping {
+                    break;
+                }
+            }
+        });
+        let node = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut last_announce = std::time::Instant::now();
+            let mut last_discover = std::time::Instant::now();
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                let Some(n) = node.upgrade() else { break };
+                n.orders_maintain().await;
+                if last_announce.elapsed() >= REANNOUNCE {
+                    n.announce_own().await;
+                    last_announce = std::time::Instant::now();
+                }
+                if last_discover.elapsed() >= Duration::from_secs(300) {
+                    last_discover = std::time::Instant::now();
+                    let pairs: Vec<String> = lock(&n.orders.watched).iter().cloned().collect();
+                    for pair in pairs {
+                        n.discover_pair(&pair).await;
+                    }
+                }
+            }
+        });
+        // tell subscribers when the book or their own orders change (checked every 2 seconds, and only while someone listens)
+        let node = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut last: HashMap<String, String> = HashMap::new();
+            let mut last_own = String::new();
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let Some(n) = node.upgrade() else { break };
+                if n.orders.pushes.0.receiver_count() == 0 {
+                    last.clear();
+                    last_own.clear();
+                    continue;
+                }
+                n.push_book_changes(&mut last, &mut last_own);
+            }
+        });
+        self.announce_own().await;
+    }
+
+    /// The saved book: other people's orders, then the cancellations. Your own orders are saved separately.
+    fn book_bytes(&self) -> Option<Vec<u8>> {
+        let me = self.p2p.get().map(|p| p.peer_id());
+        let own: HashSet<OrderId> = lock(&self.orders.own).keys().copied().collect();
+        let (orders, cancelled) = lock(&self.orders.book).export();
+        let rows: Vec<Vec<u8>> = orders.iter().filter(|o| !own.contains(&o.id()) && !(me.is_some() && o.maker_id().ok() == me)).map(|o| o.to_bytes()).collect();
+        let cancelled: Vec<(Vec<u8>, u64)> = cancelled.into_iter().map(|(id, until)| (id.to_vec(), until)).collect();
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&(rows, cancelled), &mut bytes).ok()?;
+        Some(bytes)
+    }
+
+    /// Writes the book if it changed since `last`. A failure only costs the quick start after a restart.
+    fn save_book(&self, last: &mut Vec<u8>) {
+        let Some(bytes) = self.book_bytes() else { return };
+        if bytes == *last {
+            return;
+        }
+        match self.store.set_meta(BOOK_KEY, &bytes) {
+            Ok(()) => *last = bytes,
+            Err(e) => tracing::warn!("orders: cannot save the order book: {}", e.message),
+        }
+    }
+
+    /// Puts the saved orders back in the book, each through the usual checks (signature, times, coins, limits). An order
+    /// that ran out or was cancelled is dropped. What stays is marked "unconfirmed" until a peer sends it again.
+    fn load_book(&self) {
+        let Some(raw) = self.store.get_meta(BOOK_KEY).ok().flatten() else { return };
+        let Ok((rows, cancelled)) = ciborium::from_reader::<(Vec<Vec<u8>>, Vec<(Vec<u8>, u64)>), _>(&raw[..]) else { return };
+        let now = unix_now();
+        let mut n = 0;
+        {
+            let mut book = lock(&self.orders.book);
+            for (id, until) in cancelled {
+                if let Ok(id) = OrderId::try_from(id) {
+                    book.restore_cancelled(id, until, now);
+                }
+            }
+        }
+        for bytes in rows {
+            let Ok(o) = SignedOrder::from_bytes(&bytes) else { continue };
+            if self.orders_check_coins(&o).is_err() || lock(&self.orders.own).contains_key(&o.id()) {
+                continue;
+            }
+            if lock(&self.orders.book).restore(o, now) == Ok(true) {
+                n += 1;
+            }
+        }
+        if n > 0 {
+            tracing::info!("orders: {n} offers from before the restart are shown until peers confirm them");
+        }
+    }
+
+    /// Compares the book of every known pair, and the user's own orders, with what subscribers were last told.
+    fn push_book_changes(&self, last: &mut HashMap<String, String>, last_own: &mut String) {
+        let mut pairs: HashSet<String> = self.book_pairs().into_iter().map(|p| p.pair).collect();
+        pairs.extend(last.keys().cloned());
+        pairs.extend(lock(&self.orders.watched).iter().cloned());
+        for pair in pairs {
+            let Ok(view) = self.book_get(pair.clone(), None) else { continue };
+            let text = serde_json::to_string(&view).unwrap_or_default();
+            if last.get(&pair) != Some(&text) {
+                // the first time round only fills the memory when there is nothing to show yet
+                if last.contains_key(&pair) || !(view.asks.is_empty() && view.bids.is_empty()) {
+                    let _ = self.orders.pushes.0.send(BookPush { kind: "book".into(), pair: Some(pair.clone()), book: Some(view), own: None });
+                }
+                last.insert(pair, text);
+            }
+        }
+        let own = self.orders_list();
+        let text = serde_json::to_string(&own).unwrap_or_default();
+        if *last_own != text {
+            let _ = self.orders.pushes.0.send(BookPush { kind: "own".into(), pair: None, book: None, own: Some(own) });
+            *last_own = text;
+        }
+    }
+
+    /// Live notifications about the order book and your own orders. Each receiver sees what changes after it subscribes.
+    pub fn book_pushes(&self) -> tokio::sync::broadcast::Receiver<BookPush> {
+        self.orders.pushes.0.subscribe()
+    }
+
+    /// Sends a notification as if the book had changed. For tests of the layers above.
+    #[doc(hidden)]
+    pub fn inject_book_push(&self, push: BookPush) {
+        let _ = self.orders.pushes.0.send(push);
+    }
+
+    async fn orders_maintain(self: &Arc<Self>) {
+        let now = unix_now();
+        lock(&self.orders.book).expire(now);
+        lock(&self.orders.rate).prune(now);
+        self.renew_due(now).await;
+        lock(&self.orders.replaced).retain(|_, (_, t)| t.elapsed() < REPLACED_GRACE);
+        let expired: Vec<OrderId> = lock(&self.orders.own).iter().filter(|(_, o)| !o.renew && o.order.body.expires_at <= now).map(|(id, _)| *id).collect();
+        if !expired.is_empty() {
+            for id in expired {
+                lock(&self.orders.own).remove(&id);
+            }
+            let _ = self.save_own();
+        }
+    }
+
+    /// Right after the wallet is unlocked: signs the hidden "until cancelled" offers again at once, instead of at the next
+    /// minute's check. The wallet's coins may not be read yet, so it tries a few times (the regular check carries on after).
+    pub(crate) fn renew_after_unlock(self: &Arc<Self>) {
+        let node = Arc::downgrade(self);
+        tokio::spawn(async move {
+            for wait in [1u64, 3, 8, 20, 30] {
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+                let Some(n) = node.upgrade() else { return };
+                let now = unix_now();
+                n.renew_due(now).await;
+                if !lock(&n.orders.own).values().any(|o| o.renew && o.order.body.expires_at <= now + RENEW_WITHIN) {
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Signs "until cancelled" orders again when they are close to running out (or already have). Only when the wallet is
+    /// unlocked and still holds what all the orders promise: an offer nobody can be paid from is not put back.
+    async fn renew_due(self: &Arc<Self>, now: u64) {
+        let due: Vec<OrderId> = lock(&self.orders.own).iter().filter(|(_, o)| o.renew && o.order.body.expires_at <= now + RENEW_WITHIN).map(|(id, _)| *id).collect();
+        if due.is_empty() || self.wallet.lock().await.wallet.is_none() {
+            return;
+        }
+        if let Err(e) = self.require_clock_ok() {
+            tracing::warn!("orders: not renewing offers: {}", e.message);
+            return;
+        }
+        for id in due {
+            let Some(own) = lock(&self.orders.own).get(&id).cloned() else { continue };
+            let Some((base, quote)) = coins_of(&own.order) else { continue };
+            let give_coin = if own.order.body.side == Side::Sell { base } else { quote };
+            let have = self.wallet_balance(Some(give_coin)).ok().and_then(|b| b.first().map(|x| x.confirmed_units)).unwrap_or(0);
+            if self.require_wallet_read(give_coin).is_err() || have < self.committed(give_coin) {
+                tracing::warn!("orders: not renewing order {}: the wallet does not (yet) hold what the offers on {give_coin} promise", hex::encode(&id[..4]));
+                continue;
+            }
+            // the loop and the unlock may both get here: whoever takes the order out first renews it
+            if lock(&self.orders.own).remove(&id).is_none() {
+                continue;
+            }
+            if let Some(new_id) = self.reissue(own.order.body.clone(), own.remaining, true, Some(DEFAULT_LIFETIME)).await {
+                lock(&self.orders.replaced).insert(id, (new_id, std::time::Instant::now()));
+            }
+            self.publish_cancel(&own.order.body.pair, id).await;
+            tracing::info!("order {} renewed", hex::encode(&id[..4]));
+        }
+        let _ = self.save_own();
+    }
+
+    /// Sends our live orders to the network again (so peers keep them, and new peers learn them).
+    async fn announce_own(&self) {
+        let Ok(p2p) = self.p2p() else { return };
+        let now = unix_now();
+        let own: Vec<SignedOrder> = lock(&self.orders.own).values().filter(|o| o.order.body.expires_at > now).map(|o| o.order.clone()).collect();
+        let pairs: HashSet<&str> = own.iter().map(|o| o.body.pair.as_str()).collect();
+        for pair in pairs {
+            p2p.provide(&provider_key(self.settings.network, pair)).await;
+        }
+        for o in own {
+            let mut msg = vec![TAG_ORDER];
+            msg.extend_from_slice(&o.to_bytes());
+            let _ = p2p.publish(&topic(self.settings.network, &o.body.pair), msg).await;
+        }
+    }
+
+    fn save_own(&self) -> Result<(), DexError> {
+        let rows: Vec<(Vec<u8>, u64, bool)> = lock(&self.orders.own).values().map(|o| (o.order.to_bytes(), o.remaining, o.renew)).collect();
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&rows, &mut bytes).map_err(|e| DexError::new(ErrorCode::Storage, format!("cannot encode orders: {e}")))?;
+        self.store.set_meta(OWN_ORDERS_KEY, &bytes)
+    }
+
+    async fn watch_pair(self: &Arc<Self>, pair: &str) -> Result<(), DexError> {
+        if parse_pair(pair).is_none() {
+            return Err(bad("pair must be two coins in alphabetical order, such as LTC-RDD"));
+        }
+        let p2p = self.p2p()?;
+        p2p.subscribe(&topic(self.settings.network, pair)).await.map_err(|e| DexError::new(ErrorCode::SwapNotPossible, e.to_string()))?;
+        lock(&self.orders.watched).insert(pair.to_string());
+        // a snapshot from up to 3 connected peers, so the book is not empty while waiting for re-announcements
+        if let Ok(info) = p2p.info().await {
+            for p in info.peers.into_iter().take(3) {
+                let (node, pair) = (self.clone(), pair.to_string());
+                tokio::spawn(async move { node.pull_snapshot(p.peer_id, &pair).await });
+            }
+        }
+        // makers of this pair announce themselves in the DHT: find some and fetch their orders
+        let node = self.clone();
+        let pair = pair.to_string();
+        tokio::spawn(async move { node.discover_pair(&pair).await });
+        Ok(())
+    }
+
+    /// Looks up who trades `pair`, connects to up to 3 of them and takes a snapshot of their orders.
+    pub(crate) async fn discover_pair(self: &Arc<Self>, pair: &str) {
+        let Ok(p2p) = self.p2p() else { return };
+        let Ok(found) = p2p.find_providers(&provider_key(self.settings.network, pair)).await else { return };
+        let connected: HashSet<PeerId> = p2p.info().await.map(|i| i.peers.iter().map(|p| p.peer_id).collect()).unwrap_or_default();
+        for peer in found.into_iter().take(3) {
+            if !connected.contains(&peer) && p2p.dial_peer(peer).await.is_err() {
+                continue;
+            }
+            self.pull_snapshot(peer, pair).await;
+        }
+    }
+
+    pub async fn book_watch(self: &Arc<Self>, pair: String) -> Result<String, DexError> {
+        self.watch_pair(pair.trim()).await?;
+        Ok(format!("Watching {pair}. Its orders now arrive as they are announced."))
+    }
+
+    pub async fn book_unwatch(&self, pair: String) -> Result<String, DexError> {
+        let pair = pair.trim().to_string();
+        if lock(&self.orders.own).values().any(|o| o.order.body.pair == pair) {
+            return Err(bad("you have orders on this pair: cancel them first"));
+        }
+        lock(&self.orders.watched).remove(&pair);
+        self.p2p()?.unsubscribe(&topic(self.settings.network, &pair)).await;
+        Ok(format!("No longer watching {pair}."))
+    }
+
+    pub fn book_pairs(&self) -> Vec<BookPair> {
+        lock(&self.orders.book).pairs().into_iter().map(|(pair, orders)| BookPair { pair, orders }).collect()
+    }
+
+    pub fn book_get(&self, pair: String, depth: Option<usize>) -> Result<BookView, DexError> {
+        let pair = pair.trim().to_string();
+        parse_pair(&pair).ok_or_else(|| bad("pair must be two coins in alphabetical order, such as LTC-RDD"))?;
+        let depth = depth.unwrap_or(20).min(200);
+        let me = self.p2p.get().map(|p| p.peer_id());
+        let own = lock(&self.orders.own).clone();
+        let restored = lock(&self.orders.book).restored_ids();
+        let info = |o: &SignedOrder| {
+            let rem = own.get(&o.id()).map(|x| x.remaining);
+            let mut i = info_of(o, o.maker_id().ok() == me && me.is_some(), rem)?;
+            i.until_cancelled = own.get(&o.id()).is_some_and(|x| x.renew);
+            i.unconfirmed = restored.contains(&o.id());
+            Some(i)
+        };
+        let mut all = lock(&self.orders.book).by_pair(&pair, 1000);
+        all.sort_by(by_price);
+        let asks = all.iter().filter(|o| o.body.side == Side::Sell).take(depth).filter_map(info).collect();
+        let bids = all.iter().rev().filter(|o| o.body.side == Side::Buy).take(depth).filter_map(info).collect();
+        // the suggestion ignores your own offers: they would only echo your own price back
+        let (bd, qd) = parse_pair(&pair).map(|(b, q)| (u32::from(b.decimals()), u32::from(q.decimals()))).unwrap_or((8, 8));
+        let theirs = |o: &&SignedOrder| !(o.maker_id().ok() == me && me.is_some());
+        let scaled = |o: &SignedOrder| price_of(o).map(|p| p.scaled8(bd, qd));
+        let best_ask = all.iter().filter(theirs).filter(|o| o.body.side == Side::Sell).find_map(|o| scaled(o));
+        let best_bid = all.iter().rev().filter(theirs).filter(|o| o.body.side == Side::Buy).find_map(|o| scaled(o));
+        let (suggested_price, suggested_basis, suggested_source) = match suggest_price(best_ask, best_bid) {
+            Some((v, why)) => (Some(dex_types::amount::format_scaled8(v)), Some(why.to_string()), Some("offers".to_string())),
+            // nobody else has offered: fall back to the outside price services, if the owner switched them on
+            None => match parse_pair(&pair).and_then(|(b, q)| self.outside_price(&b.to_string(), &q.to_string())) {
+                Some((v, why)) => (Some(dex_types::amount::format_scaled8(v)), Some(why), Some("outside".to_string())),
+                None => (None, None, None),
+            },
+        };
+        Ok(BookView { pair, asks, bids, suggested_price, suggested_basis, suggested_source })
+    }
+
+    pub fn orders_list(&self) -> Vec<OrderInfo> {
+        let mut v: Vec<(u64, OrderInfo)> = lock(&self.orders.own).values().filter_map(|o| info_of(&o.order, true, Some(o.remaining)).map(|mut i| { i.until_cancelled = o.renew; (o.order.body.created_at, i) })).collect();
+        v.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
+        v.into_iter().map(|(_, i)| i).collect()
+    }
+
+    /// What one order commits of each coin (the coin the maker gives), for the balance check.
+    fn committed(&self, coin: CoinId) -> u64 {
+        lock(&self.orders.own)
+            .values()
+            .filter_map(|o| {
+                let (base, quote) = coins_of(&o.order)?;
+                let price = price_of(&o.order)?;
+                match o.order.body.side {
+                    Side::Sell if base == coin => Some(o.remaining),
+                    Side::Buy if quote == coin => price.quote_for_base(Amount(o.remaining), Rounding::Up).map(|a| a.0),
+                    _ => None,
+                }
+            })
+            .fold(0u64, |a, b| a.saturating_add(b))
+    }
+
+    /// Creates, signs and announces an order. The wallet must be unlocked and hold the coins the order gives.
+    pub async fn orders_create(self: &Arc<Self>, pair: String, side: String, amount: String, price: String, min_amount: Option<String>, expires_in: Option<u64>) -> Result<OrderInfo, DexError> {
+        let pair = pair.trim().to_string();
+        let (base, quote) = parse_pair(&pair).ok_or_else(|| bad("pair must be two coins in alphabetical order, such as LTC-RDD"))?;
+        let side = match side.trim().to_ascii_lowercase().as_str() {
+            "sell" => Side::Sell,
+            "buy" => Side::Buy,
+            _ => return Err(bad("side must be sell or buy")),
+        };
+        self.wallet.lock().await.wallet.as_ref().ok_or_else(locked)?;
+        // offers carry times: not while this computer's clock is so far out that nobody would see them
+        self.require_clock_ok()?;
+        for c in [base, quote] {
+            self.handle(c)?;
+        }
+        // an offer promises coins (a sell order the base coin, a buy order the quote coin): not while the balance is incomplete
+        self.require_wallet_read(if side == Side::Sell { base } else { quote })?;
+        let parse = |s: &str| Amount::parse(s.trim(), base.decimals()).map_err(|e| DexError::new(ErrorCode::InvalidAmount, e.to_string()));
+        let amount = parse(&amount)?;
+        let min = match min_amount {
+            Some(m) => parse(&m)?,
+            None => amount,
+        };
+        let price = Price::from_decimal(&price, u32::from(base.decimals()), u32::from(quote.decimals())).ok_or_else(|| DexError::new(ErrorCode::InvalidAmount, "price must be a plain positive decimal such as 50.5"))?;
+        // without `expires_in` the offer stays until cancelled: dexd signs it again every few minutes before it runs out (see `renew_due`)
+        let renew = expires_in.is_none();
+        let lifetime = expires_in.unwrap_or(DEFAULT_LIFETIME).clamp(60, dex_net::order::MAX_LIFETIME);
+        let now = unix_now();
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce).map_err(|e| DexError::internal(format!("no randomness: {e}")))?;
+        let body = OrderBody { maker: vec![], pair: pair.clone(), side, base_amount: amount.0, min_base_amount: min.0, price_num: price.quote_per_base_num, price_den: price.quote_per_base_den, created_at: now, expires_at: now + lifetime, nonce: u64::from_le_bytes(nonce) };
+        let order = SignedOrder::sign(self.p2p()?.identity(), body).map_err(|e| DexError::internal(e.to_string()))?;
+        order.check(now).map_err(|e| bad(e.to_string()))?;
+        self.orders_check_coins(&order).map_err(bad)?;
+
+        // the maker must hold what it offers, on top of what its other orders already promise
+        let (give_coin, give) = match side {
+            Side::Sell => (base, amount),
+            Side::Buy => (quote, price.quote_for_base(amount, Rounding::Up).ok_or_else(|| bad("the amount at this price is too large"))?),
+        };
+        let have = self.wallet_balance(Some(give_coin))?.first().map_or(0, |b| b.confirmed_units);
+        // and the network fee of locking it, or a taker would start a swap that this side then cannot fund
+        let lock_fee = self.fee_per_kb(give_coin).0.saturating_mul(quote::FUND_SIZE) / 1000;
+        let need = self.committed(give_coin).saturating_add(give.0).saturating_add(lock_fee);
+        if have < need {
+            return Err(DexError::new(ErrorCode::InsufficientFunds, format!("this order needs {} {give_coin} (with your other orders), plus about {} {give_coin} in network fees, but {} {give_coin} are spendable. Offer a little less, so the fee fits", Amount(need - lock_fee).format(give_coin.decimals()), Amount(lock_fee).format(give_coin.decimals()), Amount(have).format(give_coin.decimals()))));
+        }
+
+        let id = order.id();
+        lock(&self.orders.book).insert(order.clone(), now).map_err(|e| bad(e.to_string()))?;
+        lock(&self.orders.own).insert(id, Own { order: order.clone(), remaining: amount.0, renew });
+        self.save_own()?;
+        self.watch_pair(&pair).await?;
+        self.publish_order(&order).await;
+        tracing::info!("order {} created: {}", hex::encode(&id[..4]), info_of(&order, true, None).map(|i| i.summary).unwrap_or_default());
+        info_of(&order, true, None).map(|mut i| { i.until_cancelled = renew; i }).ok_or_else(|| DexError::internal("order cannot be shown"))
+    }
+
+    async fn publish_order(&self, o: &SignedOrder) {
+        let Ok(p2p) = self.p2p() else { return };
+        let mut msg = vec![TAG_ORDER];
+        msg.extend_from_slice(&o.to_bytes());
+        if let Err(e) = p2p.publish(&topic(self.settings.network, &o.body.pair), msg).await {
+            tracing::warn!("orders: could not announce an order: {e}");
+        }
+    }
+
+    async fn publish_cancel(&self, pair: &str, id: OrderId) {
+        let (Ok(p2p), Ok(c)) = (self.p2p(), self.p2p().and_then(|p| Cancel::sign(p.identity(), id).map_err(|e| DexError::internal(e.to_string())))) else { return };
+        let mut msg = vec![TAG_CANCEL];
+        msg.extend_from_slice(&c.to_bytes());
+        let _ = lock(&self.orders.book).cancel(&c, unix_now());
+        let _ = p2p.publish(&topic(self.settings.network, pair), msg).await;
+    }
+
+    pub async fn orders_cancel(&self, order_id: String) -> Result<String, DexError> {
+        let id = parse_order_id(&order_id)?;
+        let own = lock(&self.orders.own).remove(&id).ok_or_else(|| DexError::new(ErrorCode::SwapNotFound, "you have no order with this id"))?;
+        self.save_own()?;
+        self.publish_cancel(&own.order.body.pair, id).await;
+        Ok("The order was cancelled.".into())
+    }
+
+    /// Starts a swap by taking an order. `amount` is in the pair's first coin (BASE) and must be between the order's
+    /// minimum and what it offers. The maker is connected to first if needed.
+    pub async fn swaps_take(self: &Arc<Self>, order_id: String, amount: String) -> Result<crate::SwapInfo, DexError> {
+        let id = parse_order_id(&order_id)?;
+        let order = lock(&self.orders.book).get(&id).cloned().ok_or_else(|| DexError::new(ErrorCode::SwapNotFound, "this order is not in the book (it may have expired or been taken)"))?;
+        if lock(&self.orders.own).contains_key(&id) {
+            return Err(bad("this is your own order"));
+        }
+        let (base, quote) = coins_of(&order).ok_or_else(|| bad("the order's pair is not valid"))?;
+        let price = price_of(&order).ok_or_else(|| bad("the order's price is not valid"))?;
+        let take = Amount::parse(amount.trim(), base.decimals()).map_err(|e| DexError::new(ErrorCode::InvalidAmount, e.to_string()))?;
+        if take.0 < order.body.min_base_amount || take.0 > order.body.base_amount {
+            return Err(DexError::new(ErrorCode::InvalidAmount, format!("the amount must be between {} and {} {base}", Amount(order.body.min_base_amount).format(base.decimals()), Amount(order.body.base_amount).format(base.decimals()))));
+        }
+        let q = |r| price.quote_for_base(take, r).ok_or_else(|| bad("the amount at this price is too large"));
+        // The maker gives coin A and the taker gives coin B. Rounding always favours the maker's stated price.
+        let (coin_a, coin_b, a, b) = match order.body.side {
+            Side::Sell => (base, quote, take, q(Rounding::Up)?),
+            Side::Buy => (quote, base, q(Rounding::Down)?, take),
+        };
+        // the taker will give coin B: do not even call the maker while that wallet is still being read
+        self.require_wallet_read(coin_b)?;
+        let maker = order.maker_id().map_err(|e| bad(e.to_string()))?;
+        // not connected yet: reach the maker with what the network has told us about it
+        if let Err(e) = self.p2p()?.dial_peer(maker).await {
+            return Err(DexError::new(ErrorCode::SwapNotPossible, format!("cannot reach this order's maker ({e}). Try again in a moment, or connect to it with net.connect")));
+        }
+        // the taker must hold what it will give
+        let give_coin = coin_b;
+        let give = b;
+        let have = self.wallet_balance(Some(give_coin))?.first().map_or(0, |x| x.confirmed_units);
+        let lock_fee = self.fee_per_kb(give_coin).0.saturating_mul(quote::FUND_SIZE) / 1000;
+        if have < give.0.saturating_add(lock_fee) {
+            return Err(DexError::new(ErrorCode::InsufficientFunds, format!("this swap needs {} {give_coin} plus network fees, but {} {give_coin} are spendable", give.format(give_coin.decimals()), Amount(have).format(give_coin.decimals()))));
+        }
+        self.propose_inner(coin_a, coin_b, a, b, id, Some(PeerTarget::Connected(maker))).await
+    }
+
+    /// If a proposal fits one of our own orders exactly, accepts it without asking (the order is our standing
+    /// consent, limited to its amount and to our balance); the order shrinks by what was taken.
+    pub(crate) async fn try_auto_accept(self: &Arc<Self>, p: &Proposal) {
+        // a take that names an order which was just signed again goes to the new one
+        let mut moved = p.clone();
+        moved.order_id = self.current_order_id(p.order_id);
+        let p = &moved;
+        let Some(taken) = self.reserve_for_proposal(p) else { return };
+        match self.swaps_accept(hex::encode(p.swap_id)).await {
+            Ok(_) => {
+                tracing::info!("swap {}: accepted automatically for order {}", hex::encode(&p.swap_id[..4]), hex::encode(&p.order_id[..4]));
+                // remember what this swap took, so that it goes back into the order if the swap ends without a trade
+                let order = lock(&self.orders.own).get(&p.order_id).map(|o| o.order.to_bytes());
+                if let Some(order) = order {
+                    let mut rec = taken.to_le_bytes().to_vec();
+                    rec.extend_from_slice(&order);
+                    if let Err(e) = self.store.set_meta(&fill_key(&p.swap_id), &rec) {
+                        tracing::warn!("cannot save which order swap {} filled: {e}", hex::encode(&p.swap_id[..4]));
+                    }
+                }
+                self.after_fill(p.order_id).await;
+            }
+            Err(e) => {
+                tracing::warn!("swap {}: could not accept automatically ({}); it stays waiting for swaps.accept", hex::encode(&p.swap_id[..4]), e.message);
+                if let Some(o) = lock(&self.orders.own).get_mut(&p.order_id) {
+                    o.remaining = o.remaining.saturating_add(taken);
+                }
+            }
+        }
+    }
+
+    /// The id an order has now: itself, or what it was signed again as in the last two minutes.
+    fn current_order_id(&self, id: OrderId) -> OrderId {
+        match lock(&self.orders.replaced).get(&id) {
+            Some((new, t)) if t.elapsed() < REPLACED_GRACE && lock(&self.orders.own).contains_key(new) => *new,
+            _ => id,
+        }
+    }
+
+    /// Does the proposal match our order to the unit? If so, takes its amount out of the order and returns it.
+    fn reserve_for_proposal(&self, p: &Proposal) -> Option<u64> {
+        let mut own = lock(&self.orders.own);
+        let o = own.get_mut(&p.order_id)?;
+        let (base, quote) = coins_of(&o.order)?;
+        let price = price_of(&o.order)?;
+        let taken = match o.order.body.side {
+            Side::Sell => {
+                let ok = p.coin_a == base && p.coin_b == quote && price.quote_for_base(Amount(p.amount_a), Rounding::Up)?.0 == p.amount_b;
+                ok.then_some(p.amount_a)?
+            }
+            Side::Buy => {
+                let ok = p.coin_a == quote && p.coin_b == base && price.quote_for_base(Amount(p.amount_b), Rounding::Down)?.0 == p.amount_a;
+                ok.then_some(p.amount_b)?
+            }
+        };
+        if taken < o.order.body.min_base_amount || taken > o.remaining || o.order.body.expires_at <= unix_now() {
+            return None;
+        }
+        o.remaining -= taken;
+        Some(taken)
+    }
+
+    /// After a fill: re-announce what is left under a new id, or take the order down if too little is left.
+    async fn after_fill(self: &Arc<Self>, order_id: OrderId) {
+        let Some(own) = lock(&self.orders.own).remove(&order_id) else { return };
+        self.publish_cancel(&own.order.body.pair, order_id).await;
+        if own.remaining >= own.order.body.min_base_amount {
+            self.reissue(own.order.body.clone(), own.remaining, own.renew, None).await;
+        }
+        let _ = self.save_own();
+    }
+
+    /// Announces an order for `amount` under a new id (the same terms, a fresh nonce). With `lifetime` the order also gets
+    /// a new end time that far ahead; without it the end time stays.
+    async fn reissue(self: &Arc<Self>, mut body: dex_net::order::OrderBody, amount: u64, renew: bool, lifetime: Option<u64>) -> Option<OrderId> {
+        body.base_amount = amount;
+        let mut nonce = [0u8; 8];
+        if getrandom::fill(&mut nonce).is_ok()
+            && let Ok(p2p) = self.p2p()
+        {
+            body.nonce = u64::from_le_bytes(nonce);
+            body.created_at = unix_now();
+            if let Some(l) = lifetime {
+                body.expires_at = body.created_at + l;
+            }
+            if let Ok(new) = SignedOrder::sign(p2p.identity(), body)
+                && lock(&self.orders.book).insert(new.clone(), unix_now()).is_ok()
+            {
+                lock(&self.orders.own).insert(new.id(), Own { order: new.clone(), remaining: amount, renew });
+                self.publish_order(&new).await;
+                return Some(new.id());
+            }
+        }
+        None
+    }
+
+    /// A swap that took part of one of our orders is over. If it ended without a trade (nothing was ever locked, or
+    /// the coins were refunded) the amount it took goes back on offer: into the order that came from the original
+    /// one, or into a new order if that is gone, as long as the original has not expired.
+    pub(crate) async fn release_fill(self: &Arc<Self>, swap_id: &[u8; 32], restore: bool) {
+        let key = fill_key(swap_id);
+        let Ok(Some(rec)) = self.store.get_meta(&key) else { return };
+        if rec.is_empty() {
+            return;
+        }
+        let _ = self.store.set_meta(&key, &[]);
+        if !restore || rec.len() < 8 {
+            return;
+        }
+        let taken = u64::from_le_bytes(rec[..8].try_into().unwrap_or([0; 8]));
+        let Ok(original) = SignedOrder::from_bytes(&rec[8..]) else { return };
+        let body = &original.body;
+        if taken == 0 {
+            return;
+        }
+        // the live order that descends from it: same pair, side and price (an "until cancelled" one counts even while paused)
+        let successor = {
+            let own = lock(&self.orders.own);
+            own.values().find(|o| o.order.body.pair == body.pair && o.order.body.side == body.side && o.order.body.price_num == body.price_num && o.order.body.price_den == body.price_den && (o.order.body.expires_at > unix_now() || o.renew)).cloned()
+        };
+        // an order that has run out is not put back, unless it is an "until cancelled" one that is still being kept alive
+        if body.expires_at <= unix_now() && !successor.as_ref().is_some_and(|s| s.renew) {
+            return;
+        }
+        match successor {
+            Some(s) => {
+                lock(&self.orders.own).remove(&s.order.id());
+                self.publish_cancel(&s.order.body.pair, s.order.id()).await;
+                self.reissue(s.order.body.clone(), s.remaining.saturating_add(taken), s.renew, None).await;
+            }
+            None => {
+                let mut b = body.clone();
+                b.min_base_amount = b.min_base_amount.min(taken);
+                self.reissue(b, taken, false, None).await;
+            }
+        }
+        tracing::info!("swap {}: ended without a trade, so {taken} units are on offer again", hex::encode(&swap_id[..4]));
+        let _ = self.save_own();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Node, NodeSettings};
+    use dex_net::NetConfig;
+    use dex_store::Store;
+    use dex_types::Network;
+    use dex_wallet::{KdfParams, Keystore};
+
+    fn node() -> (Arc<Node>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("dexd.redb")).unwrap());
+        let keystore = Keystore::new(dir.path().join("wallet.dexw"), KdfParams::insecure_for_tests());
+        let node = Node::new(NodeSettings { data_dir: dir.path().into(), rpc_listen: "127.0.0.1:0".into(), network: Network::Regtest }, keystore, store);
+        let mut net = NetConfig::new(Network::Regtest, vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()], dir.path().join("p2p.key"));
+        net.target_peers = 0;
+        node.start_p2p(net).unwrap();
+        (node, dir)
+    }
+
+    fn order(node: &Arc<Node>, base: u64, nonce: u64, lifetime: u64) -> SignedOrder {
+        let now = unix_now();
+        let body = OrderBody { maker: vec![], pair: "LTC-RDD".into(), side: Side::Sell, base_amount: base, min_base_amount: 1, price_num: 5, price_den: 1, created_at: now, expires_at: now + lifetime, nonce };
+        SignedOrder::sign(node.p2p().unwrap().identity(), body).unwrap()
+    }
+
+    fn remaining(node: &Arc<Node>) -> Vec<u64> {
+        let mut v: Vec<u64> = lock(&node.orders.own).values().map(|o| o.remaining).collect();
+        v.sort();
+        v
+    }
+
+    fn record_fill(node: &Arc<Node>, swap: [u8; 32], taken: u64, original: &SignedOrder) {
+        let mut rec = taken.to_le_bytes().to_vec();
+        rec.extend_from_slice(&original.to_bytes());
+        node.store.set_meta(&fill_key(&swap), &rec).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn taking_an_offer_is_refused_before_the_maker_is_called_while_the_wallet_is_being_read() {
+        use std::collections::HashMap;
+        let (node, _dir) = node();
+        node.start_chains(&[CoinId::Ltc, CoinId::Rdd], &HashMap::from([(CoinId::Ltc, vec![([127, 0, 0, 1], 9).into()]), (CoinId::Rdd, vec![([127, 0, 0, 1], 9).into()])]));
+        node.wallet_restore("a-test-password".into(), "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about".into()).await.unwrap();
+        // an order from somebody else (not in `own`): a sell of LTC for RDD, so the taker would give RDD
+        let o = order(&node, 100_000_000, 1, 3600);
+        let id = o.id();
+        lock(&node.orders.book).insert(o, unix_now()).unwrap();
+        let e = node.swaps_take(hex::encode(id), "1".into()).await.unwrap_err();
+        assert_eq!(e.code, ErrorCode::WalletScanning, "{}", e.message);
+        assert!(e.message.contains("RDD"), "it must be the coin the taker gives: {}", e.message);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn outside_prices_fill_in_only_when_nobody_else_has_offered() {
+        use dex_prices::{Quote, SCALE, Snapshot};
+        let (node, _dir) = node();
+        // nothing switched on: no suggestion at all
+        let v = node.book_get("LTC-RDD".into(), None).unwrap();
+        assert!(v.suggested_price.is_none() && v.suggested_source.is_none());
+        // prices from the outside services: 40 dollars per LTC, 2 per RDD, so 20 RDD for each LTC
+        let q = |u: u128| vec![Quote { source: "CoinGecko", usd: u * SCALE }, Quote { source: "CoinPaprika", usd: u * SCALE }];
+        *node.prices.lock().unwrap() = Some(Snapshot { fetched_at: unix_now(), quotes: [("LTC".to_string(), q(40)), ("RDD".to_string(), q(2))].into() });
+        let v = node.book_get("LTC-RDD".into(), None).unwrap();
+        assert_eq!(v.suggested_price.as_deref(), Some("20.00000000"));
+        assert_eq!(v.suggested_source.as_deref(), Some("outside"));
+        assert!(v.suggested_basis.unwrap().contains("not from other dexd users"));
+        // your own offer does not count as someone else's: still the outside price
+        lock(&node.orders.book).insert(order(&node, 100_000_000, 1, 3600), unix_now()).unwrap();
+        assert_eq!(node.book_get("LTC-RDD".into(), None).unwrap().suggested_source.as_deref(), Some("outside"));
+        // an old snapshot is not used
+        node.prices.lock().unwrap().as_mut().unwrap().fetched_at = unix_now() - 3600;
+        assert!(node.book_get("LTC-RDD".into(), None).unwrap().suggested_price.is_none());
+    }
+
+    /// An order that passes the coin checks (the smallest part is above both coins' dust limits).
+    fn real_order(node: &Arc<Node>, nonce: u64) -> SignedOrder {
+        let now = unix_now();
+        let body = OrderBody { maker: vec![], pair: "LTC-RDD".into(), side: Side::Sell, base_amount: 100_000_000, min_base_amount: 100_000, price_num: 5, price_den: 1, created_at: now, expires_at: now + 600, nonce };
+        SignedOrder::sign(node.p2p().unwrap().identity(), body).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn other_peoples_orders_survive_a_restart_marked_until_a_peer_confirms_them() {
+        let ((other, _dir2), (node, _dir)) = (node(), node());
+        let theirs = real_order(&other, 7);
+        let mine = real_order(&node, 8);
+        put_own(&node, &mine, false);
+        let now = unix_now();
+        lock(&node.orders.book).insert(theirs.clone(), now).unwrap();
+        lock(&node.orders.book).insert(mine.clone(), now).unwrap();
+        let mut last = Vec::new();
+        node.save_book(&mut last);
+        assert!(!last.is_empty());
+        // the restart: the book starts empty, then is loaded from what was saved
+        *lock(&node.orders.book) = OrderBook::default();
+        node.load_book();
+        let v = node.book_get("LTC-RDD".into(), None).unwrap();
+        let ids: Vec<&str> = v.asks.iter().map(|o| o.order_id.as_str()).collect();
+        assert_eq!(ids, vec![hex::encode(theirs.id())], "only the other person's order comes back (yours load from their own record)");
+        assert!(v.asks[0].unconfirmed, "it is marked until a peer sends it again");
+        assert!(lock(&node.orders.book).is_restored(&theirs.id()));
+        // a peer sends it: the mark goes
+        assert_eq!(node.ingest_order(&theirs.to_bytes(), None, None), Verdict::Accept);
+        assert!(!node.book_get("LTC-RDD".into(), None).unwrap().asks[0].unconfirmed);
+        // saving again with nothing new writes nothing
+        let before = last.clone();
+        node.save_book(&mut last);
+        assert_eq!(last, before);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_saved_order_that_has_run_out_or_was_cancelled_does_not_come_back() {
+        let ((other, _dir2), (node, _dir)) = (node(), node());
+        let live = real_order(&other, 1);
+        let gone = real_order(&other, 2);
+        let now = unix_now();
+        {
+            let mut b = lock(&node.orders.book);
+            b.insert(live.clone(), now).unwrap();
+            b.insert(gone.clone(), now).unwrap();
+            let c = dex_net::order::Cancel::sign(other.p2p().unwrap().identity(), gone.id()).unwrap();
+            b.cancel(&c, now).unwrap();
+        }
+        let mut last = Vec::new();
+        node.save_book(&mut last);
+        *lock(&node.orders.book) = OrderBook::default();
+        node.load_book();
+        let v = node.book_get("LTC-RDD".into(), None).unwrap();
+        assert_eq!(v.asks.len(), 1);
+        assert_eq!(v.asks[0].order_id, hex::encode(live.id()));
+        // the cancellation is remembered too: a late copy of the cancelled order is refused
+        assert!(lock(&node.orders.book).insert(gone, now).is_err());
+        // garbage in the saved record is ignored
+        node.store.set_meta(BOOK_KEY, b"not cbor").unwrap();
+        *lock(&node.orders.book) = OrderBook::default();
+        node.load_book();
+        assert!(node.book_get("LTC-RDD".into(), None).unwrap().asks.is_empty());
+    }
+
+    fn put_own(node: &Arc<Node>, o: &SignedOrder, renew: bool) {
+        lock(&node.orders.own).insert(o.id(), Own { order: o.clone(), remaining: 10, renew });
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn orders_until_cancelled_are_kept_when_they_run_out_and_other_orders_are_dropped() {
+        let (node, _dir) = node();
+        let (keep, drop) = (order(&node, 100, 1, 3600), order(&node, 100, 2, 3600));
+        put_own(&node, &keep, true);
+        put_own(&node, &drop, false);
+        node.orders_maintain().await; // nothing has run out yet
+        assert_eq!(lock(&node.orders.own).len(), 2);
+        // wind both orders back to after their end time
+        for (id, o) in lock(&node.orders.own).iter_mut() {
+            o.order.body.expires_at = unix_now() - 5;
+            let _ = id;
+        }
+        node.orders_maintain().await;
+        let own = lock(&node.orders.own);
+        assert_eq!(own.len(), 1, "the order with an end time is dropped");
+        let kept = own.values().next().unwrap();
+        assert!(kept.renew, "the one that stays until cancelled is kept (hidden, waiting for the wallet)");
+        let info = info_of(&kept.order, true, Some(kept.remaining)).unwrap();
+        assert!(!info.live, "it is not visible to others while it has run out");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_locked_wallet_does_not_renew() {
+        let (node, _dir) = node();
+        let o = order(&node, 100, 1, 200); // less than RENEW_WITHIN left
+        put_own(&node, &o, true);
+        node.renew_due(unix_now()).await;
+        let own = lock(&node.orders.own);
+        assert!(own.contains_key(&o.id()), "no wallet is unlocked, so the order is left alone");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn signing_again_gives_a_new_end_time_and_keeps_the_until_cancelled_flag() {
+        let (node, _dir) = node();
+        let o = order(&node, 100, 1, 600);
+        node.reissue(o.body.clone(), 7, true, Some(DEFAULT_LIFETIME)).await;
+        let own = lock(&node.orders.own);
+        let n = own.values().next().unwrap();
+        assert!(n.renew && n.remaining == 7);
+        assert!(n.order.body.expires_at >= unix_now() + DEFAULT_LIFETIME - 5, "a fresh ten minutes ahead");
+        assert_ne!(n.order.id(), o.id());
+        assert_eq!(n.order.body.price_num, o.body.price_num);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn saved_orders_load_in_the_old_two_column_format_and_the_new_one() {
+        let (node, _dir) = node();
+        let o = order(&node, 100, 1, 3600);
+        // old format: (order bytes, remaining)
+        let mut old = Vec::new();
+        ciborium::into_writer(&vec![(o.to_bytes(), 40u64)], &mut old).unwrap();
+        node.store.set_meta(OWN_ORDERS_KEY, &old).unwrap();
+        node.start_orders().await;
+        {
+            let own = lock(&node.orders.own);
+            let l = own.values().next().expect("the old file still loads");
+            assert!(!l.renew && l.remaining == 40);
+        }
+        // new format keeps the flag
+        lock(&node.orders.own).values_mut().for_each(|o| o.renew = true);
+        node.save_own().unwrap();
+        let (n2, _d2) = (node.store.get_meta(OWN_ORDERS_KEY).unwrap().unwrap(), ());
+        let rows: Vec<(Vec<u8>, u64, bool)> = ciborium::from_reader(&n2[..]).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_take_of_the_old_id_finds_the_renewed_order_for_a_short_while() {
+        let (node, _dir) = node();
+        let o = order(&node, 100, 1, 200);
+        let new_id = node.reissue(o.body.clone(), 100, true, Some(DEFAULT_LIFETIME)).await.unwrap();
+        // nothing recorded yet: the old id means itself
+        assert_eq!(node.current_order_id(o.id()), o.id());
+        lock(&node.orders.replaced).insert(o.id(), (new_id, std::time::Instant::now()));
+        assert_eq!(node.current_order_id(o.id()), new_id);
+        // too late: the grace is over
+        lock(&node.orders.replaced).insert(o.id(), (new_id, std::time::Instant::now() - REPLACED_GRACE - Duration::from_secs(1)));
+        assert_eq!(node.current_order_id(o.id()), o.id());
+        // and an order that is gone is not pointed at
+        lock(&node.orders.replaced).insert(o.id(), (new_id, std::time::Instant::now()));
+        lock(&node.orders.own).remove(&new_id);
+        assert_eq!(node.current_order_id(o.id()), o.id());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_offers_are_made_while_the_clock_is_badly_wrong() {
+        use std::collections::HashMap;
+        let (node, _dir) = node();
+        node.start_chains(&[CoinId::Ltc, CoinId::Rdd], &HashMap::from([(CoinId::Ltc, vec![([127, 0, 0, 1], 9).into()]), (CoinId::Rdd, vec![([127, 0, 0, 1], 9).into()])]));
+        node.wallet_restore("a-test-password".into(), "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about".into()).await.unwrap();
+        let create = || node.orders_create("LTC-RDD".into(), "sell".into(), "1".into(), "5".into(), None, None);
+        for off in [600, -600, 240, -240] {
+            node.inject_clock_offset(Some(off));
+            let e = create().await.unwrap_err();
+            assert_eq!(e.code, ErrorCode::ClockWrong, "{off}: {}", e.message);
+            assert!(e.message.contains("clock"), "{}", e.message);
+        }
+        // a clock that is only a little out, or an unknown one, does not stop it at this check (it fails later for want of coins)
+        for off in [Some(239), Some(-239), Some(30), None] {
+            node.inject_clock_offset(off);
+            assert_ne!(create().await.unwrap_err().code, ErrorCode::ClockWrong, "{off:?}");
+        }
+        // the owner is told in node.info once it is a minute or more out
+        node.inject_clock_offset(Some(-7200));
+        let info = node.info();
+        assert_eq!(info.clock_offset_secs, Some(-7200));
+        assert!(info.clock_warning.unwrap().contains("about 2 hours ahead"));
+        node.inject_clock_offset(Some(10));
+        assert!(node.info().clock_warning.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_ended_swap_gives_its_amount_back_to_the_order() {
+        let (node, _dir) = node();
+        let original = order(&node, 10, 1, 3600);
+        // the order was taken 4 of 10 by swap 1: what is left (6) was announced under a new id
+        let left = order(&node, 6, 2, 3600);
+        lock(&node.orders.own).insert(left.id(), Own { order: left, remaining: 6, renew: false });
+        record_fill(&node, [1; 32], 4, &original);
+        node.release_fill(&[1; 32], true).await;
+        assert_eq!(remaining(&node), vec![10], "the 4 units are back in the live order");
+        // asking again changes nothing: the record is used up
+        node.release_fill(&[1; 32], true).await;
+        assert_eq!(remaining(&node), vec![10]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_swap_that_traded_or_an_expired_order_gives_nothing_back() {
+        let (node, _dir) = node();
+        let original = order(&node, 10, 1, 3600);
+        record_fill(&node, [1; 32], 4, &original);
+        node.release_fill(&[1; 32], false).await;
+        assert!(remaining(&node).is_empty(), "a completed swap restores nothing");
+        // an order that has run out is not revived
+        let mut old = order(&node, 10, 3, 3600);
+        old.body.expires_at = unix_now() - 1;
+        record_fill(&node, [2; 32], 4, &old);
+        node.release_fill(&[2; 32], true).await;
+        assert!(remaining(&node).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn when_the_order_is_gone_a_new_one_is_made_for_the_amount() {
+        let (node, _dir) = node();
+        let original = order(&node, 10, 1, 3600);
+        // the whole order was taken (nothing left), then the swap fell through
+        record_fill(&node, [3; 32], 10, &original);
+        node.release_fill(&[3; 32], true).await;
+        assert_eq!(remaining(&node), vec![10]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn subscribers_hear_about_book_and_own_order_changes_once() {
+        let (node, _dir) = node();
+        let mut rx = node.book_pushes();
+        let (mut last, mut last_own) = (HashMap::new(), String::new());
+        // nothing yet: the empty start is remembered, not announced as news (own orders do get their first, empty, list)
+        node.push_book_changes(&mut last, &mut last_own);
+        let first = rx.try_recv().unwrap();
+        assert_eq!((first.kind.as_str(), first.own.map(|o| o.len())), ("own", Some(0)));
+        assert!(rx.try_recv().is_err());
+        // an order appears in the book and among ours
+        let o = order(&node, 10, 1, 3600);
+        lock(&node.orders.book).insert(o.clone(), unix_now()).unwrap();
+        lock(&node.orders.own).insert(o.id(), Own { order: o.clone(), remaining: 10, renew: false });
+        node.push_book_changes(&mut last, &mut last_own);
+        let (a, b) = (rx.try_recv().unwrap(), rx.try_recv().unwrap());
+        let (book, own) = if a.kind == "book" { (a, b) } else { (b, a) };
+        assert_eq!(book.pair.as_deref(), Some("LTC-RDD"));
+        assert_eq!(book.book.unwrap().asks.len(), 1);
+        assert_eq!(own.own.unwrap().len(), 1);
+        // asking again with nothing changed says nothing
+        node.push_book_changes(&mut last, &mut last_own);
+        assert!(rx.try_recv().is_err());
+        // the order goes away: the pair is announced empty, so a screen can clear it
+        lock(&node.orders.book).remove(&o.id());
+        lock(&node.orders.own).remove(&o.id());
+        node.push_book_changes(&mut last, &mut last_own);
+        let (a, b) = (rx.try_recv().unwrap(), rx.try_recv().unwrap());
+        let book = if a.kind == "book" { a } else { b };
+        assert!(book.book.unwrap().asks.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod suggestion_tests {
+    use super::suggest_price;
+
+    #[test]
+    fn halfway_between_the_best_two_prices_or_the_one_that_exists() {
+        assert_eq!(suggest_price(Some(300_000_000), Some(100_000_000)).unwrap().0, 200_000_000);
+        assert_eq!(suggest_price(Some(1), Some(2)).unwrap().0, 1, "cut, not rounded up");
+        assert_eq!(suggest_price(Some(250_000_000), None).unwrap().0, 250_000_000);
+        assert_eq!(suggest_price(None, Some(70_000_000)).unwrap().0, 70_000_000);
+    }
+
+    #[test]
+    fn no_offers_or_a_zero_price_gives_no_suggestion() {
+        assert!(suggest_price(None, None).is_none());
+        assert!(suggest_price(Some(0), None).is_none());
+        assert!(suggest_price(Some(0), Some(1)).is_none());
+    }
+}

@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>dexd</title>
+<link rel="icon" href="/ui/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/ui/style.css">
+</head>
+<body>
+<a class="skip" href="#app">Skip to the content</a>
+<header class="top">
+  <div class="brand"><span class="logo" aria-hidden="true"></span> dexd <span id="ver" class="ver"></span> <span id="net" class="badge" hidden></span></div>
+  <nav id="nav" aria-label="Main" hidden>
+    <a href="#/swap" data-route="swap">Swap</a>
+    <a href="#/offers" data-route="offers">Offers</a>
+    <a href="#/wallet" data-route="wallet">Wallet</a>
+    <a href="#/history" data-route="history">History</a>
+    <a href="#/settings" data-route="settings">Settings</a>
+  </nav>
+  <div id="lockstate" class="lockstate" hidden></div>
+</header>
+<main id="app" tabindex="-1"><p class="muted">Loading…</p></main>
+<div id="live" class="sr-only" role="status" aria-live="polite"></div>
+<noscript><p class="notice">This page needs JavaScript. Everything here is also available from the command line: <code>dex-cli</code>.</p></noscript>
+<script src="/ui/app.js" type="module"></script>
+</body>
+</html>

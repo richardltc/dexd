@@ -1,0 +1,72 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "bins/*"]
+
+[workspace.package]
+version = "0.1.24"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/richardltc/dexd"
+
+[workspace.dependencies]
+dex-types = { path = "crates/dex-types" }
+dex-wallet = { path = "crates/dex-wallet" }
+dex-store = { path = "crates/dex-store" }
+dex-rpc = { path = "crates/dex-rpc", default-features = false }
+dex-node = { path = "crates/dex-node" }
+dex-net = { path = "crates/dex-net" }
+dex-spv = { path = "crates/dex-spv" }
+dex-swap = { path = "crates/dex-swap" }
+dex-testnodes = { path = "crates/dex-testnodes" }
+dex-chain = { path = "crates/dex-chain" }
+dex-prices = { path = "crates/dex-prices" }
+
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+ciborium = { version = "0.2.2", default-features = false }
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "macros", "signal", "time", "sync", "net", "io-util"] }
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["std", "fmt", "env-filter", "ansi"] }
+toml = { version = "1.2.3", default-features = false, features = ["parse", "display", "serde", "std"] }
+clap = { version = "4.6.10", default-features = false, features = ["std", "help", "usage", "error-context", "derive"] }
+zeroize = { version = "1.9.2", features = ["derive"] }
+getrandom = "0.4.4"
+hex = "0.4.3"
+unicode-normalization = "0.1.26"
+bip39 = { version = "3.0.0", default-features = false, features = ["std", "zeroize"] }
+bitcoin = { version = "0.32.102", default-features = false, features = ["std"] }
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "zeroize"] }
+redb = "5.0.1"
+jsonrpsee = { version = "0.26.2", default-features = false, features = ["server", "macros"] }
+tower = { version = "0.5", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+time = { version = "0.3", default-features = false }
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
+qrcode = { version = "0.14", default-features = false }
+bytes = "1"
+http-body = "1"
+http-body-util = "0.1"
+rpassword = "7.5.5"
+tempfile = "3"
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Crypto is slow unoptimised (argon2 takes seconds); optimise it even in debug builds.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package.chacha20]
+opt-level = 3
+[profile.dev.package.secp256k1-sys]
+opt-level = 3

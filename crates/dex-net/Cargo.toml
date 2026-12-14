@@ -1,0 +1,21 @@
+[package]
+name = "dex-net"
+description = "dexd's peer network: encrypted connections between dexd instances that carry swap messages (and, later, the order book)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dex-types.workspace = true
+serde.workspace = true
+ciborium.workspace = true
+bitcoin.workspace = true
+libp2p = { version = "0.57.1", default-features = false, features = ["tokio", "tcp", "noise", "yamux", "request-response", "identify", "ping", "macros", "ed25519", "gossipsub", "mdns", "kad", "autonat", "relay", "dcutr", "upnp"] }
+futures = { version = "0.3", default-features = false, features = ["std"] }
+tokio.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

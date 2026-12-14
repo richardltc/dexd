@@ -1,0 +1,10 @@
+[package]
+name = "dex-types"
+description = "Shared types for dexd: error codes and RPC data."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true

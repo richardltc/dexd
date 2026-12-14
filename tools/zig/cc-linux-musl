@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# C compiler and linker for x86_64-unknown-linux-musl, using zig. Drops the flags zig does not understand.
+args=()
+for a in "$@"; do
+  case "$a" in
+    --target=*) ;;
+    # zig brings its own musl start files; rustc's bundled copies would define _start twice
+    */self-contained/*crt*.o|-nostartfiles) ;;
+    *) args+=("$a") ;;
+  esac
+done
+exec zig cc -target x86_64-linux-musl "${args[@]}"

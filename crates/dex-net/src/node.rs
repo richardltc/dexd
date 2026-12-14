@@ -1,0 +1,1344 @@
+//! The swarm task: owns the libp2p swarm and answers commands from the rest of dexd.
+
+use crate::codec::SwapCodec;
+use crate::{NetError, protocol};
+use dex_types::Network;
+use futures::StreamExt;
+use libp2p::core::ConnectedPoint;
+use libp2p::kad::{self, store::MemoryStore};
+use libp2p::gossipsub::{self, IdentTopic, MessageAcceptance, MessageId};
+use libp2p::multiaddr::Protocol;
+use libp2p::request_response::{self, OutboundRequestId, ProtocolSupport, ResponseChannel};
+use crate::reputation::Reputation;
+use libp2p::swarm::{ConnectionId, SwarmEvent, dial_opts::DialOpts};
+use libp2p::swarm::behaviour::toggle::Toggle;
+use libp2p::autonat::v1 as autonat;
+use libp2p::{Multiaddr, PeerId, Swarm, SwarmBuilder, connection_limits, dcutr, identify, mdns, noise, ping, relay, tcp, upnp, yamux};
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
+use std::path::PathBuf;
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot};
+
+pub struct NetConfig {
+    pub network: Network,
+    /// Where to listen, e.g. `/ip4/0.0.0.0/tcp/7651`. Port 0 picks a free port.
+    pub listen: Vec<Multiaddr>,
+    pub key_path: PathBuf,
+    /// Peers to try first (full addresses ending in `/p2p/<peer id>`), for example from the config file.
+    pub bootstrap: Vec<Multiaddr>,
+    /// Where remembered peers are kept between runs (one address per line). `None` keeps them in memory only.
+    pub peers_path: Option<PathBuf>,
+    /// Find dexd instances on the local network.
+    pub mdns: bool,
+    /// How many connections to keep up by dialling remembered peers.
+    pub target_peers: usize,
+    /// Tell the DHT about the peers we meet (which makes it connect to them). Tests that need an exact topology turn it off.
+    pub dht: bool,
+    /// Open the listening port on the home router automatically (UPnP).
+    pub upnp: bool,
+    /// Let other peers use this one to reach peers behind NAT (only useful when this one is reachable).
+    pub relay_server: bool,
+    /// Addresses this dexd is known to be reachable at (for example a port you forwarded by hand), ending in no peer id.
+    pub external_addrs: Vec<Multiaddr>,
+    /// Where bans are kept between runs. `None` keeps them in memory only.
+    pub bans_path: Option<PathBuf>,
+    /// Most connections other peers may open to us at once.
+    pub max_inbound: usize,
+    /// Most connections of any kind (also counts the ones we open). Leave room above `max_inbound` so dexd can
+    /// always reach the peer it swaps with.
+    pub max_connections: usize,
+}
+
+impl NetConfig {
+    pub fn new(network: Network, listen: Vec<Multiaddr>, key_path: PathBuf) -> NetConfig {
+        NetConfig { network, listen, key_path, bootstrap: vec![], peers_path: None, mdns: false, target_peers: 8, dht: true, upnp: false, relay_server: true, external_addrs: vec![], bans_path: None, max_inbound: DEFAULT_MAX_INBOUND, max_connections: DEFAULT_MAX_CONNECTIONS }
+    }
+}
+
+pub const DEFAULT_MAX_INBOUND: usize = 128;
+pub const DEFAULT_MAX_CONNECTIONS: usize = 160;
+
+/// Most addresses remembered.
+const MAX_KNOWN: usize = 1000;
+/// Most addresses shared in one peer-exchange answer.
+const PEX_SHARE: usize = 20;
+const MAINTAIN_EVERY: Duration = Duration::from_secs(3);
+
+/// A message from a peer, already acknowledged to it.
+#[derive(Debug)]
+pub struct Incoming {
+    pub peer: PeerId,
+    pub data: Vec<u8>,
+}
+
+/// A request on the order-book protocol. The node answers through `reply` (an empty answer is an acknowledgement).
+#[derive(Debug)]
+pub struct BookRequest {
+    pub peer: PeerId,
+    pub data: Vec<u8>,
+    pub reply: oneshot::Sender<Vec<u8>>,
+}
+
+/// What the node decides about a gossiped message. Only accepted messages are passed on to other peers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Accept,
+    /// Not valid: dropped, and the sender is marked down.
+    Reject,
+    /// Not valid for us but not the sender's fault (for example already known): dropped quietly.
+    Ignore,
+}
+
+/// A message received on a gossip topic, held back until the node gives a verdict.
+#[derive(Debug)]
+pub struct GossipIn {
+    /// The peer that sent it to us (not necessarily its author).
+    pub from: PeerId,
+    pub topic: String,
+    pub data: Vec<u8>,
+    pub verdict: oneshot::Sender<Verdict>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PeerEvent {
+    Connected(PeerId),
+    Disconnected(PeerId),
+}
+
+#[derive(Clone, Debug)]
+pub struct PeerInfo {
+    pub peer_id: PeerId,
+    pub address: Multiaddr,
+    /// True when we dialled it.
+    pub outbound: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct NetInfo {
+    pub peer_id: PeerId,
+    pub listen_addrs: Vec<Multiaddr>,
+    pub peers: Vec<PeerInfo>,
+    /// Addresses remembered for later connections.
+    pub known: Vec<Multiaddr>,
+    /// `unknown`, `public` or `private`: whether other peers can connect to us directly.
+    pub nat: String,
+    /// Addresses others can reach us at that were confirmed or mapped (not just listened on).
+    pub external_addrs: Vec<Multiaddr>,
+    /// Peers that relay for us.
+    pub relays: Vec<PeerId>,
+    /// Banned peers and the seconds left.
+    pub bans: Vec<(PeerId, u64)>,
+}
+
+/// The derive macro's generated code trips an `unreachable_code` warning because of libp2p's own `Infallible` types,
+/// so the struct lives in a module that allows it.
+#[allow(unreachable_code)]
+mod behaviour {
+    use super::{MemoryStore, SwapCodec, autonat, connection_limits, dcutr, gossipsub, identify, kad, mdns, ping, relay, request_response, upnp};
+    use libp2p::swarm::NetworkBehaviour;
+
+    #[derive(NetworkBehaviour)]
+    pub struct Behaviour {
+        pub limits: connection_limits::Behaviour,
+        pub swap: request_response::Behaviour<SwapCodec>,
+        pub book: request_response::Behaviour<SwapCodec>,
+        pub pex: request_response::Behaviour<SwapCodec>,
+        pub mdns: super::Toggle<mdns::tokio::Behaviour>,
+        pub kad: super::Toggle<kad::Behaviour<MemoryStore>>,
+        pub autonat: autonat::Behaviour,
+        pub relay: super::Toggle<relay::Behaviour>,
+        pub relay_client: relay::client::Behaviour,
+        pub dcutr: dcutr::Behaviour,
+        pub upnp: super::Toggle<upnp::tokio::Behaviour>,
+        pub gossip: gossipsub::Behaviour,
+        pub identify: identify::Behaviour,
+        pub ping: ping::Behaviour,
+    }
+}
+use behaviour::{Behaviour, BehaviourEvent};
+
+type Reply<T> = oneshot::Sender<Result<T, NetError>>;
+
+enum Cmd {
+    Dial { addr: Multiaddr, reply: Reply<PeerId> },
+    Send { peer: PeerId, data: Vec<u8>, reply: Reply<()> },
+    BookRequest { peer: PeerId, data: Vec<u8>, reply: Reply<Vec<u8>> },
+    Subscribe { topic: String, reply: Reply<()> },
+    Unsubscribe { topic: String },
+    Publish { topic: String, data: Vec<u8>, reply: Reply<()> },
+    Info { reply: oneshot::Sender<NetInfo> },
+    Remember { addr: Multiaddr },
+    DialPeer { peer: PeerId, reply: Reply<()> },
+    AddExternal { addr: Multiaddr },
+    Protect { peers: HashSet<PeerId> },
+    Penalize { peer: PeerId, points: i32 },
+    Ban { peer: PeerId, secs: u64 },
+    Unban { peer: PeerId, reply: oneshot::Sender<bool> },
+    ReserveRelay { addr: Multiaddr, reply: Reply<()> },
+    Provide { key: Vec<u8> },
+    FindProviders { key: Vec<u8>, reply: Reply<Vec<PeerId>> },
+}
+
+/// Results the swarm task is told about by helper tasks.
+enum Internal {
+    BookReply { channel: ResponseChannel<Vec<u8>>, data: Vec<u8> },
+    Verdict { id: MessageId, from: PeerId, verdict: Verdict },
+}
+
+/// The channels the node reads from. Each can be taken once.
+pub struct Channels {
+    pub swap: mpsc::Receiver<Incoming>,
+    pub book: mpsc::Receiver<BookRequest>,
+    pub gossip: mpsc::Receiver<GossipIn>,
+    pub peers: mpsc::Receiver<PeerEvent>,
+}
+
+/// A handle to the running peer network. Cheap to share.
+pub struct P2p {
+    cmd: mpsc::Sender<Cmd>,
+    peer_id: PeerId,
+    identity: libp2p::identity::Keypair,
+    channels: std::sync::Mutex<Option<Channels>>,
+}
+
+const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+
+impl P2p {
+    /// Starts listening and the background task. Call inside the Tokio runtime.
+    pub fn start(cfg: NetConfig) -> Result<P2p, NetError> {
+        let key = crate::load_or_create_key(&cfg.key_path)?;
+        let (swap_proto, book_proto, pex_proto, id_proto) = (protocol(cfg.network, "swap"), protocol(cfg.network, "book"), protocol(cfg.network, "pex"), protocol(cfg.network, "id"));
+        let kad_proto = protocol(cfg.network, "kad");
+        let use_mdns = cfg.mdns;
+        let use_dht = cfg.dht;
+        let gossip_key = key.clone();
+        let identity = key.clone();
+        let rr_config = || request_response::Config::default().with_request_timeout(SEND_TIMEOUT);
+        let builder = SwarmBuilder::with_existing_identity(key)
+            .with_tokio()
+            .with_tcp(tcp::Config::default(), noise::Config::new, yamux::Config::default)
+            .map_err(|e| NetError::Start(e.to_string()))?
+            .with_relay_client(noise::Config::new, yamux::Config::default)
+            .map_err(|e| NetError::Start(e.to_string()))?;
+        let gossip_cfg = gossipsub::ConfigBuilder::default()
+            .validation_mode(gossipsub::ValidationMode::Strict)
+            // nothing is passed on until the node has checked it
+            .validate_messages()
+            .max_transmit_size(32 * 1024)
+            .heartbeat_interval(Duration::from_secs(1))
+            // the same bytes are the same message, whoever sends them, so they travel the network once
+            .message_id_fn(|m| MessageId::from(crate::order::content_hash(&m.data).to_vec()))
+            .build()
+            .map_err(|e| NetError::Start(format!("gossip settings: {e}")))?;
+        let gossip = gossipsub::Behaviour::new(gossipsub::MessageAuthenticity::Signed(gossip_key), gossip_cfg).map_err(|e| NetError::Start(format!("gossip: {e}")))?;
+        let mut gossip = Some(gossip);
+        let (use_upnp, use_relay) = (cfg.upnp, cfg.relay_server);
+        let only_global = cfg.network != Network::Regtest;
+        let Ok(builder) = builder.with_behaviour(|key, relay_client| Behaviour {
+            limits: connection_limits::Behaviour::new(
+                connection_limits::ConnectionLimits::default()
+                    .with_max_established_incoming(Some(cfg.max_inbound.clamp(1, u32::MAX as usize) as u32))
+                    .with_max_established(Some(cfg.max_connections.clamp(1, u32::MAX as usize) as u32))
+                    .with_max_pending_incoming(Some(32))
+                    .with_max_established_per_peer(Some(3)),
+            ),
+            swap: request_response::Behaviour::with_codec(SwapCodec::swap(), [(swap_proto.clone(), ProtocolSupport::Full)], rr_config()),
+            book: request_response::Behaviour::with_codec(SwapCodec::book(), [(book_proto.clone(), ProtocolSupport::Full)], rr_config()),
+            pex: request_response::Behaviour::with_codec(SwapCodec::book(), [(pex_proto.clone(), ProtocolSupport::Full)], rr_config()),
+            mdns: if use_mdns { mdns::tokio::Behaviour::new(mdns::Config::default(), key.public().to_peer_id()).ok() } else { None }.into(),
+            kad: if !use_dht { None } else {
+                let me = key.public().to_peer_id();
+                let mut kc = kad::Config::new(libp2p::StreamProtocol::try_from_owned(kad_proto.clone()).expect("protocol names start with a slash"));
+                kc.set_query_timeout(Duration::from_secs(10));
+                let mut k = kad::Behaviour::with_config(me, MemoryStore::new(me), kc);
+                // answer lookups from everyone; once NAT detection exists, peers that cannot be reached will stay clients
+                k.set_mode(Some(kad::Mode::Server));
+                Some(k)
+            }
+            .into(),
+            autonat: autonat::Behaviour::new(key.public().to_peer_id(), autonat::Config { only_global_ips: only_global, ..Default::default() }),
+            relay: if use_relay { Some(relay::Behaviour::new(key.public().to_peer_id(), relay::Config::default())) } else { None }.into(),
+            relay_client,
+            dcutr: dcutr::Behaviour::new(key.public().to_peer_id()),
+            upnp: if use_upnp { Some(upnp::tokio::Behaviour::default()) } else { None }.into(),
+            gossip: gossip.take().expect("built once"),
+            identify: identify::Behaviour::new(identify::Config::new(id_proto.clone(), key.public()).with_agent_version(format!("dexd/{}", dex_types::VERSION))),
+            ping: ping::Behaviour::default(),
+        });
+        let mut swarm = builder.with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(120))).build();
+        // The relay server's own automatic on/off follows the node's external addresses, and libp2p-relay 0.22 then
+        // sends its "status changed" message to every connection, relayed ones included, whose handler cannot take it:
+        // the process panics ("entered unreachable code"). So the status is set by hand, see `sync_relay_status`.
+        if let Some(r) = swarm.behaviour_mut().relay.as_mut() {
+            r.set_status(Some(relay::Status::Disable));
+        }
+        for a in &cfg.listen {
+            swarm.listen_on(a.clone()).map_err(|e| NetError::Start(format!("cannot listen on {a}: {e}")))?;
+        }
+        let peer_id = *swarm.local_peer_id();
+        let (cmd_tx, cmd_rx) = mpsc::channel(64);
+        let (swap_tx, swap_rx) = mpsc::channel(256);
+        let (book_tx, book_rx) = mpsc::channel(64);
+        let (gossip_tx, gossip_rx) = mpsc::channel(512);
+        let (peer_tx, peer_rx) = mpsc::channel(64);
+        let out = Out { swap: swap_tx, book: book_tx, gossip: gossip_tx, peers: peer_tx };
+        let mut known = HashMap::new();
+        let allow_local = cfg.network == Network::Regtest;
+        if let Some(path) = &cfg.peers_path {
+            for a in load_peers(path) {
+                add_known(&mut known, a, peer_id, allow_local, true);
+            }
+        }
+        let mut seeds = Vec::new();
+        for a in cfg.bootstrap.iter().cloned() {
+            if peer_of(&a).is_none() {
+                if usable(&a, allow_local) && seeds.len() < 16 {
+                    seeds.push(a);
+                }
+            } else {
+                add_known(&mut known, a, peer_id, allow_local, true);
+            }
+        }
+        let mut swarm = swarm;
+        for a in &cfg.external_addrs {
+            swarm.add_external_address(a.clone());
+        }
+        let disc = Discovery { declared: cfg.external_addrs.clone(), bans_path: cfg.bans_path.clone(), target: cfg.target_peers, peers_path: cfg.peers_path.clone(), allow_local, seeds };
+        tokio::spawn(run(swarm, cmd_rx, out, id_proto, known, disc));
+        Ok(P2p { cmd: cmd_tx, peer_id, identity, channels: std::sync::Mutex::new(Some(Channels { swap: swap_rx, book: book_rx, gossip: gossip_rx, peers: peer_rx })) })
+    }
+
+    pub fn peer_id(&self) -> PeerId {
+        self.peer_id
+    }
+
+    /// The network identity key, used to sign this dexd's orders.
+    pub fn identity(&self) -> &libp2p::identity::Keypair {
+        &self.identity
+    }
+
+    /// The channels of incoming messages. There is only one set: the first caller gets it.
+    pub fn take_channels(&self) -> Option<Channels> {
+        self.channels.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// Connects to a peer given its full address, which must end in `/p2p/<peer id>`.
+    pub async fn dial(&self, addr: Multiaddr) -> Result<PeerId, NetError> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd.send(Cmd::Dial { addr, reply }).await.map_err(|_| NetError::Stopped)?;
+        tokio::time::timeout(SEND_TIMEOUT, rx).await.map_err(|_| NetError::Unreachable("timed out".into()))?.map_err(|_| NetError::Stopped)?
+    }
+
+    /// Sends a swap message and waits until the peer has acknowledged it. Reconnects to a known peer if the connection
+    /// was lost.
+    pub async fn send(&self, peer: PeerId, data: Vec<u8>) -> Result<(), NetError> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd.send(Cmd::Send { peer, data, reply }).await.map_err(|_| NetError::Stopped)?;
+        tokio::time::timeout(SEND_TIMEOUT, rx).await.map_err(|_| NetError::NotDelivered("timed out".into()))?.map_err(|_| NetError::Stopped)?
+    }
+
+    /// An order-book request to a connected peer; returns its answer.
+    pub async fn book_request(&self, peer: PeerId, data: Vec<u8>) -> Result<Vec<u8>, NetError> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd.send(Cmd::BookRequest { peer, data, reply }).await.map_err(|_| NetError::Stopped)?;
+        tokio::time::timeout(SEND_TIMEOUT, rx).await.map_err(|_| NetError::NotDelivered("timed out".into()))?.map_err(|_| NetError::Stopped)?
+    }
+
+    /// Joins a gossip topic (messages on it start arriving through `Channels::gossip`).
+    pub async fn subscribe(&self, topic: &str) -> Result<(), NetError> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd.send(Cmd::Subscribe { topic: topic.to_string(), reply }).await.map_err(|_| NetError::Stopped)?;
+        rx.await.map_err(|_| NetError::Stopped)?
+    }
+
+    pub async fn unsubscribe(&self, topic: &str) {
+        let _ = self.cmd.send(Cmd::Unsubscribe { topic: topic.to_string() }).await;
+    }
+
+    /// Publishes to a topic. Having no other peer on the topic yet is not an error: the message is simply kept by
+    /// nobody, and the caller publishes again later (orders are re-announced every 10 minutes).
+    pub async fn publish(&self, topic: &str, data: Vec<u8>) -> Result<(), NetError> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd.send(Cmd::Publish { topic: topic.to_string(), data, reply }).await.map_err(|_| NetError::Stopped)?;
+        rx.await.map_err(|_| NetError::Stopped)?
+    }
+
+    /// Remembers where a peer can be reached (an address ending in `/p2p/<peer id>`) without connecting, so a later
+    /// `send` can connect by itself. Used when swaps are resumed after a restart.
+    pub async fn remember(&self, addr: Multiaddr) {
+        let _ = self.cmd.send(Cmd::Remember { addr }).await;
+    }
+
+    /// Connects to a peer by id alone, using addresses learned from the network. Fails if none is known or reachable.
+    pub async fn dial_peer(&self, peer: PeerId) -> Result<(), NetError> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd.send(Cmd::DialPeer { peer, reply }).await.map_err(|_| NetError::Stopped)?;
+        tokio::time::timeout(SEND_TIMEOUT, rx).await.map_err(|_| NetError::Unreachable("timed out".into()))?.map_err(|_| NetError::Stopped)?
+    }
+
+    /// Peers that must never be banned automatically (those we have an unfinished swap with: a ban must not get in
+    /// the way of finishing it). Replaces the previous list.
+    pub async fn set_protected(&self, peers: Vec<PeerId>) {
+        let _ = self.cmd.send(Cmd::Protect { peers: peers.into_iter().collect() }).await;
+    }
+
+    /// Counts misbehaviour against a peer. Enough of it gets the peer banned for a while.
+    pub async fn penalize(&self, peer: PeerId, points: i32) {
+        let _ = self.cmd.send(Cmd::Penalize { peer, points }).await;
+    }
+
+    /// Bans a peer for `secs` seconds (at most a day): it is disconnected and refused.
+    pub async fn ban(&self, peer: PeerId, secs: u64) {
+        let _ = self.cmd.send(Cmd::Ban { peer, secs }).await;
+    }
+
+    /// Lifts a ban. Returns whether the peer was banned.
+    pub async fn unban(&self, peer: PeerId) -> bool {
+        let (reply, rx) = oneshot::channel();
+        if self.cmd.send(Cmd::Unban { peer, reply }).await.is_err() {
+            return false;
+        }
+        rx.await.unwrap_or(false)
+    }
+
+    /// Declares an address this dexd is reachable at. A dexd with such an address also relays for peers behind NAT.
+    pub async fn add_external_address(&self, addr: Multiaddr) {
+        let _ = self.cmd.send(Cmd::AddExternal { addr }).await;
+    }
+
+    /// Asks a relay (an address ending in `/p2p/<relay id>`) to carry connections to this peer, so peers that cannot
+    /// reach it directly can still connect. Normally done automatically when AutoNAT finds that we are not reachable.
+    pub async fn reserve_relay(&self, addr: Multiaddr) -> Result<(), NetError> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd.send(Cmd::ReserveRelay { addr, reply }).await.map_err(|_| NetError::Stopped)?;
+        rx.await.map_err(|_| NetError::Stopped)?
+    }
+
+    /// Tells the network that this peer offers `key` (for example a trading pair). Repeat now and then to keep it alive.
+    pub async fn provide(&self, key: &str) {
+        let _ = self.cmd.send(Cmd::Provide { key: key.as_bytes().to_vec() }).await;
+    }
+
+    /// Peers that said they offer `key`.
+    pub async fn find_providers(&self, key: &str) -> Result<Vec<PeerId>, NetError> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd.send(Cmd::FindProviders { key: key.as_bytes().to_vec(), reply }).await.map_err(|_| NetError::Stopped)?;
+        tokio::time::timeout(Duration::from_secs(20), rx).await.map_err(|_| NetError::Unreachable("timed out".into()))?.map_err(|_| NetError::Stopped)?
+    }
+
+    pub async fn info(&self) -> Result<NetInfo, NetError> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd.send(Cmd::Info { reply }).await.map_err(|_| NetError::Stopped)?;
+        rx.await.map_err(|_| NetError::Stopped)
+    }
+}
+
+/// The project's master node (decided 2026-12-10: no DNS seeds at first), with its peer id (its key is
+/// `p2p.key` in its data folder, so the id stays the same across restarts and upgrades): dexd checks who answers.
+const MASTER_NODE: &[&str] = &["/ip4/172.237.100.109/tcp/7651/p2p/12D3KooWCQhL3Mb41r2ezwEgaLh9oPykn2gWzSJ6XUyqgvjSpta7"];
+
+/// Seed addresses that come with the program, as `ip:port` or full addresses. This is the project's master node: it
+/// is only a way in (it introduces other peers and can relay), never needed once a peer has met others. Empty until
+/// its address is known; add it here and nowhere else. Prefer the full form with `/p2p/<peer id>` once it is fixed, so
+/// that dexd also checks who answers.
+pub fn default_seeds(network: Network) -> &'static [&'static str] {
+    match network {
+        Network::Mainnet => MASTER_NODE,
+        Network::Testnet => MASTER_NODE,
+        Network::Regtest => &[],
+    }
+}
+
+/// The address without its `/p2p/<peer id>` part.
+fn strip_peer(addr: &Multiaddr) -> Multiaddr {
+    addr.iter().filter(|p| !matches!(p, Protocol::P2p(_))).collect()
+}
+
+/// Reads an address for the config or the RPC: either a full multiaddress (`/ip4/203.0.113.5/tcp/7651`, with or
+/// without `/p2p/<peer id>`) or just `ip:port` (`203.0.113.5:7651`, `[2001:db8::1]:7651`).
+pub fn parse_address(text: &str) -> Result<Multiaddr, String> {
+    let t = text.trim();
+    if t.starts_with('/') {
+        return t.parse::<Multiaddr>().map_err(|e| format!("{t}: {e}"));
+    }
+    let sock: std::net::SocketAddr = t.parse().map_err(|_| format!("{t}: write an address as 203.0.113.5:7651 or /ip4/203.0.113.5/tcp/7651"))?;
+    let ip = match sock.ip() {
+        std::net::IpAddr::V4(a) => Protocol::Ip4(a),
+        std::net::IpAddr::V6(a) => Protocol::Ip6(a),
+    };
+    Ok(Multiaddr::empty().with(ip).with(Protocol::Tcp(sock.port())))
+}
+
+pub(crate) fn peer_of(addr: &Multiaddr) -> Option<PeerId> {
+    addr.iter().filter_map(|p| if let Protocol::P2p(id) = p { Some(id) } else { None }).last()
+}
+
+struct Out {
+    swap: mpsc::Sender<Incoming>,
+    book: mpsc::Sender<BookRequest>,
+    gossip: mpsc::Sender<GossipIn>,
+    peers: mpsc::Sender<PeerEvent>,
+}
+
+/// A message waiting for a connection, and where to report how it went.
+enum Queued {
+    Swap(Vec<u8>, Reply<()>),
+    Book(Vec<u8>, Reply<Vec<u8>>),
+}
+
+struct State {
+    listen: Vec<Multiaddr>,
+    /// Connected peers.
+    peers: HashMap<PeerId, PeerInfo>,
+    /// Addresses we can dial a peer at (from `dial`).
+    known: HashMap<PeerId, Multiaddr>,
+    dial_waiters: HashMap<PeerId, Vec<Reply<PeerId>>>,
+    /// Dials we started to a peer and that have not ended yet. A failure of one must not be reported to a caller while
+    /// another may still succeed (see `still_dialing`).
+    dialing: HashMap<PeerId, u32>,
+    /// Dials to an address given without a peer id: answered with whoever picks up.
+    anon_dials: HashMap<ConnectionId, Reply<PeerId>>,
+    /// Sends waiting for a connection.
+    send_waiters: HashMap<PeerId, Vec<Queued>>,
+    inflight: HashMap<OutboundRequestId, Reply<()>>,
+    book_inflight: HashMap<OutboundRequestId, Reply<Vec<u8>>>,
+    internal: mpsc::Sender<Internal>,
+    disc: Discovery,
+    /// Failed dials: how many in a row, and when to try again.
+    backoff: HashMap<PeerId, (u32, Instant)>,
+    /// Peers we have asked for addresses on this connection.
+    pex_asked: HashSet<PeerId>,
+    dirty: bool,
+    finding: HashMap<kad::QueryId, (HashSet<PeerId>, Reply<Vec<PeerId>>)>,
+    nat: autonat::NatStatus,
+    external: Vec<Multiaddr>,
+    /// Connected peers that offer relaying.
+    relay_capable: HashSet<PeerId>,
+    /// Relays we asked to carry connections to us.
+    relayed: HashSet<PeerId>,
+    /// Open connections that run through a relay (ours or someone else's).
+    relayed_conns: HashSet<ConnectionId>,
+    /// Peers we are directly connected to only because of hole punching: they are behind a NAT, so never relays.
+    hole_punched: HashSet<PeerId>,
+    /// Whether the relay server part currently advertises itself (see `sync_relay_status`).
+    relay_serving: bool,
+    rep: Reputation,
+    clock: Instant,
+    protected: HashSet<PeerId>,
+    /// The bans as last written to disk (peer and times banned), to see when the file needs rewriting.
+    saved_bans: Vec<(PeerId, u32)>,
+    anon_seeds: Vec<AnonSeed>,
+}
+
+impl State {
+    fn now(&self) -> u64 {
+        self.clock.elapsed().as_secs()
+    }
+}
+
+struct Discovery {
+    /// Addresses the user declared reachable (config or `add_external_address`).
+    declared: Vec<Multiaddr>,
+    bans_path: Option<PathBuf>,
+    target: usize,
+    peers_path: Option<PathBuf>,
+    /// Loopback addresses count only on regtest.
+    allow_local: bool,
+    /// Bootstrap addresses given without a peer id (just an IP and port, as for a seed server). They are dialed
+    /// until they answer; the peer id learned on connecting is then remembered like any other peer's.
+    seeds: Vec<Multiaddr>,
+}
+
+/// A bootstrap address without a peer id, and when to dial it next.
+struct AnonSeed {
+    addr: Multiaddr,
+    fails: u32,
+    next: Instant,
+}
+
+/// Is this address worth remembering or passing on?
+fn usable(addr: &Multiaddr, allow_local: bool) -> bool {
+    match addr.iter().next() {
+        // addresses that only mean something inside one network are useless to others
+        Some(Protocol::Ip4(ip)) => allow_local || !(ip.is_loopback() || ip.is_unspecified() || ip.is_private() || ip.is_link_local()),
+        Some(Protocol::Ip6(ip)) => allow_local || !(ip.is_loopback() || ip.is_unspecified() || (ip.segments()[0] & 0xfe00) == 0xfc00 || (ip.segments()[0] & 0xffc0) == 0xfe80),
+        Some(Protocol::Dns(_) | Protocol::Dns4(_) | Protocol::Dns6(_)) => true,
+        _ => false,
+    }
+}
+
+/// Adds an address ending in `/p2p/<id>`. `replace` lets it overwrite what we had. Returns whether the table changed.
+fn add_known(known: &mut HashMap<PeerId, Multiaddr>, addr: Multiaddr, me: PeerId, allow_local: bool, replace: bool) -> bool {
+    let Some(peer) = peer_of(&addr) else { return false };
+    if peer == me || !usable(&addr, allow_local) || addr.iter().count() > 12 {
+        return false;
+    }
+    if known.len() >= MAX_KNOWN && !known.contains_key(&peer) {
+        return false;
+    }
+    match known.get(&peer) {
+        Some(old) if !replace || *old == addr => false,
+        _ => {
+            known.insert(peer, addr);
+            true
+        }
+    }
+}
+
+fn load_peers(path: &std::path::Path) -> Vec<Multiaddr> {
+    std::fs::read_to_string(path).map(|t| t.lines().filter_map(|l| l.trim().parse().ok()).take(MAX_KNOWN).collect()).unwrap_or_default()
+}
+
+fn save_peers(path: &std::path::Path, known: &HashMap<PeerId, Multiaddr>) {
+    let mut lines: Vec<String> = known.values().map(|a| a.to_string()).collect();
+    lines.sort();
+    let tmp = path.with_extension("tmp");
+    // best effort: losing this file only costs a slower start
+    if std::fs::write(&tmp, lines.join("\n") + "\n").is_ok() && std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Reads saved bans: one `peer_id seconds_left strikes` per line, where the time left was worked out when the
+/// file was written (see `save_bans_if_changed`). Lines that do not parse are skipped.
+fn load_bans(path: &std::path::Path) -> Vec<(PeerId, u64, u32)> {
+    let Ok(text) = std::fs::read_to_string(path) else { return vec![] };
+    let mut lines = text.lines();
+    // first line: when the file was written (Unix seconds), so the time spent offline counts
+    let Some(written) = lines.next().and_then(|l| l.trim().parse::<u64>().ok()) else { return vec![] };
+    let gone = unix_now().saturating_sub(written);
+    lines
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            let peer = f.next()?.parse::<PeerId>().ok()?;
+            let left = f.next()?.parse::<u64>().ok()?.checked_sub(gone).filter(|n| *n > 0)?;
+            let strikes = f.next()?.parse::<u32>().ok()?;
+            Some((peer, left, strikes))
+        })
+        .take(4096)
+        .collect()
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Writes the bans to disk when they have changed since the last write, so that a restart is not a way around a ban.
+fn save_bans_if_changed(st: &mut State) {
+    let Some(path) = st.disc.bans_path.clone() else { return };
+    let now = st.now();
+    let current = st.rep.export(now);
+    let mut key: Vec<(PeerId, u32)> = current.iter().map(|(p, _, n)| (*p, *n)).collect();
+    key.sort();
+    if key == st.saved_bans {
+        return;
+    }
+    let mut text = format!("{}\n", unix_now());
+    for (p, left, n) in &current {
+        text.push_str(&format!("{p} {left} {n}\n"));
+    }
+    let tmp = path.with_extension("tmp");
+    // best effort, like the peer list: if it fails the next change tries again
+    if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+        st.saved_bans = key;
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Tells the DHT where a peer can be reached (does nothing when the DHT is off).
+fn kad_add(swarm: &mut Swarm<Behaviour>, peer: &PeerId, addr: Multiaddr) {
+    if let Some(k) = swarm.behaviour_mut().kad.as_mut() {
+        k.add_address(peer, addr);
+    }
+}
+
+fn with_peer(addr: &Multiaddr, peer: PeerId) -> Multiaddr {
+    if matches!(addr.iter().last(), Some(Protocol::P2p(_))) { addr.clone() } else { addr.clone().with(Protocol::P2p(peer)) }
+}
+
+/// Counts misbehaviour; when it adds up to a ban, cuts the connection and keeps the peer out.
+fn penalize(swarm: &mut Swarm<Behaviour>, st: &mut State, peer: PeerId, points: i32, why: &str) {
+    if st.protected.contains(&peer) {
+        tracing::debug!("p2p: {peer} -{points}: {why} (not counted: swap in progress)");
+        return;
+    }
+    let now = st.now();
+    if let Some(secs) = st.rep.penalize(peer, points, now) {
+        tracing::warn!("p2p: banning {peer} for {secs} s ({why})");
+        enforce_ban(swarm, st, peer);
+    } else {
+        tracing::debug!("p2p: {peer} -{points}: {why}");
+    }
+}
+
+fn enforce_ban(swarm: &mut Swarm<Behaviour>, st: &mut State, peer: PeerId) {
+    swarm.behaviour_mut().gossip.blacklist_peer(&peer);
+    let _ = swarm.disconnect_peer_id(peer);
+    // nothing else will be sent to or accepted from it: fail what was waiting
+    for w in st.dial_waiters.remove(&peer).unwrap_or_default() {
+        let _ = w.send(Err(NetError::Unreachable("this peer is banned".into())));
+    }
+}
+
+fn nat_name(n: &autonat::NatStatus) -> &'static str {
+    match n {
+        autonat::NatStatus::Unknown => "unknown",
+        autonat::NatStatus::Public(_) => "public",
+        autonat::NatStatus::Private => "private",
+    }
+}
+
+/// When we cannot be reached directly, ask up to two connected relays to carry connections to us. The relay client
+/// keeps the reservation alive; our relayed address is then announced to peers through identify.
+/// Offers this node as a relay only while it has an address others can really reach (not just a relay's circuit
+/// address), and only changes that while no connection runs through a relay: libp2p-relay 0.22 notifies every
+/// connection of a status change and panics on a relayed one.
+fn sync_relay_status(swarm: &mut Swarm<Behaviour>, st: &mut State) {
+    let want = st.external.iter().any(|a| !a.iter().any(|p| matches!(p, Protocol::P2pCircuit)));
+    if want == st.relay_serving || !st.relayed_conns.is_empty() {
+        return;
+    }
+    if let Some(r) = swarm.behaviour_mut().relay.as_mut() {
+        r.set_status(Some(if want { relay::Status::Enable } else { relay::Status::Disable }));
+        st.relay_serving = want;
+        tracing::debug!("p2p: relay service {}", if want { "on" } else { "off" });
+    }
+}
+
+fn try_reserve(swarm: &mut Swarm<Behaviour>, st: &mut State) {
+    if st.nat != autonat::NatStatus::Private || st.relayed.len() >= 2 {
+        return;
+    }
+    let candidates: Vec<(PeerId, Multiaddr)> = st
+        .peers
+        .values()
+        .filter(|p| p.outbound && st.relay_capable.contains(&p.peer_id) && !st.relayed.contains(&p.peer_id) && !st.hole_punched.contains(&p.peer_id))
+        .map(|p| (p.peer_id, with_peer(&p.address, p.peer_id)))
+        .collect();
+    for (peer, addr) in candidates.into_iter().take(2 - st.relayed.len()) {
+        match swarm.listen_on(addr.with(Protocol::P2pCircuit)) {
+            Ok(_) => {
+                tracing::info!("p2p: not directly reachable; asking {peer} to relay for us");
+                st.relayed.insert(peer);
+            }
+            Err(e) => tracing::debug!("p2p: cannot use {peer} as relay: {e}"),
+        }
+    }
+}
+
+/// Dials remembered peers until enough are connected, backing off from the ones that fail.
+fn maintain(swarm: &mut Swarm<Behaviour>, st: &mut State) {
+    for p in st.rep.expire(st.now()) {
+        swarm.behaviour_mut().gossip.remove_blacklisted_peer(&p);
+        tracing::info!("p2p: ban on {p} ended");
+    }
+    sync_relay_status(swarm, st);
+    try_reserve(swarm, st);
+    save_bans_if_changed(st);
+    if st.dirty {
+        if let Some(p) = &st.disc.peers_path {
+            save_peers(p, &st.known);
+        }
+        st.dirty = false;
+    }
+    if st.peers.len() >= st.disc.target {
+        return;
+    }
+    let now = Instant::now();
+    // seeds known only by address: dial those that are due (a seed we are connected to is skipped)
+    let connected: Vec<Multiaddr> = st.peers.values().map(|p| strip_peer(&p.address)).collect();
+    for seed in st.anon_seeds.iter_mut() {
+        if seed.next <= now && !connected.contains(&seed.addr) {
+            seed.fails = seed.fails.saturating_add(1);
+            seed.next = now + Duration::from_secs((15u64 << seed.fails.min(6)).min(900));
+            let _ = swarm.dial(seed.addr.clone());
+        }
+    }
+    let me = *swarm.local_peer_id();
+    let mut candidates: Vec<(u32, PeerId)> = st
+        .known
+        .keys()
+        .filter(|p| **p != me && !st.peers.contains_key(p) && !st.rep.is_banned(p, st.now()))
+        .filter(|p| st.backoff.get(p).is_none_or(|(_, next)| *next <= now))
+        .map(|p| (st.backoff.get(p).map_or(0, |b| b.0), *p))
+        .collect();
+    candidates.sort();
+    for (fails, peer) in candidates.into_iter().take((st.disc.target - st.peers.len()).min(3)) {
+        if let Some(addr) = st.known.get(&peer).cloned() {
+            // not tried again until this attempt has had time to finish
+            st.backoff.insert(peer, (fails, now + Duration::from_secs(15)));
+            let _ = dial_counted(swarm, st, addr);
+        }
+    }
+}
+
+async fn run(mut swarm: Swarm<Behaviour>, mut cmd: mpsc::Receiver<Cmd>, out: Out, id_proto: String, known: HashMap<PeerId, Multiaddr>, mut disc: Discovery) {
+    let (internal_tx, mut internal_rx) = mpsc::channel(256);
+    let disc_seeds = std::mem::take(&mut disc.seeds);
+    let declared = disc.declared.clone();
+    let mut st = State {
+        listen: vec![],
+        peers: HashMap::new(),
+        known: HashMap::new(),
+        dial_waiters: HashMap::new(),
+        dialing: HashMap::new(),
+        anon_dials: HashMap::new(),
+        send_waiters: HashMap::new(),
+        inflight: HashMap::new(),
+        book_inflight: HashMap::new(),
+        internal: internal_tx,
+        disc,
+        backoff: HashMap::new(),
+        pex_asked: HashSet::new(),
+        dirty: true,
+        finding: HashMap::new(),
+        nat: autonat::NatStatus::Unknown,
+        external: declared,
+        relay_capable: HashSet::new(),
+        relayed: HashSet::new(),
+        relayed_conns: HashSet::new(),
+        hole_punched: HashSet::new(),
+        relay_serving: false,
+        rep: Reputation::new(),
+        clock: Instant::now(),
+        protected: HashSet::new(),
+        saved_bans: vec![],
+        anon_seeds: disc_seeds.into_iter().map(|addr| AnonSeed { addr, fails: 0, next: Instant::now() }).collect(),
+    };
+    for (peer, addr) in st.known.clone() {
+        kad_add(&mut swarm, &peer, addr);
+    }
+    st.known = known;
+    if let Some(path) = st.disc.bans_path.clone() {
+        let saved = load_bans(&path);
+        st.rep.import(&saved, st.now());
+        for (peer, ..) in &saved {
+            swarm.behaviour_mut().gossip.blacklist_peer(peer);
+        }
+        st.saved_bans = saved.iter().map(|(p, _, n)| (*p, *n)).collect();
+        st.saved_bans.sort();
+        if !saved.is_empty() {
+            tracing::info!("p2p: {} ban(s) restored from the last run", st.rep.bans(st.now()).len());
+        }
+    }
+    let mut tick = tokio::time::interval(MAINTAIN_EVERY);
+    loop {
+        tokio::select! {
+            c = cmd.recv() => match c {
+                None => break,
+                Some(c) => on_command(&mut swarm, &mut st, c),
+            },
+            i = internal_rx.recv() => if let Some(i) = i { on_internal(&mut swarm, &mut st, i) },
+            _ = tick.tick() => maintain(&mut swarm, &mut st),
+            ev = swarm.select_next_some() => on_event(&mut swarm, &mut st, &out, &id_proto, ev),
+        }
+    }
+    save_bans_if_changed(&mut st);
+}
+
+fn on_internal(swarm: &mut Swarm<Behaviour>, st: &mut State, i: Internal) {
+    match i {
+        Internal::BookReply { channel, data } => {
+            let _ = swarm.behaviour_mut().book.send_response(channel, data);
+        }
+        Internal::Verdict { id, from, verdict } => {
+            let acceptance = match verdict {
+                Verdict::Accept => MessageAcceptance::Accept,
+                Verdict::Reject => MessageAcceptance::Reject,
+                Verdict::Ignore => MessageAcceptance::Ignore,
+            };
+            let _ = swarm.behaviour_mut().gossip.report_message_validation_result(&id, &from, acceptance);
+            if verdict == Verdict::Reject {
+                penalize(swarm, st, from, 20, "sent an invalid message");
+            }
+        }
+    }
+}
+
+fn start_send(swarm: &mut Swarm<Behaviour>, st: &mut State, peer: PeerId, q: Queued) {
+    match q {
+        Queued::Swap(data, reply) => {
+            let id = swarm.behaviour_mut().swap.send_request(&peer, data);
+            st.inflight.insert(id, reply);
+        }
+        Queued::Book(data, reply) => {
+            let id = swarm.behaviour_mut().book.send_request(&peer, data);
+            st.book_inflight.insert(id, reply);
+        }
+    }
+}
+
+/// Dials `addr` and counts the dial against its peer (if the address names one).
+fn dial_counted(swarm: &mut Swarm<Behaviour>, st: &mut State, addr: Multiaddr) -> Result<(), libp2p::swarm::DialError> {
+    let peer = peer_of(&addr);
+    swarm.dial(addr)?;
+    if let Some(p) = peer {
+        *st.dialing.entry(p).or_insert(0) += 1;
+    }
+    Ok(())
+}
+
+/// A dial to `peer` has just failed: true if another dial of ours to it is still running. Then the failure is not
+/// reported yet: waiting callers are answered by the dial that is left (success when it connects, the error when the
+/// last one fails). Without this, a relayed dial that loses a race with its sibling (dexd's background dialing, or a
+/// second request) answered "oneshot canceled" although the peer was about to connect.
+fn still_dialing(st: &mut State, peer: &PeerId) -> bool {
+    let n = st.dialing.entry(*peer).or_insert(0);
+    *n = n.saturating_sub(1);
+    *n > 0
+}
+
+fn queue_or_send(swarm: &mut Swarm<Behaviour>, st: &mut State, peer: PeerId, q: Queued) {
+    if st.peers.contains_key(&peer) {
+        start_send(swarm, st, peer, q);
+    } else if let Some(addr) = st.known.get(&peer).cloned() {
+        st.send_waiters.entry(peer).or_default().push(q);
+        let _ = dial_counted(swarm, st, addr);
+    } else {
+        let e = NetError::Unreachable("this peer is not connected and its address is not known".into());
+        match q {
+            Queued::Swap(_, r) => {
+                let _ = r.send(Err(e));
+            }
+            Queued::Book(_, r) => {
+                let _ = r.send(Err(e));
+            }
+        }
+    }
+}
+
+fn on_command(swarm: &mut Swarm<Behaviour>, st: &mut State, c: Cmd) {
+    match c {
+        Cmd::Info { reply } => {
+            let mut listen = st.listen.clone();
+            listen.sort();
+            let _ = reply.send(NetInfo { peer_id: *swarm.local_peer_id(), listen_addrs: listen, peers: st.peers.values().cloned().collect(), known: st.known.values().cloned().collect(), nat: nat_name(&st.nat).into(), external_addrs: st.external.clone(), relays: st.relayed.iter().cloned().collect(), bans: st.rep.bans(st.now()) });
+        }
+        Cmd::Remember { addr } => {
+            let me = *swarm.local_peer_id();
+            st.dirty |= add_known(&mut st.known, addr, me, true, false);
+        }
+        Cmd::Dial { addr, reply } => {
+            let Some(peer) = peer_of(&addr) else {
+                // no peer id: connect and learn it from the Noise handshake
+                if !usable(&addr, true) || addr.iter().count() > 12 {
+                    let _ = reply.send(Err(NetError::BadAddress("the address must start with /ip4, /ip6 or /dns and give a TCP port, for example 203.0.113.5:7651".into())));
+                    return;
+                }
+                if let Some(p) = st.peers.values().find(|p| strip_peer(&p.address) == addr) {
+                    let _ = reply.send(Ok(p.peer_id));
+                    return;
+                }
+                let opts = DialOpts::unknown_peer_id().address(addr).build();
+                let id = opts.connection_id();
+                match swarm.dial(opts) {
+                    Ok(()) => {
+                        st.anon_dials.insert(id, reply);
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(NetError::Unreachable(e.to_string())));
+                    }
+                }
+                return;
+            };
+            if st.rep.is_banned(&peer, st.now()) {
+                let _ = reply.send(Err(NetError::Unreachable("this peer is banned".into())));
+                return;
+            }
+            if peer == *swarm.local_peer_id() {
+                let _ = reply.send(Err(NetError::BadAddress("that is this dexd's own address".into())));
+                return;
+            }
+            let me = *swarm.local_peer_id();
+            st.dirty |= add_known(&mut st.known, addr.clone(), me, true, true);
+            if st.peers.contains_key(&peer) {
+                let _ = reply.send(Ok(peer));
+                return;
+            }
+            st.dial_waiters.entry(peer).or_default().push(reply);
+            if let Err(e) = dial_counted(swarm, st, addr) {
+                // "already dialing" is fine: the waiter is answered when that dial ends
+                tracing::debug!("dial: {e}");
+            }
+        }
+        Cmd::DialPeer { peer, reply } => {
+            if st.peers.contains_key(&peer) {
+                let _ = reply.send(Ok(()));
+                return;
+            }
+            let (tx, rx) = oneshot::channel();
+            st.dial_waiters.entry(peer).or_default().push(tx);
+            tokio::spawn(async move {
+                let r = match rx.await {
+                    Ok(r) => r.map(|_| ()),
+                    Err(_) => Err(NetError::Stopped),
+                };
+                let _ = reply.send(r);
+            });
+            if let Err(e) = swarm.dial(peer).map(|()| *st.dialing.entry(peer).or_insert(0) += 1) {
+                tracing::debug!("dial {peer}: {e}");
+                for w in st.dial_waiters.remove(&peer).unwrap_or_default() {
+                    let _ = w.send(Err(NetError::Unreachable(e.to_string())));
+                }
+            }
+        }
+        Cmd::AddExternal { addr } => {
+            // declared by hand: libp2p reports no event for this, so it is recorded here
+            swarm.add_external_address(addr.clone());
+            if !st.external.contains(&addr) {
+                st.external.push(addr);
+            }
+            sync_relay_status(swarm, st);
+        }
+        Cmd::Protect { peers } => st.protected = peers,
+        Cmd::Penalize { peer, points } => penalize(swarm, st, peer, points, "reported by dexd"),
+        Cmd::Ban { peer, secs } => {
+            let now = st.now();
+            st.rep.ban(peer, secs, now);
+            tracing::warn!("p2p: {peer} banned for {} s", secs.min(crate::reputation::MAX_BAN_SECS));
+            enforce_ban(swarm, st, peer);
+        }
+        Cmd::Unban { peer, reply } => {
+            let was = st.rep.unban(&peer);
+            swarm.behaviour_mut().gossip.remove_blacklisted_peer(&peer);
+            let _ = reply.send(was);
+        }
+        Cmd::ReserveRelay { addr, reply } => {
+            let Some(relay) = peer_of(&addr) else {
+                let _ = reply.send(Err(NetError::BadAddress("the relay's address must end with /p2p/<peer id>".into())));
+                return;
+            };
+            let r = swarm.listen_on(addr.with(Protocol::P2pCircuit)).map(|_| ()).map_err(|e| NetError::Unreachable(e.to_string()));
+            if r.is_ok() {
+                st.relayed.insert(relay);
+            }
+            let _ = reply.send(r);
+        }
+        Cmd::Provide { key } => {
+            if let Some(k) = swarm.behaviour_mut().kad.as_mut()
+                && let Err(e) = k.start_providing(kad::RecordKey::new(&key))
+            {
+                tracing::debug!("provide: {e}");
+            }
+        }
+        Cmd::FindProviders { key, reply } => {
+            match swarm.behaviour_mut().kad.as_mut() {
+                Some(k) => {
+                    let id = k.get_providers(kad::RecordKey::new(&key));
+                    st.finding.insert(id, (HashSet::new(), reply));
+                }
+                None => {
+                    let _ = reply.send(Ok(vec![]));
+                }
+            }
+        }
+        Cmd::Send { peer, data, reply } => queue_or_send(swarm, st, peer, Queued::Swap(data, reply)),
+        Cmd::BookRequest { peer, data, reply } => queue_or_send(swarm, st, peer, Queued::Book(data, reply)),
+        Cmd::Subscribe { topic, reply } => {
+            let r = swarm.behaviour_mut().gossip.subscribe(&IdentTopic::new(topic)).map(|_| ()).map_err(|e| NetError::Start(format!("cannot join the topic: {e}")));
+            let _ = reply.send(r);
+        }
+        Cmd::Unsubscribe { topic } => {
+            swarm.behaviour_mut().gossip.unsubscribe(&IdentTopic::new(topic));
+        }
+        Cmd::Publish { topic, data, reply } => {
+            let r = match swarm.behaviour_mut().gossip.publish(IdentTopic::new(topic), data) {
+                Ok(_) => Ok(()),
+                // nobody to send it to yet, or already published: not a failure
+                Err(gossipsub::PublishError::NoPeersSubscribedToTopic) | Err(gossipsub::PublishError::Duplicate) => Ok(()),
+                Err(e) => Err(NetError::NotDelivered(e.to_string())),
+            };
+            let _ = reply.send(r);
+        }
+    }
+}
+
+fn on_event(swarm: &mut Swarm<Behaviour>, st: &mut State, out: &Out, id_proto: &str, ev: SwarmEvent<BehaviourEvent>) {
+    match ev {
+        SwarmEvent::NewListenAddr { address, .. } => {
+            tracing::info!("p2p: listening on {address}");
+            st.listen.push(address);
+        }
+        SwarmEvent::ExpiredListenAddr { address, .. } => st.listen.retain(|a| *a != address),
+        SwarmEvent::ConnectionEstablished { peer_id, connection_id, .. } if st.rep.is_banned(&peer_id, st.now()) => {
+            if let Some(w) = st.anon_dials.remove(&connection_id) {
+                let _ = w.send(Err(NetError::Unreachable("this peer is banned".into())));
+            }
+            let _ = swarm.disconnect_peer_id(peer_id);
+        }
+        SwarmEvent::ConnectionEstablished { peer_id, endpoint, connection_id, .. } => {
+            if endpoint.is_relayed() {
+                st.relayed_conns.insert(connection_id);
+            }
+            let (address, outbound) = match &endpoint {
+                ConnectedPoint::Dialer { address, .. } => (address.clone(), true),
+                ConnectedPoint::Listener { send_back_addr, .. } => (send_back_addr.clone(), false),
+            };
+            // a seed given only as an address now has a peer id: remember it like any other peer
+            if outbound {
+                let bare = strip_peer(&address);
+                if let Some(seed) = st.anon_seeds.iter_mut().find(|s| s.addr == bare) {
+                    seed.fails = 0;
+                    seed.next = Instant::now() + Duration::from_secs(15);
+                    let full = bare.with(Protocol::P2p(peer_id));
+                    if add_known(&mut st.known, full.clone(), *swarm.local_peer_id(), st.disc.allow_local, true) {
+                        kad_add(swarm, &peer_id, full);
+                        st.dirty = true;
+                    }
+                }
+            }
+            if let Some(w) = st.anon_dials.remove(&connection_id) {
+                // the user dialled an address without a peer id: remember it with the id we found
+                let full = with_peer(&strip_peer(&address), peer_id);
+                if add_known(&mut st.known, full.clone(), *swarm.local_peer_id(), true, true) {
+                    kad_add(swarm, &peer_id, full);
+                    st.dirty = true;
+                }
+                let _ = w.send(Ok(peer_id));
+            }
+            let is_new = st.peers.insert(peer_id, PeerInfo { peer_id, address, outbound }).is_none();
+            st.backoff.remove(&peer_id);
+            if is_new {
+                tracing::info!("p2p: connected to {peer_id}");
+                if st.pex_asked.insert(peer_id) {
+                    swarm.behaviour_mut().pex.send_request(&peer_id, Vec::new());
+                }
+                let _ = out.peers.try_send(PeerEvent::Connected(peer_id));
+            }
+            st.dialing.remove(&peer_id);
+            for w in st.dial_waiters.remove(&peer_id).unwrap_or_default() {
+                let _ = w.send(Ok(peer_id));
+            }
+            for q in st.send_waiters.remove(&peer_id).unwrap_or_default() {
+                start_send(swarm, st, peer_id, q);
+            }
+        }
+        SwarmEvent::ConnectionClosed { peer_id, num_established, connection_id, .. } => {
+            st.relayed_conns.remove(&connection_id);
+            if num_established == 0 && st.peers.remove(&peer_id).is_some() {
+                tracing::info!("p2p: disconnected from {peer_id}");
+                st.pex_asked.remove(&peer_id);
+                st.relay_capable.remove(&peer_id);
+                st.relayed.remove(&peer_id);
+                st.hole_punched.remove(&peer_id);
+                let _ = out.peers.try_send(PeerEvent::Disconnected(peer_id));
+            }
+        }
+        SwarmEvent::OutgoingConnectionError { connection_id, error, .. } if st.anon_dials.contains_key(&connection_id) => {
+            if let Some(w) = st.anon_dials.remove(&connection_id) {
+                let _ = w.send(Err(NetError::Unreachable(error.to_string())));
+            }
+        }
+        SwarmEvent::OutgoingConnectionError { peer_id: Some(peer), .. } if st.peers.contains_key(&peer) => {
+            // One of several dials to the same peer failed (dexd's own background dialing can race a requested dial,
+            // and a relayed dial is cancelled when a sibling wins), but the peer is connected: the request succeeded,
+            // and there is no reason to answer with an error or to back off from a peer we are talking to.
+            for w in st.dial_waiters.remove(&peer).unwrap_or_default() {
+                let _ = w.send(Ok(peer));
+            }
+        }
+        SwarmEvent::OutgoingConnectionError { peer_id: Some(peer), .. } if still_dialing(st, &peer) => {}
+        SwarmEvent::OutgoingConnectionError { peer_id: Some(peer), error, .. } => {
+            let fails = st.backoff.get(&peer).map_or(0, |b| b.0) + 1;
+            let wait = 30u64.saturating_mul(1 << fails.min(7)).min(3600);
+            st.backoff.insert(peer, (fails, Instant::now() + Duration::from_secs(wait)));
+            let e = NetError::Unreachable(error.to_string());
+            for w in st.dial_waiters.remove(&peer).unwrap_or_default() {
+                let _ = w.send(Err(e.clone()));
+            }
+            for q in st.send_waiters.remove(&peer).unwrap_or_default() {
+                match q {
+                    Queued::Swap(_, r) => {
+                        let _ = r.send(Err(e.clone()));
+                    }
+                    Queued::Book(_, r) => {
+                        let _ = r.send(Err(e.clone()));
+                    }
+                }
+            }
+        }
+        SwarmEvent::Behaviour(BehaviourEvent::Identify(identify::Event::Received { peer_id, info, .. })) => {
+            if info.protocol_version != id_proto {
+                // a dexd of another network: never keep it
+                tracing::warn!("p2p: {peer_id} is on another network ({}); disconnecting", info.protocol_version);
+                let _ = swarm.disconnect_peer_id(peer_id);
+            } else {
+                if info.protocols.contains(&relay::HOP_PROTOCOL_NAME) {
+                    st.relay_capable.insert(peer_id);
+                    try_reserve(swarm, st);
+                }
+                // the address the peer says it listens on, for later reconnection and for sharing
+                let me = *swarm.local_peer_id();
+                let best = info.listen_addrs.iter().filter(|a| usable(a, st.disc.allow_local)).min_by_key(|a| {
+                    if a.iter().any(|p| matches!(p, Protocol::P2pCircuit)) {
+                        2
+                    } else {
+                        u8::from(matches!(a.iter().next(), Some(Protocol::Ip4(ip)) if ip.is_loopback()))
+                    }
+                });
+                for a in info.listen_addrs.iter().filter(|a| usable(a, st.disc.allow_local)) {
+                    kad_add(swarm, &peer_id, a.clone());
+                }
+                if let Some(a) = best {
+                    st.dirty |= add_known(&mut st.known, with_peer(a, peer_id), me, st.disc.allow_local, false);
+                }
+            }
+        }
+        SwarmEvent::Behaviour(BehaviourEvent::Pex(request_response::Event::Message { peer, message, .. })) => match message {
+            request_response::Message::Request { channel, .. } => {
+                // connected peers first: they are known to be alive
+                let mut share: Vec<&Multiaddr> = st.peers.keys().filter(|p| **p != peer).filter_map(|p| st.known.get(p)).collect();
+                share.extend(st.known.iter().filter(|(p, _)| **p != peer && !st.peers.contains_key(*p)).map(|(_, a)| a));
+                let text: Vec<String> = share.into_iter().filter(|a| usable(a, st.disc.allow_local)).take(PEX_SHARE).map(|a| a.to_string()).collect();
+                let _ = swarm.behaviour_mut().pex.send_response(channel, text.join("\n").into_bytes());
+            }
+            request_response::Message::Response { response, .. } => {
+                let me = *swarm.local_peer_id();
+                let text = String::from_utf8_lossy(&response);
+                for a in text.lines().take(PEX_SHARE).filter_map(|l| l.trim().parse::<Multiaddr>().ok()) {
+                    if let Some(p) = peer_of(&a) {
+                        kad_add(swarm, &p, a.clone());
+                    }
+                    st.dirty |= add_known(&mut st.known, a, me, st.disc.allow_local, false);
+                }
+            }
+        },
+        SwarmEvent::Behaviour(BehaviourEvent::Kad(kad::Event::OutboundQueryProgressed { id, result, .. })) => {
+            match result {
+                kad::QueryResult::GetProviders(Ok(kad::GetProvidersOk::FoundProviders { providers, .. })) => {
+                    if let Some((set, _)) = st.finding.get_mut(&id) {
+                        set.extend(providers);
+                    }
+                }
+                // finished, or timed out: report what was found
+                kad::QueryResult::GetProviders(_) => {
+                    if let Some((set, reply)) = st.finding.remove(&id) {
+                        let me = *swarm.local_peer_id();
+                        let _ = reply.send(Ok(set.into_iter().filter(|p| *p != me).collect()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        SwarmEvent::Behaviour(BehaviourEvent::Autonat(autonat::Event::StatusChanged { old, new })) => {
+            tracing::info!("p2p: reachability {} -> {}", nat_name(&old), nat_name(&new));
+            st.nat = new;
+            try_reserve(swarm, st);
+        }
+        SwarmEvent::ExternalAddrConfirmed { address } => {
+            tracing::info!("p2p: reachable at {address}");
+            if !st.external.contains(&address) {
+                st.external.push(address);
+            }
+            sync_relay_status(swarm, st);
+        }
+        SwarmEvent::ExternalAddrExpired { address } => {
+            st.external.retain(|a| *a != address);
+            sync_relay_status(swarm, st);
+        }
+        SwarmEvent::Behaviour(BehaviourEvent::Upnp(e)) => match e {
+            upnp::Event::NewExternalAddr { external_addr, .. } => tracing::info!("p2p: router opened the port: {external_addr}"),
+            upnp::Event::GatewayNotFound => tracing::info!("p2p: no UPnP router found (forward the port by hand to be reachable)"),
+            upnp::Event::NonRoutableGateway => tracing::info!("p2p: the router has no public address (UPnP not useful)"),
+            _ => {}
+        },
+        SwarmEvent::Behaviour(BehaviourEvent::RelayClient(relay::client::Event::ReservationReqAccepted { relay_peer_id, .. })) => {
+            tracing::info!("p2p: {relay_peer_id} now relays for us");
+        }
+        SwarmEvent::Behaviour(BehaviourEvent::Dcutr(e)) => match e.result {
+            Ok(_) => {
+                tracing::info!("p2p: direct connection to {} made through hole punching", e.remote_peer_id);
+                st.hole_punched.insert(e.remote_peer_id);
+            }
+            Err(err) => tracing::debug!("p2p: hole punching to {} failed: {err}", e.remote_peer_id),
+        },
+        SwarmEvent::Behaviour(BehaviourEvent::Mdns(mdns::Event::Discovered(list))) => {
+            let me = *swarm.local_peer_id();
+            for (peer, addr) in list {
+                kad_add(swarm, &peer, addr.clone());
+                st.dirty |= add_known(&mut st.known, with_peer(&addr, peer), me, true, false);
+            }
+            maintain(swarm, st);
+        }
+        SwarmEvent::Behaviour(BehaviourEvent::Swap(request_response::Event::Message { peer, message, .. })) => match message {
+            request_response::Message::Request { request, channel, .. } => {
+                // acknowledge only what we could pass on, so a full queue makes the sender retry later
+                if out.swap.try_send(Incoming { peer, data: request }).is_ok() {
+                    let _ = swarm.behaviour_mut().swap.send_response(channel, Vec::new());
+                } else {
+                    tracing::warn!("p2p: incoming queue is full; not acknowledging a message from {peer}");
+                }
+            }
+            request_response::Message::Response { request_id, .. } => {
+                if let Some(r) = st.inflight.remove(&request_id) {
+                    let _ = r.send(Ok(()));
+                }
+            }
+        },
+        SwarmEvent::Behaviour(BehaviourEvent::Swap(request_response::Event::OutboundFailure { request_id, error, .. })) => {
+            if let Some(r) = st.inflight.remove(&request_id) {
+                let _ = r.send(Err(NetError::NotDelivered(error.to_string())));
+            }
+        }
+        SwarmEvent::Behaviour(BehaviourEvent::Book(request_response::Event::Message { peer, message, .. })) => match message {
+            request_response::Message::Request { request, channel, .. } => {
+                let (reply, rx) = oneshot::channel();
+                if out.book.try_send(BookRequest { peer, data: request, reply }).is_ok() {
+                    let internal = st.internal.clone();
+                    tokio::spawn(async move {
+                        // no answer from the node (it dropped the request) means an empty one
+                        let data = rx.await.unwrap_or_default();
+                        let _ = internal.send(Internal::BookReply { channel, data }).await;
+                    });
+                } else {
+                    tracing::warn!("p2p: order-book queue is full; ignoring a request from {peer}");
+                }
+            }
+            request_response::Message::Response { request_id, response } => {
+                if let Some(r) = st.book_inflight.remove(&request_id) {
+                    let _ = r.send(Ok(response));
+                }
+            }
+        },
+        SwarmEvent::Behaviour(BehaviourEvent::Book(request_response::Event::OutboundFailure { request_id, error, .. })) => {
+            if let Some(r) = st.book_inflight.remove(&request_id) {
+                let _ = r.send(Err(NetError::NotDelivered(error.to_string())));
+            }
+        }
+        SwarmEvent::Behaviour(BehaviourEvent::Gossip(gossipsub::Event::Message { propagation_source, message_id, message })) => {
+            let (verdict, rx) = oneshot::channel();
+            let g = GossipIn { from: propagation_source, topic: message.topic.to_string(), data: message.data, verdict };
+            if out.gossip.try_send(g).is_ok() {
+                let internal = st.internal.clone();
+                tokio::spawn(async move {
+                    // if the node gives no answer, the message is not passed on
+                    let v = rx.await.unwrap_or(Verdict::Ignore);
+                    let _ = internal.send(Internal::Verdict { id: message_id, from: propagation_source, verdict: v }).await;
+                });
+            } else {
+                // too busy to check it: do not pass it on
+                let _ = swarm.behaviour_mut().gossip.report_message_validation_result(&message_id, &propagation_source, MessageAcceptance::Ignore);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod seed_tests {
+    use super::*;
+
+    #[test]
+    fn the_shipped_seeds_are_valid_and_name_their_peer() {
+        for n in [Network::Mainnet, Network::Testnet] {
+            assert!(!default_seeds(n).is_empty());
+            for s in default_seeds(n) {
+                let a = parse_address(s).unwrap();
+                assert!(a.iter().any(|p| matches!(p, Protocol::P2p(_))), "{s} should pin its peer id");
+            }
+        }
+        assert!(default_seeds(Network::Regtest).is_empty());
+    }
+}

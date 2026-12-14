@@ -1,0 +1,185 @@
+{
+  "coin": "divi",
+  "probed": 30,
+  "answered": 14,
+  "date": "2026-12-10",
+  "flags": {
+    "NODE_NETWORK": 14,
+    "NODE_BLOOM": 14,
+    "NODE_WITNESS": 0,
+    "NODE_COMPACT_FILTERS": 0,
+    "NODE_NETWORK_LIMITED": 0,
+    "NODE_MWEB": 0,
+    "NODE_MWEB_LIGHT_CLIENT": 0
+  },
+  "protocol_versions": [
+    70915
+  ],
+  "user_agents": [
+    "DIVI Core: 3.0.0.0"
+  ],
+  "peers": [
+    {
+      "addr": "104.168.43.240:51472",
+      "protocol": 70915,
+      "services": 5,
+      "user_agent": "DIVI Core: 3.0.0.0",
+      "start_height": 4341270
+    },
+    {
+      "addr": "198.12.74.110:51472",
+      "error": "ConnectionResetError"
+    },
+    {
+      "addr": "192.3.211.142:51472",
+      "protocol": 70915,
+      "services": 5,
+      "user_agent": "DIVI Core: 3.0.0.0",
+      "start_height": 4341270
+    },
+    {
+      "addr": "192.3.204.40:51472",
+      "protocol": 70915,
+      "services": 5,
+      "user_agent": "DIVI Core: 3.0.0.0",
+      "start_height": 4341270
+    },
+    {
+      "addr": "173.212.232.60:51472",
+      "error": "ConnectionResetError"
+    },
+    {
+      "addr": "192.227.194.191:51472",
+      "protocol": 70915,
+      "services": 5,
+      "user_agent": "DIVI Core: 3.0.0.0",
+      "start_height": 4341270
+    },
+    {
+      "addr": "216.144.233.26:51472",
+      "protocol": 70915,
+      "services": 5,
+      "user_agent": "DIVI Core: 3.0.0.0",
+      "start_height": 4341270
+    },
+    {
+      "addr": "161.35.42.188:51472",
+      "error": "TimeoutError"
+    },
+    {
+      "addr": "104.223.65.239:51472",
+      "protocol": 70915,
+      "services": 5,
+      "user_agent": "DIVI Core: 3.0.0.0",
+      "start_height": 4341270
+    },
+    {
+      "addr": "154.53.43.238:51472",
+      "error": "ConnectionResetError"
+    },
+    {
+      "addr": "147.182.185.62:51472",
+      "error": "ConnectionResetError"
+    },
+    {
+      "addr": "167.86.119.184:51472",
+      "error": "ConnectionResetError"
+    },
+    {
+      "addr": "198.23.164.181:51472",
+      "protocol": 70915,
+      "services": 5,
+      "user_agent": "DIVI Core: 3.0.0.0",
+      "start_height": 4341270
+    },
+    {
+      "addr": "216.45.61.244:51472",
+      "error": "ConnectionError"
+    },
+    {
+      "addr": "107.175.91.216:51472",
+      "protocol": 70915,
+      "services": 5,
+      "user_agent": "DIVI Core: 3.0.0.0",
+      "start_height": 4341270
+    },
+    {
+      "addr": "107.174.240.150:51472",
+      "protocol": 70915,
+      "services": 5,
+      "user_agent": "DIVI Core: 3.0.0.0",
+      "start_height": 4341270
+    },
+    {
+      "addr": "51.222.141.251:51472",
+      "error": "TimeoutError"
+    },
+    {
+      "addr": "141.98.154.251:51472",
+      "error": "ConnectionResetError"
+    },
+    {
+      "addr": "167.160.191.142:51472",
+      "error": "ConnectionResetError"
+    },
+    {
+      "addr": "172.245.154.136:51472",
+      "protocol": 70915,
+      "services": 5,
+      "user_agent": "DIVI Core: 3.0.0.0",
+      "start_height": 4341270
+    },
+    {
+      "addr": "151.32.219.247:51472",
+      "error": "TimeoutError"
+    },
+    {
+      "addr": "164.90.174.114:51472",
+      "error": "TimeoutError"
+    },
+    {
+      "addr": "51.38.234.192:51472",
+      "error": "TimeoutError"
+    },
+    {
+      "addr": "54.197.42.63:51472",
+      "error": "ConnectionResetError"
+    },
+    {
+      "addr": "192.210.248.47:51472",
+      "protocol": 70915,
+      "services": 5,
+      "user_agent": "DIVI Core: 3.0.0.0",
+      "start_height": 4341270
+    },
+    {
+      "addr": "204.44.101.216:51472",
+      "protocol": 70915,
+      "services": 5,
+      "user_agent": "DIVI Core: 3.0.0.0",
+      "start_height": 4341270
+    },
+    {
+      "addr": "192.210.141.13:51472",
+      "protocol": 70915,
+      "services": 5,
+      "user_agent": "DIVI Core: 3.0.0.0",
+      "start_height": 4341270
+    },
+    {
+      "addr": "216.144.228.15:51472",
+      "protocol": 70915,
+      "services": 5,
+      "user_agent": "DIVI Core: 3.0.0.0",
+      "start_height": 4341270
+    },
+    {
+      "addr": "75.119.150.170:51472",
+      "error": "ConnectionResetError"
+    },
+    {
+      "addr": "64.44.157.225:51472",
+      "error": "ConnectionResetError"
+    }
+  ]
+}

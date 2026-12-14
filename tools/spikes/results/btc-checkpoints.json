@@ -1,0 +1,27 @@
+{
+  "coin": "btc",
+  "height": 979450,
+  "hash": "0000000000000000000058b80be3b92cea8b110fa432bbaf543d2614ffe1096d",
+  "time": 1796837625,
+  "depth_below_tip": 200,
+  "tip_height_bip34": 979650,
+  "peers_confirming": 11,
+  "netgroups_confirming": 11,
+  "peers_connected": 12,
+  "peer_start_heights": [
+    979649,
+    979649,
+    979649,
+    979649,
+    979649,
+    979649,
+    979649,
+    979649,
+    979649,
+    979649,
+    979649,
+    979649
+  ],
+  "date": "2026-12-11",
+  "height_source": "BIP34 coinbase"
+}
