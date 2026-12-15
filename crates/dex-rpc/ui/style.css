@@ -1,12 +1,14 @@
 :root {
   --bg: #f6f7f9; --card: #ffffff; --text: #16181d; --muted: #5a6270; --line: #d9dde4;
   --accent: #1d4ed8; --accent-text: #ffffff; --ok: #166534; --ok-bg: #e7f6ec; --warn: #854d0e; --warn-bg: #fdf3d7;
+  --buy: #15803d; --buy-bg: #e7f6ec; --sell: #b91c1c; --sell-bg: #fde8e8;
   --ring-busy: #b45309; --ring-done: #15803d; --bad: #991b1b; --bad-bg: #fde8e8; --info-bg: #e8effd; --radius: 10px; --focus: #b45309;
 }
 @media (prefers-color-scheme: dark) {
   :root {
     --bg: #101216; --card: #181b21; --text: #eef0f4; --muted: #a2a9b6; --line: #2d323c;
     --accent: #7ea2ff; --accent-text: #0b1020; --ok: #7fdc9d; --ok-bg: #12301d; --warn: #f2c96b; --warn-bg: #352a0d;
+    --buy: #4ade80; --buy-bg: #12301d; --sell: #ff9a9a; --sell-bg: #3a1717;
     --ring-busy: #f5b942; --ring-done: #4ade80; --bad: #ff9a9a; --bad-bg: #3a1717; --info-bg: #17223d; --focus: #ffb454;
   }
 }
@@ -28,7 +30,7 @@ nav a { padding: .45rem .9rem; border-radius: 8px; text-decoration: none; color:
 nav a:hover { background: var(--info-bg); color: var(--text); }
 nav a[aria-current="page"] { background: var(--accent); color: var(--accent-text); }
 .lockstate { margin-left: auto; font-size: .9rem; color: var(--muted); display: flex; gap: .6rem; align-items: center; }
-main { max-width: 960px; margin: 0 auto; padding: 1.5rem 1.25rem 4rem; outline: none; }
+main { max-width: 1160px; margin: 0 auto; padding: 1.5rem 1.25rem 4rem; outline: none; }
 h1 { font-size: 1.6rem; margin: 0 0 .25rem; }
 h2 { font-size: 1.15rem; margin: 0 0 .75rem; }
 .lead { color: var(--muted); margin: 0 0 1.25rem; }
@@ -184,3 +186,37 @@ output.total { display: block; padding: .55rem .7rem; border: 1px solid var(--li
 .worth { display: block; color: var(--muted); font-size: .85rem; font-weight: 400; }
 .worthline { min-height: 1.2rem; }
 .announcerow { display: flex; align-items: center; gap: .5rem; }
+
+/* ---- Markets: coin and pair pickers, header numbers, order book beside the offer form, pop-up to take an offer */
+.mk-pick h2 { font-size: 1rem; margin: 0 0 .5rem; }
+.mk-row { display: flex; gap: .6rem; flex-wrap: wrap; margin: 0 0 .6rem; }
+.mk-btn { display: inline-flex; align-items: center; gap: .45rem; background: var(--card); color: var(--text); border: 1px solid var(--line); padding: .5rem 1.1rem; border-radius: 12px; font-weight: 700; box-shadow: 0 1px 2px rgb(0 0 0 / .06); }
+.mk-row.small .mk-btn { padding: .35rem .85rem; font-size: .92rem; border-radius: 10px; }
+.mk-btn[aria-pressed="true"] { background: var(--info-bg); border-color: var(--accent); color: var(--accent); }
+.mk-head { display: flex; align-items: center; justify-content: space-between; gap: 1rem 2rem; flex-wrap: wrap; margin: 1rem 0; }
+.mk-pair { display: flex; align-items: center; gap: .6rem; font-size: 1.7rem; margin: 0; }
+.stats { display: flex; gap: 1.5rem 2.2rem; flex-wrap: wrap; }
+.stat { display: flex; flex-direction: column; font-size: .85rem; }
+.stat strong { font-size: 1.15rem; }
+.buyc { color: var(--buy); } .sellc { color: var(--sell); }
+.mk-layout { display: grid; gap: 1rem; grid-template-columns: minmax(0, 1fr) 21rem; align-items: start; margin-bottom: 1rem; }
+.mk-books { display: grid; gap: 1rem; min-width: 0; }
+.mk-books .card, .mk-offer { margin: 0; }
+.mk-book h3 { margin: -1.1rem -1.25rem .6rem; padding: .6rem 1.25rem; font-size: 1rem; border-radius: var(--radius) var(--radius) 0 0; }
+.mk-book.sells h3 { background: var(--sell-bg); color: var(--sell); }
+.mk-book.buys h3 { background: var(--buy-bg); color: var(--buy); }
+.mk-book th.num, .mk-book td.num, #app table th.num, #app table td.num { text-align: right; }
+td.act { text-align: right; white-space: nowrap; }
+button.small { padding: .2rem .8rem; font-size: .9rem; }
+button.buy, button.sell { background: transparent; }
+button.buy { color: var(--buy); border-color: var(--buy); } button.sell { color: var(--sell); border-color: var(--sell); }
+button.buy:hover { background: var(--buy-bg); } button.sell:hover { background: var(--sell-bg); }
+.segs { display: flex; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; margin-bottom: .5rem; }
+.seg { flex: 1; border: 0; border-radius: 0; background: var(--card); color: var(--text); }
+.seg.on { background: var(--accent); color: var(--accent-text); }
+.mk-offer .actions.publish button { width: 100%; }
+tr.on td { background: var(--info-bg); }
+dialog.modal { border: 1px solid var(--line); border-radius: 14px; background: var(--card); color: var(--text); padding: 1.25rem 1.4rem; width: min(30rem, calc(100vw - 2rem)); }
+dialog.modal::backdrop { background: rgb(0 0 0 / .5); }
+dialog.modal h2 { display: flex; align-items: center; gap: .5rem; }
+@media (max-width: 860px) { .mk-layout { grid-template-columns: minmax(0, 1fr); } .mk-offer { order: -1; } }

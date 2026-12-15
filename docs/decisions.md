@@ -584,3 +584,9 @@ Follows `docs/pairing-proposal.md` and the choices of the same day. What exists 
 - dexd now saves the book (other people's offers and the cancellations it knows) every 15 seconds if it changed, and when asked to stop, under `orders.book.v1`. At start each saved offer goes through the same checks as one from the network (signature, times, coins and dust limits, limits per maker, cancellations); your own offers are saved separately and left out.
 - Offers last at most ten minutes, so a reload only helps over a short restart, and what comes back is never older than that. A reloaded offer is `unconfirmed` (shown with a "saved" tag) and is not given to other peers in snapshots until a peer has sent it again, so a stale offer does not spread. A take of a stale offer fails safely, as before.
 - New field `unconfirmed` on book rows (added, nothing renamed).
+
+## 2026-12-15: One Markets page instead of Swap and Offers (branch `markets-page`)
+- A tester's design: the Swap page "makes no sense as it is", so it and the Offers page become one **Markets** page: coin buttons, then that coin's pair buttons, a header with best buy, best sell, spread and offer count, the order book, a Make-an-offer panel and a markets overview. Pressing Buy or Sell on a book row opens a pop-up with everything filled in. **My Offers** stays for cancelling and for swaps in progress.
+- The Swap page's quote-and-pick-the-best-offers flow (`swap.quote`, `swap.start`) is no longer in the page. The RPC methods stay.
+- The mock-up's price chart is left out: dexd keeps no price history. It could be drawn later from the verified trade feed.
+- Built on a separate branch while the look is polished; not in a release yet.

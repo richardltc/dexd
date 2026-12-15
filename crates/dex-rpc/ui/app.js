@@ -420,7 +420,7 @@ function drawHeader() {
   nav.hidden = !S.wallet?.exists || S.showingWords;
   const here = location.hash.split("/")[1] || "";
   for (const a of nav.querySelectorAll("a")) {
-    const on = a.dataset.route === here || (here === "" && a.dataset.route === "swap");
+    const on = a.dataset.route === here || ((here === "" || here === "swap") && a.dataset.route === "markets");
     if (on) a.setAttribute("aria-current", "page");
     else a.removeAttribute("aria-current");
   }
@@ -681,195 +681,6 @@ function backupBanner() {
 
 function coinNames() {
   return S.coins.map((c) => c.coin);
-}
-
-function viewSwap() {
-  const names = coinNames();
-  if (names.length < 2) {
-    page("Swap", h("h1", {}, "Swap"), h("div", { class: "alert warn" }, "dexd follows fewer than two coins, so there is nothing to swap. Enable more in dexd.toml ([coins] enabled)."));
-    return;
-  }
-  const st = { fixed: "give", seq: 0, quote: null };
-  const coinSelect = (id, value) => h("select", { id, "aria-label": id === "give-coin" ? "Coin you give" : "Coin you get" }, names.map((n) => h("option", { value: n, selected: n === value }, n)));
-  const giveAmt = h("input", { id: "give-amt", inputmode: "decimal", autocomplete: "off", placeholder: "0.0" });
-  const getAmt = h("input", { id: "get-amt", inputmode: "decimal", autocomplete: "off", placeholder: "0.0" });
-  const giveCoin = coinSelect("give-coin", names[0]);
-  const getCoin = coinSelect("get-coin", names[1]);
-  // a badge beside each coin choice (a native list cannot show pictures), kept in step with the choice
-  const badge = (sel) => {
-    const slot = h("span", { class: "coinpick" }, coinIcon(sel.value, 28));
-    sel.addEventListener("change", () => slot.replaceChildren(coinIcon(sel.value, 28)));
-    return slot;
-  };
-  const giveBadge = badge(giveCoin), getBadge = badge(getCoin);
-  const out = h("div", { "aria-live": "polite" });
-  const errorSlot = h("div");
-  const startButton = h("button", { type: "button", disabled: true }, "Start swap");
-  let debounce, countdown;
-
-  const amountOk = (v) => /^\d*\.?\d+$|^\d+\.?$/.test(v.trim()) && Number(v) > 0;
-
-  async function quote() {
-    clearInterval(countdown);
-    const mine = ++st.seq;
-    const typed = st.fixed === "give" ? giveAmt.value : getAmt.value;
-    st.quote = null;
-    startButton.disabled = true;
-    errorSlot.replaceChildren();
-    if (giveCoin.value === getCoin.value) {
-      out.replaceChildren(h("div", { class: "alert warn" }, "Choose two different coins."));
-      return;
-    }
-    if (!amountOk(typed)) {
-      out.replaceChildren();
-      return;
-    }
-    const give = st.fixed === "give" ? `${giveAmt.value.trim()} ${giveCoin.value}` : giveCoin.value;
-    const get = st.fixed === "get" ? `${getAmt.value.trim()} ${getCoin.value}` : getCoin.value;
-    out.replaceChildren(h("p", { class: "muted" }, "Looking for the best price…"));
-    let q;
-    try {
-      q = await rpc("swap.quote", { give, get });
-    } catch (e) {
-      if (mine === st.seq) {
-        out.replaceChildren();
-        errorSlot.replaceChildren(errorBox(e), e.code === 1305 ? offerInstead() : null);
-      }
-      return;
-    }
-    if (mine !== st.seq) return; // the form changed while we waited
-    st.quote = q;
-    // the side the user did not type shows the answer
-    const number = (t) => t.split(" ")[0];
-    if (st.fixed === "give") getAmt.value = number(q.get);
-    else giveAmt.value = number(q.give);
-    startButton.disabled = !S.wallet?.unlocked;
-    let left = Math.max(0, q.expires_at - Math.floor(Date.now() / 1000));
-    const timer = h("span", { class: "muted" });
-    const tick = () => {
-      timer.textContent = left > 0 ? `This price is held for ${left} seconds.` : "Updating the price…";
-      if (left <= 0) {
-        clearInterval(countdown);
-        quote();
-      }
-      left -= 1;
-    };
-    countdown = setInterval(tick, 1000);
-    tick();
-    out.replaceChildren(quoteCard(q, timer));
-  }
-
-  /** When nobody is offering the swap: say both amounts and publish them as an offer others can take. */
-  function offerInstead() {
-    const g = giveCoin.value, r = getCoin.value;
-    const gi = h("input", { id: "oi-give", inputmode: "decimal", autocomplete: "off", placeholder: "0.0", value: st.fixed === "give" ? giveAmt.value.trim() : "" });
-    const ri = h("input", { id: "oi-get", inputmode: "decimal", autocomplete: "off", placeholder: "0.0", value: st.fixed === "get" ? getAmt.value.trim() : "" });
-    const note = h("div");
-    const go = h("button", { type: "button" }, "Continue to make this offer");
-    go.addEventListener("click", () => {
-      const x = toScaled(gi.value), y = toScaled(ri.value);
-      if (!x || !y || x === 0n || y === 0n) {
-        note.replaceChildren(h("div", { class: "alert warn" }, "Fill in both amounts as plain numbers, such as 10 and 250."));
-        return;
-      }
-      // pairs are in alphabetical order: the first coin is the one the price is "for each" of
-      const [first] = [g, r].sort();
-      const iSell = first === g;
-      const baseAmt = iSell ? x : y, quoteAmt = iSell ? y : x;
-      const price = (quoteAmt * 100000000n) / baseAmt;
-      if (price === 0n) {
-        note.replaceChildren(h("div", { class: "alert warn" }, "Those amounts make a price too small to write down. Try other amounts."));
-        return;
-      }
-      sessionStorage.setItem("dexd.offerdraft", JSON.stringify({ pair: [g, r].sort().join("-"), side: iSell ? "sell" : "buy", amount: fmtScaled(baseAmt), price: fmtScaled(price) }));
-      location.hash = "#/offers";
-    });
-    return h("div", { class: "card" },
-      h("h2", {}, "Make an offer instead"),
-      h("p", { class: "muted" }, "Nobody is offering this swap right now. Say what you want to give and get, and dexd will show it as your offer. The next screen lets you check it before it is published, and someone can take it while your dexd is running."),
-      h("div", { class: "row" },
-        h("div", {}, h("label", { for: "oi-give" }, `I give (${g})`), gi),
-        h("div", {}, h("label", { for: "oi-get" }, `I get (${r})`), ri)),
-      note,
-      h("div", { class: "actions" }, go));
-  }
-
-  function quoteCard(q, timer) {
-    const [base, quoteCoin] = q.pair.split("-");
-    return h(
-      "div",
-      { class: "card" },
-      h("h2", {}, "Your swap"),
-      h("dl", { class: "kv" },
-        h("dt", {}, "You give"), h("dd", { class: "num" }, groupText(q.give)),
-        h("dt", {}, "You get"), h("dd", { class: "num" }, h("strong", {}, groupText(q.get))),
-        h("dt", {}, "Price"), h("dd", { class: "num" }, groupText(`${q.price} ${quoteCoin} per ${base}`)),
-        h("dt", {}, "Network fees"), h("dd", {}, q.fees.map((f) => f.text).join(" and "), h("span", { class: "muted" }, " (estimates)")),
-        h("dt", {}, "Takes about"), h("dd", {}, `${Math.max(1, Math.round(q.estimated_duration_secs / 60))} minutes`),
-        h("dt", {}, "Orders used"), h("dd", {}, String(q.fills.length)),
-      ),
-      q.warnings.map((w) => h("div", { class: "alert warn" }, w)),
-      h("div", { class: "notice" }, "dexd must stay running until the swap is done. If something goes wrong, your coins come back to you automatically."),
-      timer,
-    );
-  }
-
-  function typed(side) {
-    return () => {
-      st.fixed = side;
-      (side === "give" ? getAmt : giveAmt).value = "";
-      clearTimeout(debounce);
-      debounce = setTimeout(quote, 600);
-    };
-  }
-  giveAmt.addEventListener("input", typed("give"));
-  getAmt.addEventListener("input", typed("get"));
-  for (const sel of [giveCoin, getCoin]) sel.addEventListener("change", () => { clearTimeout(debounce); quote(); });
-
-  const flip = h("button", { type: "button", class: "secondary", "aria-label": "Swap the two coins around" }, "⇄");
-  flip.addEventListener("click", () => {
-    [giveCoin.value, getCoin.value] = [getCoin.value, giveCoin.value];
-    [giveAmt.value, getAmt.value] = [getAmt.value, giveAmt.value];
-    giveBadge.replaceChildren(coinIcon(giveCoin.value, 28));
-    getBadge.replaceChildren(coinIcon(getCoin.value, 28));
-    st.fixed = st.fixed === "give" ? "get" : "give";
-    quote();
-  });
-
-  startButton.addEventListener("click", async () => {
-    if (!st.quote) return;
-    clearInterval(countdown);
-    const started = await guarded(errorSlot, startButton, () => rpc("swap.start", { quote_id: st.quote.quote_id }));
-    if (!started) {
-      quote();
-      return;
-    }
-    say("Swap started.");
-    sessionStorage.setItem("dexd.notes", JSON.stringify(started.warnings));
-    location.hash = started.swaps.length === 1 ? `#/swap/${started.swaps[0].swap_id}` : "#/history";
-  });
-
-  const locked = S.wallet?.unlocked ? null : h("div", { class: "alert warn" }, "Unlock your wallet to start a swap. You can look at prices without it.");
-  page(
-    "Swap",
-    h("h1", {}, "Swap"),
-    h("p", { class: "lead" }, "Type what you want to give or what you want to get. dexd finds the best price from other people's offers."),
-    backupBanner(),
-    locked,
-    h("div", { class: "card" },
-      h("div", { class: "row" },
-        h("div", {}, h("label", { for: "give-amt" }, "I give"), giveAmt),
-        h("div", { class: "fixed" }, h("label", { for: "give-coin" }, "Coin"), h("div", { class: "pick" }, giveBadge, giveCoin)),
-        h("div", { class: "swapicon" }, flip),
-        h("div", {}, h("label", { for: "get-amt" }, "I get"), getAmt),
-        h("div", { class: "fixed" }, h("label", { for: "get-coin" }, "Coin"), h("div", { class: "pick" }, getBadge, getCoin)),
-      ),
-    ),
-    errorSlot,
-    out,
-    h("div", { class: "actions" }, startButton),
-  );
-  giveAmt.focus();
 }
 
 // ---- one swap's progress
@@ -1459,41 +1270,64 @@ function offerRow(o, onCancel) {
   );
 }
 
-async function viewOffers() {
-  const pairs = pairsOf(coinNames());
+// ---------------------------------------------------------------- markets (one page to look, buy, sell and offer)
+
+const MARKET_KEY = "dexd.market";
+
+/** The gap between the best sell price and the best buy price, as text like "5.56%", or null when it cannot be told. */
+function spreadText(ask, bid) {
+  const x = ask && toScaled(ask.price), y = bid && toScaled(bid.price);
+  if (!x || !y || x <= 0n || x < y) return null;
+  const hundredths = ((x - y) * 10000n) / x;
+  return `${hundredths / 100n}.${String(hundredths % 100n).padStart(2, "0")}%`;
+}
+
+async function viewMarkets() {
+  const names = coinNames();
+  const pairs = pairsOf(names);
   if (!pairs.length) {
-    page("Offers", h("h1", {}, "Offers"), h("div", { class: "alert warn" }, "dexd follows fewer than two coins, so there is nothing to trade. Enable more in dexd.toml ([coins] enabled)."));
+    page("Markets", h("h1", {}, "Markets"), h("div", { class: "alert warn" }, "dexd follows fewer than two coins, so there is nothing to trade. Turn on more coins in Settings."));
     return;
   }
-  const createError = h("div");
+  const pairsFor = (c) => pairs.filter((p) => p.split("-").includes(c));
+  let sel = { coin: names[0], pair: pairsFor(names[0])[0] };
+  try {
+    const m = JSON.parse(localStorage.getItem(MARKET_KEY) || "null");
+    if (m && names.includes(m.coin) && pairsFor(m.coin).includes(m.pair)) sel = { coin: m.coin, pair: m.pair };
+  } catch {}
+  const choose = (coin, pair) => {
+    sel = { coin, pair: pair && pairsFor(coin).includes(pair) ? pair : pairsFor(coin)[0] };
+    try { localStorage.setItem(MARKET_KEY, JSON.stringify(sel)); } catch {}
+    typedPrice = false; price.value = ""; suggested = null;
+    drawAll();
+    loadSuggestion();
+  };
+
+  const books = new Map(); // pair -> its book, as last read
+  let mineList = []; // the person's own offers, as last read
+  let peerCount = null; // other dexds this one is connected to (null: not known)
+  const held = {}; // coin -> spendable balance text
+  let suggested = null; // { pair, price, basis }
+  let typedPrice = false;
+  let side = "sell";
+
+  // ---- the make-an-offer panel
+  const offerError = h("div");
   const preview = h("div", { "aria-live": "polite" });
-  const pairSel = h("select", { id: "of-pair" }, pairs.map((p) => h("option", { value: p }, p.replace("-", " / "))));
-  const sellOpt = h("option", { value: "sell" }, "Sell");
-  const buyOpt = h("option", { value: "buy" }, "Buy");
-  const sideSel = h("select", { id: "of-side" }, sellOpt, buyOpt);
-  const pausedNote = h("div", { "aria-live": "polite" });
+  const suggestion = h("div", { "aria-live": "polite" });
   const amount = h("input", { id: "of-amount", inputmode: "decimal", autocomplete: "off", placeholder: "0.0", required: true });
   const price = h("input", { id: "of-price", inputmode: "decimal", autocomplete: "off", placeholder: "0.0", required: true });
   const minimum = h("input", { id: "of-min", inputmode: "decimal", autocomplete: "off", placeholder: "no minimum" });
-  const priceLabel = h("label", { for: "of-price" });
   const amountLabel = h("label", { for: "of-amount" });
-  const suggestion = h("div", { "aria-live": "polite" });
-  const mine = h("div");
-  const swapsBox = h("div");
-  const ALL_PAIRS = "all";
-  const bookPair = h("select", { id: "bk-pair", "aria-label": "Show the order book of" }, [h("option", { value: ALL_PAIRS }, "All pairs"), ...pairs.map((p) => h("option", { value: p }, p.replace("-", " / ")))]);
-  const book = h("div");
-  // "All pairs" is remembered in this browser; a single pair still follows the pair chosen in the form above.
-  const allBooks = new Map(); // pair -> its book, as last read, while showing all pairs
-  const showingAll = () => bookPair.value === ALL_PAIRS;
-  let peerCount = null; // other dexds this one is connected to, as last read (null: not known)
+  const priceLabel = h("label", { for: "of-price" });
+  const sellBtn = h("button", { type: "button", class: "seg", onclick: () => { side = "sell"; offerWords(); } });
+  const buyBtn = h("button", { type: "button", class: "seg", onclick: () => { side = "buy"; offerWords(); } });
+  const publish = h("button", { type: "submit" }, "Publish offer");
+  try { const last = JSON.parse(localStorage.getItem("dexd.lastoffer") || "null"); if (last && (last.side === "sell" || last.side === "buy")) side = last.side; } catch {}
 
-  const held = {}; // coin -> spendable balance text, filled in below
-  let mineList = []; // the person's own offers, as last read
-  // Offers do not lock coins, but dexd refuses offers that together give more than the wallet holds. So the note says what
-  // is free after the offers already made (the part still open in each).
+  // Offers do not lock coins, but dexd refuses offers that together give more than the wallet holds: say what is free.
   function haveNote(a) {
-    if (sideSel.value !== "sell" || held[a] === undefined) return null;
+    if (side !== "sell" || held[a] === undefined) return null;
     const total = toScaled(held[a]);
     if (total === null) return null;
     let promised = 0n;
@@ -1508,125 +1342,229 @@ async function viewOffers() {
       }
     }
     const free = total > promised ? total - promised : 0n;
-    return h("span", { class: "hint" }, promised > 0n ? ` (you have ${held[a]}; ${fmtScaled(promised)} already offered, ${fmtScaled(free)} free)` : ` (you have ${held[a]})`);
+    return h("span", { class: "hint" }, promised > 0n ? ` (you have ${groupText(held[a])}; ${groupText(fmtScaled(promised))} already offered, ${groupText(fmtScaled(free))} free)` : ` (you have ${groupText(held[a])})`);
   }
-  function words() {
-    const [a, b] = pairSel.value.split("-");
-    sellOpt.textContent = `Sell ${a}`;
-    buyOpt.textContent = `Buy ${a}`;
-    amountLabel.replaceChildren("How much ", coinLabel(a), haveNote(a));
-    priceLabel.replaceChildren("Price: ", coinLabel(b), " for each ", coinLabel(a));
+  function offerWords() {
+    const [a, b] = sel.pair.split("-");
+    sellBtn.textContent = `Sell ${a}`;
+    buyBtn.textContent = `Buy ${a}`;
+    sellBtn.setAttribute("aria-pressed", String(side === "sell"));
+    buyBtn.setAttribute("aria-pressed", String(side === "buy"));
+    sellBtn.classList.toggle("on", side === "sell");
+    buyBtn.classList.toggle("on", side === "buy");
+    amountLabel.replaceChildren("Amount (", coinLabel(a), ")", haveNote(a));
+    priceLabel.replaceChildren("Price (", coinLabel(b), " per ", coinLabel(a), ")");
     const x = toScaled(amount.value), y = toScaled(price.value);
-    const gotCoin = sideSel.value === "sell" ? b : a;
     if (x && y) {
-      const total_ = (x * y) / 100000000n;
-      const give = sideSel.value === "sell" ? `${amount.value.trim()} ${a}` : `about ${fmtScaled(total_)} ${b}`;
-      const get = sideSel.value === "sell" ? `about ${fmtScaled(total_)} ${b}` : `${amount.value.trim()} ${a}`;
-      preview.replaceChildren(h("div", { class: "notice" }, "If someone takes all of it: you give ", h("strong", {}, give), " and you receive ", h("strong", {}, get), ".", h("div", { class: "worthline" }, worthEl(sideSel.value === "sell" ? total_ : x, gotCoin))));
+      const t = (x * y) / 100000000n;
+      const give = side === "sell" ? `${amount.value.trim()} ${a}` : `about ${fmtScaled(t)} ${b}`;
+      const get = side === "sell" ? `about ${fmtScaled(t)} ${b}` : `${amount.value.trim()} ${a}`;
+      preview.replaceChildren(h("div", { class: "notice" }, "If someone takes all of it: you give ", h("strong", {}, give), " and receive ", h("strong", {}, get), ".", h("div", { class: "worthline" }, worthEl(side === "sell" ? t : x, side === "sell" ? b : a))));
     } else {
       preview.replaceChildren();
     }
   }
-  // A starting price from other people's offers (dexd works it out). It fills the box only while the person has not typed
-  // their own price, and it only ever suggests: nothing is published until they press the button.
-  let suggested = null; // { pair, price, basis }
-  let typedPrice = false;
-  // an offer started from the Swap page (nobody was offering that swap): fill the form with it, the person still checks and publishes
-  try {
-    const draft = JSON.parse(sessionStorage.getItem("dexd.offerdraft") || "null");
-    sessionStorage.removeItem("dexd.offerdraft");
-    if (draft && pairs.includes(draft.pair)) {
-      pairSel.value = draft.pair;
-      sideSel.value = draft.side;
-      amount.value = draft.amount;
-      price.value = draft.price;
-      typedPrice = true;
-    } else {
-      // otherwise the pair and side used for the last offer made on this device
-      const last = JSON.parse(localStorage.getItem("dexd.lastoffer") || "null");
-      if (last && pairs.includes(last.pair)) {
-        pairSel.value = last.pair;
-        if (last.side === "sell" || last.side === "buy") sideSel.value = last.side;
-      }
-    }
-  } catch {}
   function showSuggestion() {
-    const warn = [];
-    const [a, b] = pairSel.value.split("-");
-    if (!suggested || suggested.pair !== pairSel.value) {
-      suggestion.replaceChildren(h("p", { class: "muted" }, "No one else has made an offer on this pair yet, so there is no price to suggest. Check a price on an exchange or a price site, then choose one you are happy with. (dexd can look prices up for you if you turn on [prices] in dexd.toml.)"));
+    const [a, b] = sel.pair.split("-");
+    if (!suggested || suggested.pair !== sel.pair) {
+      suggestion.replaceChildren(h("p", { class: "muted" }, "Nobody else has offered on this pair yet, so there is no price to suggest. Check a price on an exchange or a price site first."));
       return;
     }
-    const mid = toScaled(suggested.price), mineP = toScaled(price.value);
-    if (mid && mineP && mid > 0n) {
-      const diff = mineP > mid ? mineP - mid : mid - mineP;
+    const mid = toScaled(suggested.price), mine = toScaled(price.value);
+    const warn = [];
+    if (mid && mine && mid > 0n) {
+      const diff = mine > mid ? mine - mid : mid - mine;
       if (diff * 10n > mid) {
         const pct = (diff * 100n) / mid;
-        warn.push(h("div", { class: "alert warn" }, `Your price is ${pct >= 1000n ? "more than 10 times" : `about ${pct}%`} ${mineP > mid ? "above" : "below"} the suggested one.`, h("span", { class: "fix" }, mineP > mid ? `People can buy ${a} more cheaply elsewhere, so this offer may not be taken.` : `You may be selling ${a} for less than it is offered for. Check the price before you publish.`)));
+        warn.push(h("div", { class: "alert warn" }, `Your price is ${pct >= 1000n ? "more than 10 times" : `about ${pct}%`} ${mine > mid ? "above" : "below"} the suggested one.`, h("span", { class: "fix" }, mine > mid ? `People can buy ${a} more cheaply elsewhere, so this offer may not be taken.` : `You may be selling ${a} for less than it is offered for. Check the price before you publish.`)));
       }
     }
-    const use = h("button", { type: "button", class: "secondary" }, "Use this price");
-    use.addEventListener("click", () => { price.value = suggested.price; typedPrice = false; words(); showSuggestion(); });
-    suggestion.replaceChildren(h("p", { class: "muted" }, `Suggested: ${suggested.price} ${b} for each ${a}, `, suggested.basis, ". It is only a starting point, not advice. ", suggested.source === "outside" ? "Small coins trade very little, so check it before you rely on it. " : null), price.value.trim() === suggested.price ? null : use, warn);
+    const use = h("button", { type: "button", class: "secondary small" }, "Use this price");
+    use.addEventListener("click", () => { price.value = suggested.price; typedPrice = false; offerWords(); showSuggestion(); });
+    suggestion.replaceChildren(h("p", { class: "muted" }, `Suggested: ${groupText(suggested.price)} ${b} per ${a}, `, suggested.basis, ". Only a starting point, not advice. ", suggested.source === "outside" ? "Small coins trade very little, so check it. " : null), price.value.trim() === suggested.price ? null : use, warn);
   }
   async function loadSuggestion() {
-    const pair = pairSel.value;
+    const pair = sel.pair;
     try {
       const view = await rpc("book.get", { pair, depth: 1 });
-      if (pair !== pairSel.value) return;
+      if (pair !== sel.pair) return;
       suggested = view.suggested_price ? { pair, price: tidyPrice(view.suggested_price), basis: view.suggested_basis, source: view.suggested_source } : null;
     } catch {
       suggested = null;
     }
     if (suggested && !typedPrice) price.value = suggested.price;
-    words();
+    offerWords();
     showSuggestion();
   }
   price.addEventListener("input", () => { typedPrice = true; showSuggestion(); });
-  for (const el of [pairSel, sideSel, amount, price]) el.addEventListener("input", words);
-  pairSel.addEventListener("change", () => { typedPrice = false; price.value = ""; suggested = null; words(); loadSuggestion(); if (!showingAll()) bookPair.value = pairSel.value; takeSlot.replaceChildren(); drawBook(); });
-  let savedAll = false;
-  try { savedAll = localStorage.getItem("dexd.bookall") === "1"; } catch {}
-  bookPair.value = savedAll ? ALL_PAIRS : pairSel.value; // the book below shows the pair the form is about, or all pairs
-  words();
-  loadSuggestion();
-  rpc("wallet.balance").then((bs) => { for (const x of bs) held[x.coin] = x.confirmed; words(); }).catch(() => {});
-
-  const form = h("form", { class: "card", autocomplete: "off" },
+  for (const el of [amount, price]) el.addEventListener("input", offerWords);
+  const offerForm = h("form", { class: "card mk-offer", autocomplete: "off" },
     h("h2", {}, "Make an offer"),
-    h("p", { class: "muted" }, "Name your price and let others come to you. Your coins stay in your wallet until someone takes the offer, and you can cancel before then."),
-    h("details", {}, h("summary", {}, "How offers work"), h("p", { class: "muted" }, "The offer stays until you cancel it, as long as dexd is running and your wallet is unlocked. If dexd stops, other people stop seeing it within ten minutes, and it comes back by itself when dexd runs again and the wallet is unlocked.")),
-    h("div", { class: "row" },
-      h("div", {}, h("label", { for: "of-pair" }, "Which coins?"), pairSel),
-      h("div", {}, h("label", { for: "of-side" }, "I want to"), sideSel)),
-    h("div", { class: "row" },
-      h("div", {}, amountLabel, amount),
-      h("div", {}, priceLabel, price)),
-    suggestion,
-    preview,
-    h("details", {}, h("summary", {}, "Smallest part someone can take (optional)"), h("div", { class: "row" }, h("div", {}, h("label", { for: "of-min" }, "Smallest part"), minimum))),
-    createError,
-    h("div", { class: "actions publish" }, h("button", { type: "submit" }, "Publish offer")),
-  );
-  form.addEventListener("submit", async (ev) => {
+    h("div", { class: "segs", role: "group", "aria-label": "I want to" }, buyBtn, sellBtn),
+    amountLabel, amount, priceLabel, price,
+    suggestion, preview,
+    h("label", { for: "of-min" }, "Minimum amount ", h("span", { class: "hint" }, "(optional)")), minimum,
+    offerError,
+    h("div", { class: "actions publish" }, publish),
+    h("p", { class: "muted" }, "Your coins stay in your wallet until someone takes the offer. It stays open while dexd runs and your wallet is unlocked."));
+  offerForm.addEventListener("submit", async (ev) => {
     ev.preventDefault();
-    const params = { pair: pairSel.value, side: sideSel.value, amount: amount.value.trim(), price: price.value.trim() };
+    const params = { pair: sel.pair, side, amount: amount.value.trim(), price: price.value.trim() };
     if (minimum.value.trim()) params.min_amount = minimum.value.trim();
-    const made = await guarded(createError, form.querySelector("button"), () => rpc("orders.create", params));
+    const made = await guarded(offerError, publish, () => rpc("orders.create", params));
     if (made) {
       say("Offer published.");
-      try { localStorage.setItem("dexd.lastoffer", JSON.stringify({ pair: pairSel.value, side: sideSel.value })); } catch {}
-      createError.replaceChildren(h("div", { class: "alert ok" }, made.summary));
+      try { localStorage.setItem("dexd.lastoffer", JSON.stringify({ pair: sel.pair, side })); } catch {}
+      offerError.replaceChildren(h("div", { class: "alert ok" }, made.summary, " ", h("a", { href: "#/offers" }, "See my offers")));
       amount.value = minimum.value = "";
-      words();
-      drawMine();
-      if (!showingAll()) bookPair.value = made.pair;
-      drawBook();
+      offerWords();
+      rpc("orders.list").then((l) => { mineList = l; offerWords(); }).catch(() => {});
+      drawBooks();
     }
   });
 
-  // Swaps that are running now, most often because someone took one of your offers (it may be gone from the list
-  // below once the whole of it was taken). Each opens the swap's progress page.
+  // ---- taking one offer from the book, in a pop-up with everything filled in
+  function openTake(o, base, quote) {
+    const sells = o.side === "sell"; // the maker sells the first coin: the person buys it
+    const err = h("div");
+    const amt = h("input", { id: "take-amt", inputmode: "decimal", autocomplete: "off", value: fmtUnits(o.base_amount_units, base) });
+    const sum = h("div", { class: "notice", "aria-live": "polite" });
+    const minTxt = fmtUnits(o.min_base_amount_units, base), maxTxt = fmtUnits(o.base_amount_units, base);
+    const go = h("button", { type: "submit", class: sells ? "buy" : "sell" }, "Start swap");
+    const no = h("button", { type: "button", class: "secondary" }, "Not now");
+    const words = () => {
+      const x = toScaled(amt.value);
+      const total = x && x > 0n ? quoteTotal(amt.value.trim(), o.price) : null;
+      if (total === null) { sum.replaceChildren("Type how much you want."); return; }
+      const give = sells ? `about ${groupText(total)} ${quote}` : `${groupText(amt.value.trim())} ${base}`;
+      const get = sells ? `${groupText(amt.value.trim())} ${base}` : `about ${groupText(total)} ${quote}`;
+      sum.replaceChildren("You give ", h("strong", {}, give), " and you receive ", h("strong", {}, get), " at ", h("strong", {}, groupText(plainPrice(o.price))), ` ${quote} for each ${base}. Network fees come on top.`);
+    };
+    amt.addEventListener("input", words);
+    words();
+    const dlg = h("dialog", { class: "modal", "aria-labelledby": "take-title" },
+      h("form", { autocomplete: "off" },
+        h("h2", { id: "take-title" }, coinIcon(base, 26), " ", sells ? `Buy ${base} with ${quote}` : `Sell ${base} for ${quote}`),
+        h("label", { for: "take-amt" }, "How much ", coinLabel(base), h("span", { class: "hint" }, minTxt === maxTxt ? ` (this offer is for ${groupText(maxTxt)} only)` : ` (from ${groupText(minTxt)} to ${groupText(maxTxt)})`)),
+        amt, sum,
+        h("div", { class: "notice" }, "dexd must stay running until the swap is done. If something goes wrong, your coins come back to you automatically."),
+        err,
+        h("div", { class: "actions" }, go, no)));
+    const form = dlg.querySelector("form");
+    no.addEventListener("click", () => dlg.close());
+    dlg.addEventListener("click", (e) => { if (e.target === dlg) dlg.close(); });
+    dlg.addEventListener("close", () => dlg.remove());
+    form.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const swap = await guarded(err, go, () => rpc("swaps.take", { order_id: o.order_id, amount: amt.value.trim() }));
+      if (swap) { say("Swap started."); dlg.close(); location.hash = `#/swap/${swap.swap_id}`; }
+    });
+    document.body.append(dlg);
+    dlg.showModal();
+    amt.select();
+  }
+
+  // ---- the page
+  const coinRow = h("div", { class: "mk-row", role: "group", "aria-label": "Coins" });
+  const pairRow = h("div", { class: "mk-row small", role: "group", "aria-label": "Pairs" });
+  const head = h("div", { class: "mk-head" });
+  const bookBox = h("div", { class: "mk-books" });
+  const overview = h("div", { class: "card" });
+  const pairLabel = (p) => p.replace("-", " / ");
+  function drawPicker() {
+    coinRow.replaceChildren(...names.map((c) => h("button", { type: "button", class: "mk-btn", "aria-pressed": String(c === sel.coin), onclick: () => choose(c) }, coinIcon(c, 24), " ", c)));
+    pairRow.replaceChildren(...pairsFor(sel.coin).map((p) => {
+      const [a, b] = p.split("-");
+      return h("button", { type: "button", class: "mk-btn", "aria-pressed": String(p === sel.pair), onclick: () => choose(sel.coin, p) }, coinIcon(a, 18), " ", pairLabel(p));
+    }));
+  }
+  function drawHead() {
+    const [a, b] = sel.pair.split("-");
+    const v = books.get(sel.pair);
+    const ask = v?.asks[0], bid = v?.bids[0];
+    const stat = (label, value, cls) => h("div", { class: "stat" }, h("span", { class: "muted" }, label), h("strong", { class: `num ${cls || ""}` }, value));
+    head.replaceChildren(
+      h("h2", { class: "mk-pair" }, coinIcon(a, 34), " ", pairLabel(sel.pair)),
+      h("div", { class: "stats" },
+        stat(`Best buy (${a})`, bid ? `${groupText(plainPrice(bid.price))} ${b}` : "–", "buyc"),
+        stat(`Best sell (${a})`, ask ? `${groupText(plainPrice(ask.price))} ${b}` : "–", "sellc"),
+        stat("Spread", spreadText(ask, bid) ?? "–"),
+        stat("Active offers", String(v ? v.asks.length + v.bids.length : 0))));
+  }
+  function bookCard(kind, rows, base, quote, empty) {
+    const buying = kind === "ask"; // the maker sells: the person buys
+    return h("div", { class: `card mk-book ${buying ? "sells" : "buys"}` },
+      h("h3", {}, buying ? ["Sell ", coinLabel(base), h("span", { class: "muted" }, " (you buy)")] : ["Buy ", coinLabel(base), h("span", { class: "muted" }, " (you sell)")]),
+      rows.length ? h("table", {}, h("thead", {}, h("tr", {}, [`Amount (${base})`, `Price (${quote})`, `Total (${quote})`, ""].map((t) => h("th", { scope: "col", class: t ? "num" : "" }, t)))),
+        h("tbody", {}, rows.map((o) => h("tr", {},
+          h("td", { class: "num" }, groupText(fmtUnits(o.base_amount_units, base))),
+          h("td", { class: "num" }, h("strong", {}, groupText(plainPrice(o.price)))),
+          h("td", { class: "num" }, groupText(quoteTotal(fmtUnits(o.base_amount_units, base), o.price) ?? "")),
+          h("td", { class: "act" }, o.own ? h("span", { class: "tag" }, "yours") : [
+            o.unconfirmed ? h("span", { class: "tag warn", title: "dexd remembered this offer from before it restarted and no peer has confirmed it yet. It may already be taken or cancelled." }, "saved") : null, " ",
+            h("button", { type: "button", class: `small ${buying ? "buy" : "sell"}`, "aria-label": `${buying ? "Buy" : "Sell"} ${base} from this offer`, onclick: () => openTake(o, base, quote) }, buying ? "Buy" : "Sell")])))))
+        : h("p", { class: "muted" }, empty));
+  }
+  function drawBook() {
+    const [a, b] = sel.pair.split("-");
+    const v = books.get(sel.pair);
+    const none = (what) => peerCount === 0 ? "dexd is not connected to any other dexd yet. Offers appear once it finds peers." : `Nobody is ${what} right now.`;
+    bookBox.replaceChildren(v ? [bookCard("ask", v.asks, a, b, none("selling")), bookCard("bid", v.bids, a, b, none("buying"))] : h("p", { class: "muted" }, "Loading offers…"));
+  }
+  function drawOverview() {
+    overview.replaceChildren(h("h2", {}, "Markets overview"), h("table", {},
+      h("thead", {}, h("tr", {}, ["Pair", "Best buy", "Best sell", "Spread", "Offers", ""].map((t) => h("th", { scope: "col", class: t === "Pair" || !t ? "" : "num" }, t)))),
+      h("tbody", {}, pairs.map((p) => {
+        const [a, b] = p.split("-");
+        const v = books.get(p);
+        const ask = v?.asks[0], bid = v?.bids[0];
+        const cellp = (o, cls) => h("td", { class: `num ${cls}` }, o ? `${groupText(plainPrice(o.price))} ${b}` : "–");
+        return h("tr", { class: p === sel.pair ? "on" : "" },
+          h("td", {}, coinIcon(a, 20), " ", pairLabel(p)), cellp(bid, "buyc"), cellp(ask, "sellc"),
+          h("td", { class: "num" }, spreadText(ask, bid) ?? "–"), h("td", { class: "num" }, String(v ? v.asks.length + v.bids.length : 0)),
+          h("td", { class: "act" }, h("button", { type: "button", class: "secondary small", "aria-label": `Trade ${pairLabel(p)}`, onclick: () => { choose(a, p); window.scrollTo(0, 0); } }, "Trade")));
+      }))));
+  }
+  function drawAll() { drawPicker(); drawHead(); drawBook(); drawOverview(); offerWords(); }
+  const redraw = serial(async () => drawAll());
+  async function drawBooks() {
+    try {
+      peerCount = await rpc("net.info").then((n) => (n.peers || []).length).catch(() => null);
+      await Promise.all(pairs.map(async (p) => {
+        await rpc("book.watch", { pair: p }).catch(() => {}); // starts listening for this pair's offers
+        books.set(p, await rpc("book.get", { pair: p }));
+      }));
+      drawAll();
+    } catch (e) {
+      bookBox.replaceChildren(errorBox(e));
+    }
+  }
+
+  page("Markets", backupBanner(), h("h1", { class: "sr-only" }, "Markets"),
+    h("div", { class: "mk-pick" }, h("h2", {}, "Trading pairs"), coinRow, pairRow),
+    head,
+    h("div", { class: "mk-layout" }, bookBox, offerForm),
+    overview);
+  drawAll();
+  loadSuggestion();
+  rpc("wallet.balance").then((bs) => { for (const x of bs) held[x.coin] = x.confirmed; offerWords(); }).catch(() => {});
+  rpc("orders.list").then((l) => { mineList = l; offerWords(); }).catch(() => {});
+  await drawBooks();
+  every(15000, () => { drawBooks(); });
+  listen("book.subscribe", {}, (n) => {
+    if (n.kind === "own") { mineList = n.own; offerWords(); drawBooks(); }
+    else if (n.kind === "book") { books.set(n.pair, n.book); redraw().catch(() => {}); }
+    else if (n.kind === "missed") drawBooks();
+  });
+}
+
+// ---------------------------------------------------------------- my offers
+
+async function viewMyOffers() {
+  const err = h("div");
+  const mine = h("div");
+  const swapsBox = h("div");
+  const pausedNote = h("div", { "aria-live": "polite" });
   async function drawSwaps() {
     const running = (await rpc("swaps.list")).filter((x) => !x.finished);
     swapsBox.replaceChildren(running.length === 0 ? "" : h("div", { class: "card" },
@@ -1634,19 +1572,13 @@ async function viewOffers() {
       h("p", { class: "muted" }, "Open one to follow it step by step. dexd keeps going if you close this page."),
       h("ul", { class: "swaplist" }, running.map((x) => swapItem(x)))));
   }
-  async function drawMine() {
-    const list = await rpc("orders.list");
-    showMine(list);
-  }
   function showMine(list) {
-    mineList = list;
-    words();
     const paused = list.filter((o) => o.until_cancelled && !o.live).length;
     pausedNote.replaceChildren(paused === 0 ? "" : h("div", { class: "alert warn" },
       paused === 1 ? "One of your offers is paused: other people cannot see it right now." : `${paused} of your offers are paused: other people cannot see them right now.`,
       h("span", { class: "fix" }, S.wallet?.unlocked ? "dexd is signing them again. They should be back within a minute." : "Unlock your wallet and they come back by themselves.")));
     if (!list.length) {
-      mine.replaceChildren(h("div", { class: "card muted" }, "You have no offers right now."));
+      mine.replaceChildren(h("div", { class: "card muted" }, "You have no offers right now. ", h("a", { href: "#/markets" }, "Make one on Markets"), "."));
       return;
     }
     mine.replaceChildren(h("div", { class: "card" }, h("table", { class: "offers" },
@@ -1656,138 +1588,20 @@ async function viewOffers() {
           await rpc("orders.cancel", { order_id: o.order_id });
           say("Offer cancelled.");
           drawMine();
-          drawBook();
         } catch (e) {
-          createError.replaceChildren(errorBox(e));
+          err.replaceChildren(errorBox(e));
         }
-      }))),
-    )));
+      }))))));
   }
-
-  // The book reads like an exchange's: price, amount and a running total from the best price outwards. (dexd only
-  // shows what peers have announced; nothing here is held by a central server.)
-  // Starting a swap straight from one offer in the book (dexd's swaps.take): the person sees exactly what they give
-  // and get, may take a smaller part when the offer allows it, and confirms. The panel lives outside the book so a
-  // live refresh of the book does not wipe it.
-  const takeSlot = h("div");
-  function openTake(o, base, quote) {
-    const sells = o.side === "sell"; // the maker sells the first coin: the person buys it
-    const err = h("div");
-    const amt = h("input", { id: "take-amt", inputmode: "decimal", autocomplete: "off", value: fmtUnits(o.base_amount_units, base) });
-    const sum = h("div", { class: "notice", "aria-live": "polite" });
-    const minTxt = fmtUnits(o.min_base_amount_units, base), maxTxt = fmtUnits(o.base_amount_units, base);
-    const go = h("button", { type: "submit" }, "Start swap");
-    const no = h("button", { type: "button", class: "secondary" }, "Not now");
-    const words = () => {
-      const x = toScaled(amt.value);
-      const total = x && x > 0n ? quoteTotal(amt.value.trim(), o.price) : null;
-      if (total === null) { sum.replaceChildren("Type how much you want."); return; }
-      const give = sells ? `about ${total} ${quote}` : `${amt.value.trim()} ${base}`;
-      const get = sells ? `${amt.value.trim()} ${base}` : `about ${total} ${quote}`;
-      sum.replaceChildren("You give ", h("strong", {}, give), " and you receive ", h("strong", {}, get), " at ", h("strong", {}, plainPrice(o.price)), ` ${quote} for each ${base}. Network fees come on top.`);
-    };
-    amt.addEventListener("input", words);
-    words();
-    const form = h("form", { class: "card", autocomplete: "off" },
-      h("h2", {}, sells ? `Buy ${base} with ${quote}` : `Sell ${base} for ${quote}`),
-      h("label", { for: "take-amt" }, "How much ", coinLabel(base), h("span", { class: "hint" }, minTxt === maxTxt ? ` (this offer is for ${maxTxt} only)` : ` (from ${minTxt} to ${maxTxt})`)),
-      amt,
-      sum,
-      h("div", { class: "notice" }, "dexd must stay running until the swap is done. If something goes wrong, your coins come back to you automatically."),
-      err,
-      h("div", { class: "actions" }, go, no));
-    no.addEventListener("click", () => takeSlot.replaceChildren());
-    form.addEventListener("submit", async (ev) => {
-      ev.preventDefault();
-      const swap = await guarded(err, go, () => rpc("swaps.take", { order_id: o.order_id, amount: amt.value.trim() }));
-      if (swap) { say("Swap started."); location.hash = `#/swap/${swap.swap_id}`; }
-    });
-    takeSlot.replaceChildren(form);
-    form.scrollIntoView({ block: "nearest" });
-    amt.focus();
-  }
-  const bookTable = (title, rows, empty, base, quote) => {
-    let running = 0n;
-    return h("div", { class: "card" }, h("h2", {}, title), rows.length
-      ? h("table", {}, h("thead", {}, h("tr", {}, [`Price (${quote} for 1 ${base})`, `Amount offered (${base})`, `Whole offer (${quote})`, `Running total (${base})`, ""].map((t) => h("th", { scope: "col", class: t ? "num" : "" }, t)))),
-        h("tbody", {}, rows.map((o) => {
-          running += BigInt(o.base_amount_units);
-          return h("tr", {}, h("td", { class: "num" }, groupText(plainPrice(o.price))), h("td", { class: "num" }, groupText(fmtUnits(o.base_amount_units, base)), worthEl(o.base_amount_units, base)), h("td", { class: "num" }, groupText(quoteTotal(fmtUnits(o.base_amount_units, base), o.price) ?? "")), h("td", { class: "num" }, groupText(fmtUnits(running, base))), h("td", {}, o.own ? h("span", { class: "tag" }, "yours") : [o.unconfirmed ? h("span", { class: "tag warn", title: "dexd remembered this offer from before it restarted and no peer has confirmed it yet. It may already be taken or cancelled. It clears by itself, or disappears, once peers have been heard from." }, "saved") : null, " ", h("button", { type: "button", class: "secondary", "aria-label": `${o.side === "sell" ? "Buy" : "Sell"} ${base} from this offer`, onclick: () => openTake(o, base, quote) }, o.side === "sell" ? "Buy" : "Sell")]));
-        })))
-      : h("p", { class: "muted" }, empty));
-  };
-  /** One line like an exchange's header: best buy, best sell, the gap between them. */
-  function marketLine(v) {
-    const [a, b] = v.pair.split("-");
-    const ask = v.asks[0], bid = v.bids[0];
-    const parts = [];
-    if (ask) parts.push(h("span", {}, `You can buy ${a} for `, h("strong", { class: "num" }, groupText(plainPrice(ask.price))), ` ${b}`));
-    if (bid) parts.push(h("span", {}, `You can sell ${a} for `, h("strong", { class: "num" }, groupText(plainPrice(bid.price))), ` ${b}`));
-    const x = ask && toScaled(ask.price), y = bid && toScaled(bid.price);
-    if (x && y && x >= y && x > 0n) parts.push(h("span", {}, "Difference ", h("strong", { class: "num" }, groupText(fmtScaled(x - y))), ` ${b} (${((x - y) * 10000n) / x / 100n}.${String((((x - y) * 10000n) / x) % 100n).padStart(2, "0")}%)`));
-    else if (x && y) parts.push(h("span", { class: "tag warn" }, "Buy and sell prices overlap"));
-    if (!parts.length) return null;
-    return h("div", { class: "notice row" }, h("span", { class: "fixed muted" }, coinLabel(a), " / ", coinLabel(b)), parts);
-  }
-  const bookFoot = () => h("p", { class: "muted" }, "Press Buy or Sell on an offer to swap with it. The Swap page picks the best offers for you.");
-  const noBookOffers = () => peerCount === 0
-    ? "dexd is not connected to any other dexd yet, so there is nothing to show. Offers appear here once it finds peers."
-    : "Nobody is offering anything right now. Make the first offer above.";
-  function bookBlock(v) {
-    const [a, b] = v.pair.split("-");
-    const none = (what) => peerCount === 0
-      ? "dexd is not connected to any other dexd yet, so there is nothing to show. Offers appear here once it finds peers."
-      : `Nobody is ${what} right now. Make the first offer above.`;
-    return h("div", {}, marketLine(v),
-      h("div", { class: "grid" },
-        bookTable(["You could buy ", coinLabel(a), " (pay ", coinLabel(b), ")"], v.asks, none("selling"), a, b),
-        bookTable(["You could sell ", coinLabel(a), " (get ", coinLabel(b), ")"], v.bids, none("buying"), a, b),
-      ));
-  }
-  function showBook(v) {
-    book.replaceChildren(bookBlock(v), bookFoot());
-  }
-  /** All pairs: every pair that has an offer, one after another; the others are left out. */
-  function showAllBooks() {
-    const live = pairs.map((p) => allBooks.get(p)).filter((v) => v && (v.asks.length || v.bids.length));
-    if (!live.length) { book.replaceChildren(h("p", { class: "muted" }, noBookOffers())); return; }
-    book.replaceChildren(...live.map((v) => bookBlock(v)), bookFoot());
-  }
-  async function drawBook() {
-    try {
-      peerCount = await rpc("net.info").then((n) => (n.peers || []).length).catch(() => null);
-      if (showingAll()) {
-        await Promise.all(pairs.map(async (p) => {
-          await rpc("book.watch", { pair: p }).catch(() => {}); // starts listening for this pair's offers
-          allBooks.set(p, await rpc("book.get", { pair: p }));
-        }));
-        if (showingAll()) showAllBooks();
-        return;
-      }
-      await rpc("book.watch", { pair: bookPair.value }).catch(() => {});
-      showBook(await rpc("book.get", { pair: bookPair.value }));
-    } catch (e) {
-      book.replaceChildren(errorBox(e));
-    }
-  }
-  bookPair.addEventListener("change", () => {
-    try { localStorage.setItem("dexd.bookall", showingAll() ? "1" : "0"); } catch {}
-    takeSlot.replaceChildren();
-    drawBook();
-  });
-
-  page("Offers", h("h1", {}, "Offers"), h("p", { class: "lead" }, "Offer your coins at your own price and let others come to you, or look at what everyone else is offering."), backupBanner(), form,
-    swapsBox, h("h2", {}, "Your offers"), pausedNote, mine,
-    h("div", { class: "row" }, h("h2", {}, "Everyone's offers"), h("div", { class: "fixed" }, bookPair)), takeSlot, book);
-  await Promise.all([drawMine().catch((e) => mine.replaceChildren(errorBox(e))), drawSwaps().catch(() => {}), drawBook()]);
-  every(15000, () => { drawMine().catch(() => {}); drawSwaps().catch(() => {}); drawBook(); }); // a safety net: the socket normally keeps this current
+  async function drawMine() { showMine(await rpc("orders.list")); }
+  page("My Offers", h("h1", {}, "My Offers"), h("p", { class: "lead" }, "What you have offered to other people. To make a new offer or take someone else's, go to ", h("a", { href: "#/markets" }, "Markets"), "."), backupBanner(), err, swapsBox, pausedNote, mine);
+  await Promise.all([drawMine().catch((e) => mine.replaceChildren(errorBox(e))), drawSwaps().catch(() => {})]);
+  every(15000, () => { drawMine().catch(() => {}); drawSwaps().catch(() => {}); });
   const redrawSwaps = serial(drawSwaps);
   onChange(["swaps"], () => redrawSwaps().catch(() => {}));
   listen("book.subscribe", {}, (n) => {
     if (n.kind === "own") showMine(n.own);
-    else if (n.kind === "book" && showingAll()) { allBooks.set(n.pair, n.book); showAllBooks(); }
-    else if (n.kind === "book" && n.pair === bookPair.value) showBook(n.book);
-    else if (n.kind === "missed") { drawMine().catch(() => {}); drawBook(); }
+    else if (n.kind === "missed") drawMine().catch(() => {});
   });
 }
 
@@ -1796,6 +1610,7 @@ async function viewOffers() {
 async function route() {
   if (S.showingWords) return; // never replace the recovery words before the user has moved on
   stopAll();
+  document.querySelectorAll("dialog.modal").forEach((d) => d.remove());
   readToken();
   if (pairCode) return viewPair();
   if (!token) return connectHelp();
@@ -1812,9 +1627,9 @@ async function route() {
   if (!S.wallet.unlocked) return viewUnlock();
   if (name === "wallet") return viewWallet();
   if (name === "history") return viewHistory();
-  if (name === "offers") return viewOffers();
+  if (name === "offers") return viewMyOffers();
   if (name === "swap" && arg) return viewProgress(arg);
-  return viewSwap();
+  return viewMarkets();
 }
 
 addEventListener("hashchange", route);
