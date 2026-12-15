@@ -105,6 +105,10 @@ pub fn asset_name(program: &str, version: &str) -> Option<String> {
         Some(format!("{program}-{version}-linux-x86_64"))
     } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
         Some(format!("{program}-{version}-windows-x86_64.exe"))
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Some(format!("{program}-{version}-macos-aarch64"))
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        Some(format!("{program}-{version}-macos-x86_64"))
     } else {
         None
     }

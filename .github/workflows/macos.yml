@@ -1,0 +1,81 @@
+# Builds the macOS programs (Intel and Apple Silicon) for a release. Everything else is built and signed on the
+# maintainer's own computer by build.sh; macOS programs need Apple's libraries, so only this part runs here.
+#
+# build.sh starts this for the exact commit it is releasing, waits, downloads the programs, adds them to the signed
+# checksum list and publishes. Nothing here has access to any secret and nothing here publishes anything.
+name: macos
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "The version being released, like 0.1.24 (must match Cargo.toml)"
+        required: true
+      sha:
+        description: "The commit to build"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - name: Check this is the commit and version we were asked for
+        env:
+          VERSION: ${{ inputs.version }}
+          SHA: ${{ inputs.sha }}
+        run: |
+          set -euo pipefail
+          [ "$(git rev-parse HEAD)" = "$SHA" ] || { echo "checked out the wrong commit"; exit 1; }
+          grep -q "^version = \"$VERSION\"" Cargo.toml || { echo "Cargo.toml is not at version $VERSION"; exit 1; }
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add x86_64-apple-darwin aarch64-apple-darwin
+          rustc --version
+      - name: Build
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --target "$t" -p dexd -p dex-cli
+            arch="${t%%-*}"; [ "$arch" = aarch64 ] || arch=x86_64
+            for b in dexd dex-cli; do
+              cp "target/$t/release/$b" "out/$b-$VERSION-macos-$arch"
+              # an Apple Silicon Mac will not start a program without at least this kind of signature
+              codesign --force --sign - "out/$b-$VERSION-macos-$arch"
+            done
+          done
+          file out/*
+          lipo -info out/*
+      - name: Check they run
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          for b in dexd dex-cli; do
+            got=$("out/$b-$VERSION-macos-aarch64" --version | awk '{print $2}')
+            [ "$got" = "$VERSION" ] || { echo "$b (Apple Silicon) says $got"; exit 1; }
+          done
+          # the Intel programs run under Rosetta when the runner has it; not having it is not a failure
+          if arch -x86_64 true 2>/dev/null; then
+            got=$(arch -x86_64 "out/dexd-$VERSION-macos-x86_64" --version | awk '{print $2}')
+            [ "$got" = "$VERSION" ] || { echo "dexd (Intel) says $got"; exit 1; }
+          else
+            echo "note: no Rosetta on this runner, so the Intel programs were built but not run"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: out/*
+          if-no-files-found: error
+          retention-days: 7
