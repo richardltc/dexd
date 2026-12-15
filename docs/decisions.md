@@ -590,3 +590,7 @@ Follows `docs/pairing-proposal.md` and the choices of the same day. What exists 
 - The Swap page's quote-and-pick-the-best-offers flow (`swap.quote`, `swap.start`) is no longer in the page. The RPC methods stay.
 - The mock-up's price chart is drawn from the verified trade feed (`trades.recent`), one dot per finished swap; there is no depth view yet.
 - Built on a separate branch while the look is polished; not in a release yet.
+
+## 2026-12-15: `build.sh` publishes the GitHub release
+- After a good build (tests passed, both platforms checked) `build.sh` commits the version bump, pushes `main` and publishes release `v<version>` on `richardltc/dexd` with both platforms' programs, `SHA256SUMS` and `BUILD-INFO.txt`. It always asks first (`--yes` skips the question, `--no-upload` builds only, `--dry-run` shows the plan). It refuses unless the tree is clean, the branch is `main` and the tests ran. The commit author is the generic "dexd authors"; the token is passed by environment, never on a command line.
+- The branch `markets-page` (one Markets page with a price chart) was merged into `main` the same day.
