@@ -7,7 +7,7 @@
 #   ./build.sh --skip-tests    do not run `cargo test --workspace` first
 #   ./build.sh --only linux    (or --only windows) build one platform
 #   ./build.sh --no-upload     build only: do not publish a GitHub release
-#   ./build.sh --yes           publish without asking first
+#   ./build.sh --yes           publish without asking (the question comes before the build starts)
 #   ./build.sh --dry-run       build, then show what the release would be, but change nothing on GitHub
 #   ./build.sh --make-key      make the release signing key once (kept outside the repository) and show its public half
 #
@@ -17,7 +17,7 @@
 # it can make updates that every installed dexd will accept, and if it is lost, installed copies cannot be updated.
 #
 # After a good build it publishes a GitHub release (default richardltc/dexd, tag v<version>): it commits the version
-# change, pushes main, and uploads both platforms' programs, SHA256SUMS and BUILD-INFO.txt. It asks first. It needs the
+# change, pushes main, and uploads both platforms' programs, SHA256SUMS and BUILD-INFO.txt. It asks first, before the build starts (so you can walk away). It needs the
 # gh tool logged in as the owner (DEX_GH_USER, default richardltc), a clean working tree on branch main, and the tests.
 #
 # If anything fails, Cargo.toml and Cargo.lock are put back exactly as they were, so a failed build uses no version.
@@ -101,6 +101,24 @@ if [ "$BUMP" = 1 ]; then
   version="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3] + 1))"
 else
   version="$current"
+fi
+
+# ---- say what a release would do and ask now, so nobody has to wait for the build to answer
+CONFIRMED=0
+if [ "$UPLOAD" = 1 ]; then
+  tag="v$version"
+  if gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then die "release $tag already exists on $GH_REPO"; fi
+  say "plan: release $tag on $GH_REPO"
+  echo "After the tests pass and both platforms are built and signed, this will: commit the version change,"
+  echo "push main to $GH_REPO, and publish release $tag publicly with the programs, SHA256SUMS and its signature."
+  if [ "$DRY" = 1 ]; then
+    echo "(dry run: it will stop before committing, pushing or publishing)"
+  elif [ "$YES" = 1 ]; then
+    CONFIRMED=1
+  else
+    read -r -p "Publish it as soon as the build succeeds? [y/N] " answer
+    case "$answer" in y|Y|yes|YES) CONFIRMED=1 ;; *) echo "OK: building only, nothing will be published."; UPLOAD=0 ;; esac
+  fi
 fi
 
 BACKUP=$(mktemp -d "${TMPDIR:-/tmp}/dex-build.XXXXXX")
@@ -217,16 +235,12 @@ ls -l "$OUT" | awk 'NR>1 {printf "  %10d  %s\n", $5, $9}'
 if [ "$UPLOAD" = 1 ]; then
   tag="v$version"
   say "release $tag on $GH_REPO"
-  if gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then die "release $tag already exists on $GH_REPO"; fi
-  echo "This will: commit the version change, push main to $GH_REPO, and publish release $tag with the files above."
+  echo "Publishing now (you said yes before the build started)."
   if [ "$DRY" = 1 ]; then
     cp "$BACKUP/Cargo.toml" Cargo.toml; [ -f "$BACKUP/Cargo.lock" ] && cp "$BACKUP/Cargo.lock" Cargo.lock
     echo "(dry run: nothing was committed or published, and Cargo.toml is back at $current)"; exit 0
   fi
-  if [ "$YES" != 1 ]; then
-    read -r -p "Publish it publicly now? [y/N] " answer
-    case "$answer" in y|Y|yes|YES) ;; *) echo "Not published. The build is in dist/$version/ and Cargo.toml is at $version."; exit 0 ;; esac
-  fi
+  [ "$CONFIRMED" = 1 ] || die "not confirmed: refusing to publish"
   # the commit has a generic author, never the person's own name or email; the token goes in by environment, not on a command line
   git add Cargo.toml Cargo.lock
   git diff --cached --quiet || git -c user.name="dexd authors" -c user.email="noreply@users.noreply.github.com" commit -q -m "Release $version"
