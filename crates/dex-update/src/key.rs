@@ -6,7 +6,7 @@
 //! not tell a real release from a fake one. Keys are only ever added (a second key lets the first be retired later).
 //! Each is 64 hex characters (an ed25519 public key).
 
-pub const KEYS_HEX: &[&str] = &[];
+pub const KEYS_HEX: &[&str] = &["9bf56d26509ef64ddc21a035a4b8d6cdb44ecab242534751cfc24ff9af90ab14"];
 
 /// The keys, decoded. A malformed entry is skipped here and caught by the test below.
 pub fn release_keys() -> Vec<[u8; 32]> {
