@@ -877,10 +877,17 @@ impl Node {
 
     /// The id an order has now: itself, or what it was signed again as in the last two minutes.
     fn current_order_id(&self, id: OrderId) -> OrderId {
-        match lock(&self.orders.replaced).get(&id) {
-            Some((new, t)) if t.elapsed() < REPLACED_GRACE && lock(&self.orders.own).contains_key(new) => *new,
-            _ => id,
+        // an order signed again twice in two minutes (renewed, or part-filled by two swaps in a row) is followed to its
+        // newest id; the answer is only used if that order is still ours
+        let replaced = lock(&self.orders.replaced);
+        let mut cur = id;
+        for _ in 0..16 {
+            match replaced.get(&cur) {
+                Some((next, t)) if t.elapsed() < REPLACED_GRACE => cur = *next,
+                _ => break,
+            }
         }
+        if cur != id && lock(&self.orders.own).contains_key(&cur) { cur } else { id }
     }
 
     /// Does the proposal match our order to the unit? If so, takes its amount out of the order and returns it.
@@ -910,8 +917,11 @@ impl Node {
     async fn after_fill(self: &Arc<Self>, order_id: OrderId) {
         let Some(own) = lock(&self.orders.own).remove(&order_id) else { return };
         self.publish_cancel(&own.order.body.pair, order_id).await;
-        if own.remaining >= own.order.body.min_base_amount {
-            self.reissue(own.order.body.clone(), own.remaining, own.original, own.renew, None).await;
+        if own.remaining >= own.order.body.min_base_amount
+            && let Some(new_id) = self.reissue(own.order.body.clone(), own.remaining, own.original, own.renew, None).await
+        {
+            // other takers still see the old id for a while: a take that names it must reach the new order
+            lock(&self.orders.replaced).insert(order_id, (new_id, std::time::Instant::now()));
         }
         let _ = self.save_own();
     }
@@ -972,7 +982,9 @@ impl Node {
             Some(s) => {
                 lock(&self.orders.own).remove(&s.order.id());
                 self.publish_cancel(&s.order.body.pair, s.order.id()).await;
-                self.reissue(s.order.body.clone(), s.remaining.saturating_add(taken), s.original, s.renew, None).await;
+                if let Some(new_id) = self.reissue(s.order.body.clone(), s.remaining.saturating_add(taken), s.original, s.renew, None).await {
+                    lock(&self.orders.replaced).insert(s.order.id(), (new_id, std::time::Instant::now()));
+                }
             }
             None => {
                 let mut b = body.clone();
@@ -1256,6 +1268,24 @@ mod tests {
         // asking again changes nothing: the record is used up
         node.release_fill(&[1; 32], true).await;
         assert_eq!(remaining(&node), vec![10]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_take_of_an_order_signed_again_twice_in_a_row_finds_the_newest() {
+        let (node, _dir) = node();
+        let o = order(&node, 100, 1, 3600);
+        lock(&node.orders.book).insert(o.clone(), unix_now()).unwrap();
+        lock(&node.orders.own).insert(o.id(), Own { order: o.clone(), remaining: 100, original: 100, renew: false });
+        // two swaps in a row take 10 each: the order is signed again after each, and the taker's book still names the first id
+        for _ in 0..2 {
+            let id = *lock(&node.orders.own).keys().next().unwrap();
+            lock(&node.orders.own).get_mut(&id).unwrap().remaining -= 10;
+            node.after_fill(id).await;
+        }
+        let newest = *lock(&node.orders.own).keys().next().unwrap();
+        assert_ne!(newest, o.id());
+        assert_eq!(node.current_order_id(o.id()), newest, "two signings later, the first id still leads to the order");
+        assert_eq!(node.orders_list().iter().map(|o| (o.base_amount_units, o.original_base_amount_units)).collect::<Vec<_>>(), vec![(80, 100)]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
