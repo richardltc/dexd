@@ -4,6 +4,7 @@ description = "dexd's atomic swap engine: a pure state machine for HTLC swaps be
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 dex-types.workspace = true

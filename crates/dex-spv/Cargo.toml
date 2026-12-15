@@ -4,6 +4,7 @@ description = "dexd's light client: speaks each coin's own peer-to-peer protocol
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [features]
 # An in-memory `ChainBackend` for tests of code above this crate (the swap engine).

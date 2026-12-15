@@ -4,6 +4,7 @@ description = "Command-line client for dexd's JSON-RPC interface."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 dex-rpc.workspace = true
