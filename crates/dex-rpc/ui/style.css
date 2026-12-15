@@ -219,4 +219,7 @@ tr.on td { background: var(--info-bg); }
 dialog.modal { border: 1px solid var(--line); border-radius: 14px; background: var(--card); color: var(--text); padding: 1.25rem 1.4rem; width: min(30rem, calc(100vw - 2rem)); }
 dialog.modal::backdrop { background: rgb(0 0 0 / .5); }
 dialog.modal h2 { display: flex; align-items: center; gap: .5rem; }
-@media (max-width: 860px) { .mk-layout { grid-template-columns: minmax(0, 1fr); } .mk-offer { order: -1; } }
+@media (max-width: 860px) { .mk-layout { grid-template-columns: minmax(0, 1fr); } }
+.mk-overview { overflow-x: auto; }
+.mk-overview td, .mk-overview th { white-space: nowrap; }
+@media (max-width: 640px) { .mk-overview .hide-s { display: none; } .stats { gap: .8rem 1.4rem; } .mk-pair { font-size: 1.4rem; } }

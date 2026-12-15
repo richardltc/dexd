@@ -1469,7 +1469,7 @@ async function viewMarkets() {
   const pairRow = h("div", { class: "mk-row small", role: "group", "aria-label": "Pairs" });
   const head = h("div", { class: "mk-head" });
   const bookBox = h("div", { class: "mk-books" });
-  const overview = h("div", { class: "card" });
+  const overview = h("div", { class: "card mk-overview" });
   const pairLabel = (p) => p.replace("-", " / ");
   function drawPicker() {
     coinRow.replaceChildren(...names.map((c) => h("button", { type: "button", class: "mk-btn", "aria-pressed": String(c === sel.coin), onclick: () => choose(c) }, coinIcon(c, 24), " ", c)));
@@ -1513,7 +1513,7 @@ async function viewMarkets() {
   }
   function drawOverview() {
     overview.replaceChildren(h("h2", {}, "Markets overview"), h("table", {},
-      h("thead", {}, h("tr", {}, ["Pair", "Best buy", "Best sell", "Spread", "Offers", ""].map((t) => h("th", { scope: "col", class: t === "Pair" || !t ? "" : "num" }, t)))),
+      h("thead", {}, h("tr", {}, ["Pair", "Best buy", "Best sell", "Spread", "Offers", ""].map((t) => h("th", { scope: "col", class: `${t === "Pair" || !t ? "" : "num"} ${t === "Spread" || t === "Offers" ? "hide-s" : ""}` }, t)))),
       h("tbody", {}, pairs.map((p) => {
         const [a, b] = p.split("-");
         const v = books.get(p);
@@ -1521,7 +1521,7 @@ async function viewMarkets() {
         const cellp = (o, cls) => h("td", { class: `num ${cls}` }, o ? `${groupText(plainPrice(o.price))} ${b}` : "–");
         return h("tr", { class: p === sel.pair ? "on" : "" },
           h("td", {}, coinIcon(a, 20), " ", pairLabel(p)), cellp(bid, "buyc"), cellp(ask, "sellc"),
-          h("td", { class: "num" }, spreadText(ask, bid) ?? "–"), h("td", { class: "num" }, String(v ? v.asks.length + v.bids.length : 0)),
+          h("td", { class: "num hide-s" }, spreadText(ask, bid) ?? "–"), h("td", { class: "num hide-s" }, String(v ? v.asks.length + v.bids.length : 0)),
           h("td", { class: "act" }, h("button", { type: "button", class: "secondary small", "aria-label": `Trade ${pairLabel(p)}`, onclick: () => { choose(a, p); window.scrollTo(0, 0); } }, "Trade")));
       }))));
   }
