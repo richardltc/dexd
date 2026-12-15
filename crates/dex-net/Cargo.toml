@@ -4,6 +4,7 @@ description = "dexd's peer network: encrypted connections between dexd instances
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 dex-types.workspace = true

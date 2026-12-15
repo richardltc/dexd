@@ -4,6 +4,7 @@ description = "Test helper: runs real coin daemons on regtest in scratch folders
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish = false
 
 [dependencies]

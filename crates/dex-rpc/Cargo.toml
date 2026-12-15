@@ -4,6 +4,7 @@ description = "dexd's JSON-RPC 2.0 interface (HTTP and WebSocket, localhost-only
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [features]
 default = ["web-ui"]

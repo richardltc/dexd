@@ -4,6 +4,7 @@ description = "Chain rules for dexd: parameters, transactions, addresses and the
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 dex-types.workspace = true

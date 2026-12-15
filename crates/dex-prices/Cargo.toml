@@ -4,6 +4,7 @@ description = "Optional outside price hints (CoinGecko and CoinPaprika) used onl
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 serde_json.workspace = true

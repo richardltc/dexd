@@ -4,6 +4,7 @@ description = "dexd's embedded database (redb): settings, swaps, orders, peers, 
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 dex-types.workspace = true

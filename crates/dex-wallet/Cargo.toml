@@ -4,6 +4,7 @@ description = "dexd's HD wallet: BIP39 recovery words, BIP32 keys, encrypted key
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 dex-types.workspace = true
