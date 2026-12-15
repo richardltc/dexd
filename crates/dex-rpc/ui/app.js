@@ -1287,37 +1287,63 @@ function quoteTotal(amountText, priceText) {
   return x === null || y === null ? null : fmtScaled((x * y) / 100000000n);
 }
 
-/** Cancelling needs a second press within five seconds, so a stray tap does not remove an offer. */
+/**
+ * Cancelling needs a second press within eight seconds, so a stray tap does not remove an offer. The first press says what
+ * a cancel does (and does not do), in a live region so a screen reader hears it too.
+ */
 function cancelButton(o, onCancel) {
-  let timer = null;
+  let timer = null, clear = null;
+  const note = h("span", { class: "cancel-note", role: "status" });
   const b = h("button", { type: "button", class: "danger", "aria-label": `Cancel offer: ${o.summary}` }, "Cancel");
+  const reset = (text) => {
+    timer = null;
+    b.textContent = "Cancel";
+    b.setAttribute("aria-label", `Cancel offer: ${o.summary}`);
+    note.textContent = text;
+    clearTimeout(clear);
+    if (text) clear = setTimeout(() => { note.textContent = ""; }, 3000);
+  };
   b.addEventListener("click", () => {
     if (timer === null) {
+      clearTimeout(clear);
       b.textContent = "Yes, cancel it";
       b.setAttribute("aria-label", `Confirm: cancel offer ${o.summary}`);
-      timer = setTimeout(() => { timer = null; b.textContent = "Cancel"; b.setAttribute("aria-label", `Cancel offer: ${o.summary}`); }, 5000);
+      note.textContent = "This removes the offer. Your coins stay in your wallet, and a swap that has already started carries on.";
+      timer = setTimeout(() => reset("Not cancelled."), 8000);
       return;
     }
     clearTimeout(timer);
     timer = null;
+    note.textContent = "Cancelling…";
     onCancel();
   });
-  return b;
+  return h("div", { class: "cancelwrap" }, note, b);
 }
 
 function offerRow(o, onCancel) {
   const [base, quote] = o.pair.split("-");
   const amount = fmtUnits(o.base_amount_units, base);
   const total = quoteTotal(amount, o.price);
-  // what the person ends up with when the whole offer is taken: selling gives the second coin, buying gives the first
-  const gets = o.side === "sell" ? (total === null ? "" : `${total} ${quote}`) : `${amount} ${base}`;
+  const baseText = `${amount} ${base}`;
+  const quoteText = total === null ? "" : `${total} ${quote}`;
+  // selling gives the first coin and gets the second; buying is the other way round. Both amounts are shown, so the
+  // row reads the same whichever way the offer goes.
+  const [give, get] = o.side === "sell" ? [baseText, quoteText] : [quoteText, baseText];
   const cell = (label, content, cls) => h("td", { "data-label": label, class: cls || null }, content);
+  // a part-filled offer says how much of it has gone: the amounts in the row are what is left
+  const made = o.original_base_amount_units, left = o.base_amount_units;
+  const taken = o.own && made > left
+    ? h("span", { class: "sub" }, `${fmtUnits(made - left, base)} of ${fmtUnits(made, base)} ${base} taken. The amounts here are what is left.`)
+    : null;
+  const paused = o.own && o.until_cancelled && !o.live;
+  const status = paused ? h("span", { class: "tag warn" }, "Paused")
+    : o.own && o.until_cancelled ? "Open until you cancel" : `Open until ${when(o.expires_at)}`;
   return h("tr", {},
-    cell("", o.side === "sell" ? "Selling" : "Buying", "kind"),
-    cell("Amount", groupText(`${fmtUnits(o.base_amount_units, base)} ${base}`), "num"),
-    cell("Price", groupText(plainPrice(o.price)), "num"),
-    cell("You get", groupText(gets), "num"),
-    cell("Open until", o.own && o.until_cancelled ? (o.live ? "Until you cancel" : h("span", { class: "tag warn" }, "Paused: unlock your wallet")) : when(o.expires_at)),
+    cell("Offer", [h("strong", {}, `${o.side === "sell" ? "Selling" : "Buying"} ${base}`), h("span", { class: "muted" }, ` for ${quote}`), taken], "kind"),
+    cell("You give", groupText(give), "num"),
+    cell("You get", groupText(get), "num"),
+    cell("Price", groupText(`${plainPrice(o.price)} ${quote} per ${base}`), "num"),
+    cell("Status", status),
     cell("", onCancel ? cancelButton(o, onCancel) : o.own ? h("span", { class: "tag" }, "yours") : null, "act"),
   );
 }
@@ -1695,8 +1721,8 @@ async function viewMyOffers() {
       mine.replaceChildren(h("div", { class: "card muted" }, "You have no offers right now. ", h("a", { href: "#/markets" }, "Make one on Markets"), "."));
       return;
     }
-    mine.replaceChildren(h("div", { class: "card" }, h("table", { class: "offers" },
-      h("thead", {}, h("tr", {}, ["", "Amount", "Price", "You get", "Open until", ""].map((t) => h("th", { scope: "col" }, t)))),
+    mine.replaceChildren(h("div", { class: "card" }, h("table", { class: "offers", "aria-label": "Your offers" },
+      h("thead", {}, h("tr", {}, ["Offer", "You give", "You get", "Price", "Status", "Cancel"].map((t, i) => h("th", { scope: "col", class: i === 5 ? "sr" : (i === 1 || i === 2 || i === 3 ? "num" : null) }, t)))),
       h("tbody", {}, list.map((o) => offerRow(o, async () => {
         try {
           await rpc("orders.cancel", { order_id: o.order_id });
@@ -1708,7 +1734,7 @@ async function viewMyOffers() {
       }))))));
   }
   async function drawMine() { showMine(await rpc("orders.list")); }
-  page("My Offers", h("h1", {}, "My Offers"), h("p", { class: "lead" }, "What you have offered to other people. To make a new offer or take someone else's, go to ", h("a", { href: "#/markets" }, "Markets"), "."), backupBanner(), err, swapsBox, pausedNote, mine);
+  page("My Offers", h("h1", {}, "My Offers"), h("p", { class: "lead" }, "What you have offered to other people. To make a new offer or take someone else's, go to ", h("a", { href: "#/markets" }, "Markets"), "."), backupBanner(), err, pausedNote, swapsBox, mine);
   await Promise.all([drawMine().catch((e) => mine.replaceChildren(errorBox(e))), drawSwaps().catch(() => {})]);
   every(15000, () => { drawMine().catch(() => {}); drawSwaps().catch(() => {}); });
   const redrawSwaps = serial(drawSwaps);

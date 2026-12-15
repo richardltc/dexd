@@ -107,8 +107,8 @@ code { background: var(--bg); padding: .05rem .35rem; border-radius: 5px; }
 @media (max-width: 640px) {
   main { padding: 1rem .75rem 3rem; }
   .top { padding: .6rem .75rem; gap: .5rem; }
-  nav { order: 3; flex: 1 0 100%; flex-wrap: nowrap; overflow-x: auto; }
-  nav a { padding: .6rem .8rem; white-space: nowrap; }
+  nav { order: 3; flex: 1 0 100%; flex-wrap: wrap; }
+  nav a { padding: .7rem .8rem; white-space: nowrap; flex: 1 1 auto; text-align: center; }
   .lockstate { margin-left: 0; }
   input, select, textarea, button, .button { min-height: 2.75rem; font-size: 1rem; }
   button, .button { padding: .6rem 1rem; }
@@ -174,7 +174,8 @@ output.total { display: block; padding: .55rem .7rem; border: 1px solid var(--li
   table.offers tr { border: 1px solid var(--line); border-radius: 10px; padding: .6rem .8rem; margin-bottom: .6rem; }
   table.offers td { display: flex; justify-content: space-between; gap: 1rem; padding: .2rem 0; border: 0; text-align: right; }
   table.offers td::before { content: attr(data-label); color: var(--muted); text-align: left; }
-  table.offers td.kind { font-weight: 700; justify-content: flex-start; }
+  table.offers td.kind { justify-content: flex-start; text-align: left; padding-bottom: .35rem; }
+  table.offers td.kind::before { content: none; }
   table.offers td.act { justify-content: flex-end; padding-top: .4rem; }
 }
 
@@ -206,7 +207,11 @@ output.total { display: block; padding: .55rem .7rem; border: 1px solid var(--li
 .mk-book.sells h3 { background: var(--sell-bg); color: var(--sell); }
 .mk-book.buys h3 { background: var(--buy-bg); color: var(--buy); }
 .mk-book th.num, .mk-book td.num, #app table th.num, #app table td.num { text-align: right; }
-td.act { text-align: right; white-space: nowrap; }
+td.act { text-align: right; }
+.cancelwrap { display: flex; flex-direction: column; align-items: flex-end; gap: .3rem; }
+.sub { display: block; font-size: .85rem; color: var(--muted); margin-top: .15rem; font-weight: 400; }
+.cancel-note { font-size: .85rem; color: var(--muted); max-width: 26ch; text-align: right; }
+.cancel-note:empty { display: none; }
 button.small { padding: .2rem .8rem; font-size: .9rem; }
 button.buy, button.sell { background: transparent; }
 button.buy { color: var(--buy); border-color: var(--buy); } button.sell { color: var(--sell); border-color: var(--sell); }

@@ -53,6 +53,9 @@ struct Own {
     order: SignedOrder,
     /// What can still be taken (BASE smallest units).
     remaining: u64,
+    /// What the offer was made for, kept through every signing again and every part-fill, so the person can see how much of
+    /// it has been taken. Never less than `remaining`.
+    original: u64,
     /// "Until cancelled": dexd signs the order again before it expires, for as long as it runs, the wallet is unlocked and
     /// the coins are there. The network still only ever sees an order that lives ten minutes, so an offer from a dexd that has
     /// gone away disappears from other people's books within ten minutes.
@@ -90,7 +93,12 @@ pub struct OrderInfo {
     pub pair: String,
     /// `sell` or `buy`, of the pair's first coin.
     pub side: String,
+    /// What can still be taken. For your own order this is what is left after part-fills.
     pub base_amount_units: u64,
+    /// What the order was made for. Your own order only is ever less than this after it was part-filled (what is left plus
+    /// what swaps have taken and not given back); for anyone else's order, and for your own order saved by an older dexd, it
+    /// equals `base_amount_units`.
+    pub original_base_amount_units: u64,
     pub min_base_amount_units: u64,
     /// Quote coins per base coin, 8 decimals.
     pub price: String,
@@ -177,6 +185,7 @@ fn info_of(o: &SignedOrder, own: bool, remaining: Option<u64>) -> Option<OrderIn
         pair: o.body.pair.clone(),
         side: side.into(),
         base_amount_units: amount,
+        original_base_amount_units: amount,
         min_base_amount_units: o.body.min_base_amount,
         price: price.clone(),
         expires_at: o.body.expires_at,
@@ -335,20 +344,23 @@ impl Node {
     /// Loads saved orders and starts the loops that keep the book fresh. Call once, after `start_p2p`.
     pub async fn start_orders(self: &Arc<Self>) {
         let raw = self.store.get_meta(OWN_ORDERS_KEY).ok().flatten();
-        // the newest format has a third column (until cancelled); older files have two
-        let saved: Vec<(Vec<u8>, u64, bool)> = raw
+        // the newest format has a fourth column (what the offer was made for) and a third (until cancelled); older files
+        // have three or two. Where the original amount was never saved, it is taken to be what is left.
+        let saved: Vec<(Vec<u8>, u64, bool, u64)> = raw
             .as_ref()
-            .and_then(|b| ciborium::from_reader::<Vec<(Vec<u8>, u64, bool)>, _>(&b[..]).ok())
-            .or_else(|| raw.as_ref().and_then(|b| ciborium::from_reader::<Vec<(Vec<u8>, u64)>, _>(&b[..]).ok()).map(|v| v.into_iter().map(|(b, r)| (b, r, false)).collect()))
+            .and_then(|b| ciborium::from_reader::<Vec<(Vec<u8>, u64, bool, u64)>, _>(&b[..]).ok())
+            .or_else(|| raw.as_ref().and_then(|b| ciborium::from_reader::<Vec<(Vec<u8>, u64, bool)>, _>(&b[..]).ok()).map(|v| v.into_iter().map(|(b, r, n)| (b, r, n, r)).collect()))
+            .or_else(|| raw.as_ref().and_then(|b| ciborium::from_reader::<Vec<(Vec<u8>, u64)>, _>(&b[..]).ok()).map(|v| v.into_iter().map(|(b, r)| (b, r, false, r)).collect()))
             .unwrap_or_default();
         let now = unix_now();
-        for (bytes, remaining, renew) in saved {
+        for (bytes, remaining, renew, original) in saved {
+            let original = original.max(remaining);
             let Ok(o) = SignedOrder::from_bytes(&bytes) else { continue };
             if o.check(now).is_ok() && lock(&self.orders.book).insert(o.clone(), now).is_ok() {
-                lock(&self.orders.own).insert(o.id(), Own { order: o, remaining, renew });
+                lock(&self.orders.own).insert(o.id(), Own { order: o, remaining, original, renew });
             } else if renew && o.body.expires_at <= now {
                 // it ran out while dexd was off: keep it, hidden from others, and sign it again once the wallet is unlocked
-                lock(&self.orders.own).insert(o.id(), Own { order: o, remaining, renew });
+                lock(&self.orders.own).insert(o.id(), Own { order: o, remaining, original, renew });
             }
         }
         // swaps that ended while dexd was down still owe their share back to the order book
@@ -569,7 +581,7 @@ impl Node {
             if lock(&self.orders.own).remove(&id).is_none() {
                 continue;
             }
-            if let Some(new_id) = self.reissue(own.order.body.clone(), own.remaining, true, Some(DEFAULT_LIFETIME)).await {
+            if let Some(new_id) = self.reissue(own.order.body.clone(), own.remaining, own.original, true, Some(DEFAULT_LIFETIME)).await {
                 lock(&self.orders.replaced).insert(id, (new_id, std::time::Instant::now()));
             }
             self.publish_cancel(&own.order.body.pair, id).await;
@@ -595,7 +607,7 @@ impl Node {
     }
 
     fn save_own(&self) -> Result<(), DexError> {
-        let rows: Vec<(Vec<u8>, u64, bool)> = lock(&self.orders.own).values().map(|o| (o.order.to_bytes(), o.remaining, o.renew)).collect();
+        let rows: Vec<(Vec<u8>, u64, bool, u64)> = lock(&self.orders.own).values().map(|o| (o.order.to_bytes(), o.remaining, o.renew, o.original)).collect();
         let mut bytes = Vec::new();
         ciborium::into_writer(&rows, &mut bytes).map_err(|e| DexError::new(ErrorCode::Storage, format!("cannot encode orders: {e}")))?;
         self.store.set_meta(OWN_ORDERS_KEY, &bytes)
@@ -690,7 +702,7 @@ impl Node {
     }
 
     pub fn orders_list(&self) -> Vec<OrderInfo> {
-        let mut v: Vec<(u64, OrderInfo)> = lock(&self.orders.own).values().filter_map(|o| info_of(&o.order, true, Some(o.remaining)).map(|mut i| { i.until_cancelled = o.renew; (o.order.body.created_at, i) })).collect();
+        let mut v: Vec<(u64, OrderInfo)> = lock(&self.orders.own).values().filter_map(|o| info_of(&o.order, true, Some(o.remaining)).map(|mut i| { i.until_cancelled = o.renew; i.original_base_amount_units = o.original.max(o.remaining); (o.order.body.created_at, i) })).collect();
         v.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
         v.into_iter().map(|(_, i)| i).collect()
     }
@@ -761,7 +773,7 @@ impl Node {
 
         let id = order.id();
         lock(&self.orders.book).insert(order.clone(), now).map_err(|e| bad(e.to_string()))?;
-        lock(&self.orders.own).insert(id, Own { order: order.clone(), remaining: amount.0, renew });
+        lock(&self.orders.own).insert(id, Own { order: order.clone(), remaining: amount.0, original: amount.0, renew });
         self.save_own()?;
         self.watch_pair(&pair).await?;
         self.publish_order(&order).await;
@@ -899,14 +911,14 @@ impl Node {
         let Some(own) = lock(&self.orders.own).remove(&order_id) else { return };
         self.publish_cancel(&own.order.body.pair, order_id).await;
         if own.remaining >= own.order.body.min_base_amount {
-            self.reissue(own.order.body.clone(), own.remaining, own.renew, None).await;
+            self.reissue(own.order.body.clone(), own.remaining, own.original, own.renew, None).await;
         }
         let _ = self.save_own();
     }
 
     /// Announces an order for `amount` under a new id (the same terms, a fresh nonce). With `lifetime` the order also gets
     /// a new end time that far ahead; without it the end time stays.
-    async fn reissue(self: &Arc<Self>, mut body: dex_net::order::OrderBody, amount: u64, renew: bool, lifetime: Option<u64>) -> Option<OrderId> {
+    async fn reissue(self: &Arc<Self>, mut body: dex_net::order::OrderBody, amount: u64, original: u64, renew: bool, lifetime: Option<u64>) -> Option<OrderId> {
         body.base_amount = amount;
         let mut nonce = [0u8; 8];
         if getrandom::fill(&mut nonce).is_ok()
@@ -920,7 +932,7 @@ impl Node {
             if let Ok(new) = SignedOrder::sign(p2p.identity(), body)
                 && lock(&self.orders.book).insert(new.clone(), unix_now()).is_ok()
             {
-                lock(&self.orders.own).insert(new.id(), Own { order: new.clone(), remaining: amount, renew });
+                lock(&self.orders.own).insert(new.id(), Own { order: new.clone(), remaining: amount, original: original.max(amount), renew });
                 self.publish_order(&new).await;
                 return Some(new.id());
             }
@@ -960,12 +972,12 @@ impl Node {
             Some(s) => {
                 lock(&self.orders.own).remove(&s.order.id());
                 self.publish_cancel(&s.order.body.pair, s.order.id()).await;
-                self.reissue(s.order.body.clone(), s.remaining.saturating_add(taken), s.renew, None).await;
+                self.reissue(s.order.body.clone(), s.remaining.saturating_add(taken), s.original, s.renew, None).await;
             }
             None => {
                 let mut b = body.clone();
                 b.min_base_amount = b.min_base_amount.min(taken);
-                self.reissue(b, taken, false, None).await;
+                self.reissue(b, taken, taken, false, None).await;
             }
         }
         tracing::info!("swap {}: ended without a trade, so {taken} units are on offer again", hex::encode(&swap_id[..4]));
@@ -1114,7 +1126,7 @@ mod tests {
     }
 
     fn put_own(node: &Arc<Node>, o: &SignedOrder, renew: bool) {
-        lock(&node.orders.own).insert(o.id(), Own { order: o.clone(), remaining: 10, renew });
+        lock(&node.orders.own).insert(o.id(), Own { order: o.clone(), remaining: 10, original: 10, renew });
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1153,7 +1165,7 @@ mod tests {
     async fn signing_again_gives_a_new_end_time_and_keeps_the_until_cancelled_flag() {
         let (node, _dir) = node();
         let o = order(&node, 100, 1, 600);
-        node.reissue(o.body.clone(), 7, true, Some(DEFAULT_LIFETIME)).await;
+        node.reissue(o.body.clone(), 7, 100, true, Some(DEFAULT_LIFETIME)).await;
         let own = lock(&node.orders.own);
         let n = own.values().next().unwrap();
         assert!(n.renew && n.remaining == 7);
@@ -1189,7 +1201,7 @@ mod tests {
     async fn a_take_of_the_old_id_finds_the_renewed_order_for_a_short_while() {
         let (node, _dir) = node();
         let o = order(&node, 100, 1, 200);
-        let new_id = node.reissue(o.body.clone(), 100, true, Some(DEFAULT_LIFETIME)).await.unwrap();
+        let new_id = node.reissue(o.body.clone(), 100, 100, true, Some(DEFAULT_LIFETIME)).await.unwrap();
         // nothing recorded yet: the old id means itself
         assert_eq!(node.current_order_id(o.id()), o.id());
         lock(&node.orders.replaced).insert(o.id(), (new_id, std::time::Instant::now()));
@@ -1236,13 +1248,52 @@ mod tests {
         let original = order(&node, 10, 1, 3600);
         // the order was taken 4 of 10 by swap 1: what is left (6) was announced under a new id
         let left = order(&node, 6, 2, 3600);
-        lock(&node.orders.own).insert(left.id(), Own { order: left, remaining: 6, renew: false });
+        lock(&node.orders.own).insert(left.id(), Own { order: left, remaining: 6, original: 10, renew: false });
         record_fill(&node, [1; 32], 4, &original);
         node.release_fill(&[1; 32], true).await;
         assert_eq!(remaining(&node), vec![10], "the 4 units are back in the live order");
+        assert_eq!(node.orders_list().iter().map(|o| (o.base_amount_units, o.original_base_amount_units)).collect::<Vec<_>>(), vec![(10, 10)]);
         // asking again changes nothing: the record is used up
         node.release_fill(&[1; 32], true).await;
         assert_eq!(remaining(&node), vec![10]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_part_filled_order_still_shows_what_it_was_made_for() {
+        let (node, _dir) = node();
+        let o = order(&node, 10, 1, 3600);
+        lock(&node.orders.book).insert(o.clone(), unix_now()).unwrap();
+        lock(&node.orders.own).insert(o.id(), Own { order: o.clone(), remaining: 10, original: 10, renew: true });
+        // a swap takes 4: what is left (6) is signed again under a new id, and the original amount goes with it
+        lock(&node.orders.own).get_mut(&o.id()).unwrap().remaining -= 4;
+        node.after_fill(o.id()).await;
+        let shown: Vec<(u64, u64)> = node.orders_list().iter().map(|o| (o.base_amount_units, o.original_base_amount_units)).collect();
+        assert_eq!(shown, vec![(6, 10)]);
+        // and signed again for the ten-minute renewal
+        let id = *lock(&node.orders.own).keys().next().unwrap();
+        let cur = lock(&node.orders.own).get(&id).cloned().unwrap();
+        node.reissue(cur.order.body.clone(), cur.remaining, cur.original, true, Some(DEFAULT_LIFETIME)).await;
+        assert_eq!(node.orders_list().iter().map(|o| (o.base_amount_units, o.original_base_amount_units)).last(), Some((6, 10)));
+        // it survives a save and a reload
+        node.save_own().unwrap();
+        lock(&node.orders.own).clear();
+        node.start_orders().await;
+        let mut shown: Vec<(u64, u64)> = node.orders_list().iter().map(|o| (o.base_amount_units, o.original_base_amount_units)).collect();
+        shown.dedup();
+        assert_eq!(shown, vec![(6, 10)]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn offers_saved_by_an_older_dexd_load_with_nothing_taken() {
+        let (node, _dir) = node();
+        let o = order(&node, 10, 1, 3600);
+        // the third-column format, from before dexd kept what an offer was made for
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&vec![(o.to_bytes(), 7u64, true)], &mut bytes).unwrap();
+        node.store.set_meta(OWN_ORDERS_KEY, &bytes).unwrap();
+        node.start_orders().await;
+        let shown: Vec<(u64, u64)> = node.orders_list().iter().map(|o| (o.base_amount_units, o.original_base_amount_units)).collect();
+        assert_eq!(shown, vec![(7, 7)]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1283,7 +1334,7 @@ mod tests {
         // an order appears in the book and among ours
         let o = order(&node, 10, 1, 3600);
         lock(&node.orders.book).insert(o.clone(), unix_now()).unwrap();
-        lock(&node.orders.own).insert(o.id(), Own { order: o.clone(), remaining: 10, renew: false });
+        lock(&node.orders.own).insert(o.id(), Own { order: o.clone(), remaining: 10, original: 10, renew: false });
         node.push_book_changes(&mut last, &mut last_own);
         let (a, b) = (rx.try_recv().unwrap(), rx.try_recv().unwrap());
         let (book, own) = if a.kind == "book" { (a, b) } else { (b, a) };
