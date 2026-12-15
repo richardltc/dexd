@@ -6,28 +6,41 @@
 #   ./build.sh --no-bump       rebuild the current version (for example after a fix to this script)
 #   ./build.sh --skip-tests    do not run `cargo test --workspace` first
 #   ./build.sh --only linux    (or --only windows) build one platform
+#   ./build.sh --no-upload     build only: do not publish a GitHub release
+#   ./build.sh --yes           publish without asking first
+#   ./build.sh --dry-run       build, then show what the release would be, but change nothing on GitHub
+#
+# After a good build it publishes a GitHub release (default richardltc/dexd, tag v<version>): it commits the version
+# change, pushes main, and uploads both platforms' programs, SHA256SUMS and BUILD-INFO.txt. It asks first. It needs the
+# gh tool logged in as the owner (DEX_GH_USER, default richardltc), a clean working tree on branch main, and the tests.
 #
 # If anything fails, Cargo.toml and Cargo.lock are put back exactly as they were, so a failed build uses no version.
 # Needs: rustup (with the targets, added automatically) and zig, which does the C compiling and linking for both
-# targets (tools/zig/ holds the small wrappers that make rustc and zig agree). Nothing is committed or published.
+# targets (tools/zig/ holds the small wrappers that make rustc and zig agree). With --no-upload nothing is committed
+# or published.
 
 set -euo pipefail
 cd "$(dirname "$0")"
 ROOT=$PWD
 export PATH="$ROOT/tools/zig:$HOME/.cargo/bin:$PATH"
 
-BUMP=1; TESTS=1; ONLY=""
+BUMP=1; TESTS=1; ONLY=""; UPLOAD=1; YES=0; DRY=0
+GH_USER="${DEX_GH_USER:-richardltc}"; GH_REPO="${DEX_GH_REPO:-richardltc/dexd}"
 while [ $# -gt 0 ]; do
   case "$1" in
     --no-bump) BUMP=0 ;;
     --skip-tests) TESTS=0 ;;
     --only) ONLY="${2:-}"; shift ;;
-    -h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --no-upload) UPLOAD=0 ;;
+    --yes) YES=1 ;;
+    --dry-run) DRY=1 ;;
+    -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $1 (try --help)" >&2; exit 2 ;;
   esac
   shift
 done
 case "$ONLY" in ""|linux|windows) ;; *) echo "--only takes linux or windows" >&2; exit 2 ;; esac
+[ -n "$ONLY" ] && UPLOAD=0 # a release always has both platforms
 
 say() { printf '\n==> %s\n' "$*"; }
 die() { printf '\nERROR: %s\n' "$*" >&2; exit 1; }
@@ -39,6 +52,18 @@ command -v zig >/dev/null || die "zig not found: it is used as the C compiler an
 for t in x86_64-unknown-linux-musl x86_64-pc-windows-gnu; do
   rustup target list --installed | grep -qx "$t" || { say "adding the Rust target $t"; rustup target add "$t"; }
 done
+
+# ---- a release needs a clean tree on main, the tests, and gh logged in as the owner: say so before the long build
+if [ "$UPLOAD" = 1 ]; then
+  command -v gh >/dev/null || die "gh not found (needed to publish the release; use --no-upload to only build)"
+  command -v git >/dev/null || die "git not found"
+  [ "$TESTS" = 1 ] || die "a release must pass the tests: do not combine --skip-tests with a release (or use --no-upload)"
+  [ "$(git rev-parse --abbrev-ref HEAD)" = main ] || die "releases are made from the main branch (you are on $(git rev-parse --abbrev-ref HEAD))"
+  [ -z "$(git status --porcelain)" ] || die "the working tree has uncommitted changes; commit them first so the release matches the code (or use --no-upload)"
+  GH_TOKEN="$(gh auth token --user "$GH_USER" 2>/dev/null)" || die "gh is not logged in as $GH_USER (gh auth login)"
+  [ -n "$GH_TOKEN" ] || die "gh is not logged in as $GH_USER (gh auth login)"
+  export GH_TOKEN
+fi
 
 # ---- version
 current=$(awk '/^\[workspace.package\]/{s=1;next} /^\[/{s=0} s && /^version *=/{gsub(/[" ]/,"",$0); sub(/version=/,"",$0); print; exit}' Cargo.toml)
@@ -145,3 +170,38 @@ fi
 FINISHED=1
 say "done: dist/$version/"
 ls -l "$OUT" | awk 'NR>1 {printf "  %10d  %s\n", $5, $9}'
+
+# ---- publish the release
+if [ "$UPLOAD" = 1 ]; then
+  tag="v$version"
+  say "release $tag on $GH_REPO"
+  if gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then die "release $tag already exists on $GH_REPO"; fi
+  echo "This will: commit the version change, push main to $GH_REPO, and publish release $tag with the files above."
+  if [ "$DRY" = 1 ]; then
+    cp "$BACKUP/Cargo.toml" Cargo.toml; [ -f "$BACKUP/Cargo.lock" ] && cp "$BACKUP/Cargo.lock" Cargo.lock
+    echo "(dry run: nothing was committed or published, and Cargo.toml is back at $current)"; exit 0
+  fi
+  if [ "$YES" != 1 ]; then
+    read -r -p "Publish it publicly now? [y/N] " answer
+    case "$answer" in y|Y|yes|YES) ;; *) echo "Not published. The build is in dist/$version/ and Cargo.toml is at $version."; exit 0 ;; esac
+  fi
+  # the commit has a generic author, never the person's own name or email; the token goes in by environment, not on a command line
+  git add Cargo.toml Cargo.lock
+  git diff --cached --quiet || git -c user.name="dexd authors" -c user.email="noreply@users.noreply.github.com" commit -q -m "Release $version"
+  export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0="" GIT_CONFIG_KEY_1=http.extraheader
+  GIT_CONFIG_VALUE_1="Authorization: Basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"; export GIT_CONFIG_VALUE_1
+  git push "https://github.com/$GH_REPO.git" main
+  notes="$(mktemp)"
+  {
+    echo "dexd $version: a peer-to-peer atomic-swap exchange daemon."
+    echo
+    echo "- Linux (x86_64, static, runs on any distribution): \`dexd-$version-linux-x86_64\`, \`dex-cli-$version-linux-x86_64\`"
+    echo "- Windows 10 or later (x86_64): \`dexd-$version-windows-x86_64.exe\`, \`dex-cli-$version-windows-x86_64.exe\`"
+    echo
+    echo "Run dexd, then \`dex-cli ui\` to open the web page. Check a download against \`SHA256SUMS\` (\`sha256sum -c SHA256SUMS\`)."
+    echo "Back up your recovery words before you trade, and keep dexd running until a swap has finished."
+  } > "$notes"
+  gh release create "$tag" --repo "$GH_REPO" --target "$(git rev-parse HEAD)" --title "dexd $version" --notes-file "$notes" "$OUT"/*
+  rm -f "$notes"
+  say "published: https://github.com/$GH_REPO/releases/tag/$tag"
+fi
