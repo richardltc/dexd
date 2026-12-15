@@ -68,6 +68,9 @@ dexd runs on one network, chosen with `network = "..."` in `dexd.toml` or `--net
 | 1205 | `InvalidTransaction` | Transaction data damaged or not for this coin |
 | 1400 | `NotAllowed` | A paired device calls a method its role does not allow, or its login was removed |
 | 1401 | `PairingFailed` | A pairing code is wrong, already used or expired, or the owner declined |
+| 1700 | `UpdateFailed` | An update could not be checked or installed (no connection, a download that did not match its signed checksum, or a folder dexd cannot write to). Nothing was changed |
+| 1701 | `UpdateUnavailable` | There is nothing to install: no newer release is known, it is already installed and waits for a restart, or this build has no release key or no program for this system |
+| 1702 | `UpdateBlocked` | A swap is running; dexd never updates while one is |
 | 1600 | `ClockWrong` | This computer's clock is 4 minutes or more different from what other computers say, so an offer could not be seen by others; `orders.create` is refused until it is fixed |
 | 1207 | `WalletScanning` | `wallet.send` (also as a dry run) while dexd is still reading blocks for this coin's wallet: the balance is incomplete. Wait for `scanning: false` in `wallet.balance` |
 
@@ -162,6 +165,20 @@ The peer network listens on `[p2p] listen` in `dexd.toml` (default `/ip4/0.0.0.0
 | `net.connect` | `address` (`203.0.113.5:7651`, or a full address ending in `/p2p/<peer id>`, which also checks who answers) | The peer's id. Connects now. A dexd on another network (mainnet, testnet, regtest) is refused. |
 
 When swaps are sent over the network, only messages from a swap's own counterparty are accepted. Messages are acknowledged by the peer; sending retries for 2 minutes in the background.
+
+## update.*
+
+Finding and installing a newer dexd. dexd looks at GitHub (`github.com/richardltc/dexd`, the latest release) 45 seconds after it starts and every 12 hours, only on mainnet, unless `[update] check = false` in dexd.toml. GitHub sees this computer's internet address; nothing about the wallet or swaps is sent.
+
+| Method | Params | Result |
+|---|---|---|
+| `update.status` | | `{enabled, current, latest, available, page, can_install, checked_at, error, installed, note}`. `enabled`: dexd looks by itself. `latest`: the newest release seen. `available`: `latest` is newer than `current`. `page`: the release notes. `can_install`: `update.install` can install it here (it needs a release key built in and a program for this system). `error`: why the last look failed. `installed`: set after an install, the version waiting for a restart. `note`: plain English for the person. Needs only the view role. |
+| `update.check` | | Looks now and returns the same. 1700 `UpdateFailed` if GitHub cannot be reached. Master token only. |
+| `update.install` | | Downloads and installs the newest release, then returns `update.status` (`installed` is set). Master token only. |
+
+What `update.install` checks, before it replaces anything: the release's `SHA256SUMS` file carries a valid ed25519 signature (`SHA256SUMS.sig`) from a release key built into dexd; each program matches its signed checksum; the version is strictly newer than the running one (an old signed release cannot be replayed); and the new program starts and says it is that version. The download is only from GitHub's own hosts over https. The old program is kept as `dexd.previous` (and `dex-cli.previous`), and `dex-cli` beside dexd is replaced too. It never restarts dexd (a running swap is never touched; restart dexd, and unlock the wallet again, to use the new version) and it is refused while a swap is running (1702 `UpdateBlocked`). 1701 `UpdateUnavailable` when there is nothing to install. 1700 when a check failed: nothing was changed. A dexd built without a release key still reports that an update exists, but cannot install it.
+
+`dex-cli update` checks, shows what is new and asks before it installs.
 
 ## trades.*
 

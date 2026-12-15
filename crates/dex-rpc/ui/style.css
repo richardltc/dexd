@@ -234,3 +234,5 @@ svg.chart { width: 100%; height: auto; display: block; }
 .ch-text { fill: var(--muted); font: 11px system-ui, sans-serif; }
 .ch-line { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linejoin: round; }
 .ch-dot { fill: var(--card); stroke: var(--accent); stroke-width: 2; }
+.alert.update { background: var(--info-bg); border-color: var(--accent); color: var(--text); display: flex; flex-wrap: wrap; gap: .4rem .6rem; align-items: center; }
+.alert.update button { padding: .25rem .9rem; }

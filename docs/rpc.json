@@ -1102,6 +1102,45 @@
       }
     },
     {
+      "name": "update.check",
+      "summary": "Looks for a newer release now (this contacts GitHub, which sees this computer's internet address) and returns the same as `update.status`.",
+      "description": "Looks for a newer release now (this contacts GitHub, which sees this computer's internet address) and returns the same as `update.status`. Error 1700 if GitHub cannot be reached or answers nonsense.",
+      "paramStructure": "either",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/UpdateStatus"
+        }
+      }
+    },
+    {
+      "name": "update.install",
+      "summary": "Downloads and installs the newest release.",
+      "description": "Downloads and installs the newest release. It is installed only if its checksum list carries a valid signature from the project's release key, the program matches its signed checksum, the version is newer than the running one and the new program starts and reports that version. The old program is kept as `dexd.previous`. It never restarts dexd (restart it to use the new version) and is refused while a swap is running (1702). 1701 if there is nothing to install, 1700 if something did not check out (nothing is changed then). Returns `update.status`.",
+      "paramStructure": "either",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/UpdateStatus"
+        }
+      }
+    },
+    {
+      "name": "update.status",
+      "summary": "What the last look for a newer release found: `{enabled, current, latest, available, page, can_install, checked_at, error, installed, note}`.",
+      "description": "What the last look for a newer release found: `{enabled, current, latest, available, page, can_install, checked_at, error, installed, note}`. `enabled` is whether dexd looks by itself (`[update] check` in dexd.toml; mainnet only). `note` is plain English for the person when there is something to do or something they cannot do from here.",
+      "paramStructure": "either",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/UpdateStatus"
+        }
+      }
+    },
+    {
       "name": "wallet.backup_challenge",
       "summary": "Picks three word positions for the user to repeat back, to prove they wrote the words down.",
       "description": "Picks three word positions for the user to repeat back, to prove they wrote the words down.",
@@ -2837,6 +2876,100 @@
           "trades"
         ]
       },
+      "UpdateStatus": {
+        "type": "object",
+        "description": "What `update.status` returns.",
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether dexd looks for updates by itself (`[update] check` in dexd.toml; mainnet only)."
+          },
+          "current": {
+            "type": "string",
+            "description": "The version running now."
+          },
+          "latest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The newest release seen at the last look."
+          },
+          "available": {
+            "type": "boolean",
+            "description": "True when `latest` is newer than `current`."
+          },
+          "page": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The release page, with its notes."
+          },
+          "can_install": {
+            "type": "boolean",
+            "description": "True when `update.install` can install `latest` here."
+          },
+          "checked_at": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Unix time of the last look that worked."
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why the last look failed, if it did."
+          },
+          "installed": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Set after an install: this version is in place and starts when dexd is restarted."
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Plain English: what the person should do or why they cannot install from here."
+          }
+        },
+        "required": [
+          "enabled",
+          "current",
+          "available",
+          "can_install"
+        ]
+      },
       "WalletStatus": {
         "type": "object",
         "description": "",
@@ -3125,6 +3258,27 @@
         "message": "ClockWrong",
         "data": {
           "hint": "This computer's clock is several minutes out, so other people would not see your offers. Turn on automatic time in your system settings (or set the clock right), then try again."
+        }
+      },
+      "UpdateFailed": {
+        "code": 1700,
+        "message": "UpdateFailed",
+        "data": {
+          "hint": "The update could not be checked or installed, and nothing was changed. The message says why (no internet, the download did not match its signature, or dexd's folder is not writable). Try again later, or download the release by hand from its page."
+        }
+      },
+      "UpdateUnavailable": {
+        "code": 1701,
+        "message": "UpdateUnavailable",
+        "data": {
+          "hint": "There is nothing to install: no newer release is known (ask with update.check), it is already installed (restart dexd to use it), or this build cannot install updates by itself (the message says which)."
+        }
+      },
+      "UpdateBlocked": {
+        "code": 1702,
+        "message": "UpdateBlocked",
+        "data": {
+          "hint": "A swap is still running. dexd never updates while one is, so that it cannot be interrupted. Wait until swaps.list shows every swap as finished, then try again."
         }
       }
     }

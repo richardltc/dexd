@@ -9,7 +9,7 @@ use dex_types::DexError;
 use jsonrpsee::core::{RpcResult, async_trait};
 use jsonrpsee::types::ErrorObjectOwned;
 
-use crate::api::{PricesRpcServer, PricesView, TradesRpcServer, TradesView, DeviceInfo, DevicesRpcServer, PairOffer, PairRpcServer, PendingPair, EventsRpcServer, BookPair, BookRpcServer, BookView, OrderInfo, OrdersRpcServer, ProposalInfo, NetInfoDto, NetRpcServer, OutMessage, ReceiveResult, Quote, StartResult, SwapEvents, SwapInfo, SwapRpcServer, SwapsRpcServer, BackupChallenge, CoinBalance, CoinStatus, NewAddress, SendResult, WalletTx, CoinsRpcServer, CreatedWallet, NodeInfo, NodeRpcServer, WalletRpcServer, WalletStatus};
+use crate::api::{UpdateRpcServer, UpdateStatus, PricesRpcServer, PricesView, TradesRpcServer, TradesView, DeviceInfo, DevicesRpcServer, PairOffer, PairRpcServer, PendingPair, EventsRpcServer, BookPair, BookRpcServer, BookView, OrderInfo, OrdersRpcServer, ProposalInfo, NetInfoDto, NetRpcServer, OutMessage, ReceiveResult, Quote, StartResult, SwapEvents, SwapInfo, SwapRpcServer, SwapsRpcServer, BackupChallenge, CoinBalance, CoinStatus, NewAddress, SendResult, WalletTx, CoinsRpcServer, CreatedWallet, NodeInfo, NodeRpcServer, WalletRpcServer, WalletStatus};
 
 /// What the RPC methods run against: the node plus the list of method names (for `node.methods`).
 pub struct RpcApi {
@@ -425,6 +425,21 @@ impl TradesRpcServer for Arc<RpcApi> {
 
     async fn announce(&self, enabled: bool) -> RpcResult<TradesView> {
         self.node.trades_set_announce(enabled).map_err(rpc_err)
+    }
+}
+
+#[async_trait]
+impl UpdateRpcServer for Arc<RpcApi> {
+    async fn status(&self) -> RpcResult<UpdateStatus> {
+        Ok(self.node.update_status())
+    }
+
+    async fn check(&self) -> RpcResult<UpdateStatus> {
+        self.node.update_check().await.map_err(rpc_err)
+    }
+
+    async fn install(&self) -> RpcResult<UpdateStatus> {
+        self.node.update_install().await.map_err(rpc_err)
     }
 }
 

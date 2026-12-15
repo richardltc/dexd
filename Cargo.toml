@@ -20,6 +20,7 @@ dex-swap = { path = "crates/dex-swap" }
 dex-testnodes = { path = "crates/dex-testnodes" }
 dex-chain = { path = "crates/dex-chain" }
 dex-prices = { path = "crates/dex-prices" }
+dex-update = { path = "crates/dex-update" }
 
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"

@@ -15,6 +15,7 @@ dex-spv.workspace = true
 dex-swap.workspace = true
 dex-net.workspace = true
 dex-prices.workspace = true
+dex-update.workspace = true
 ciborium.workspace = true
 bitcoin.workspace = true
 async-trait = "0.1"

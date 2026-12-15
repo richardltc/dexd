@@ -46,6 +46,9 @@ The **price chart** next to the book plots the price (second coin per first coin
 ## My Offers
 What you have published, with a *Cancel* button (press it, then *Yes, cancel it* within five seconds), and the swaps in progress, including ones that started because someone took your offer. Offers show *Paused* when your wallet is locked.
 
+## Updates
+When a newer dexd has been published, a blue bar appears at the top of every page: *dexd 0.1.26 is available*, with *What's new* and *Install*. Installing downloads the new program, checks it against the project's signature, keeps your current one as `dexd.previous` and does **not** restart dexd or touch a swap that is running (it is refused while a swap runs). Restart dexd when you like to start using it; you will unlock the wallet again then. Settings has an **Updates** card with *Check now*. dexd looks when it starts and every 12 hours; `[update] check = false` in dexd.toml turns that off. From a paired phone the bar only tells you; install from the computer. `dex-cli update` does the same on the command line.
+
 ## History
 Every swap you started or took, newest first, with its state. Open one to see its steps, progress and what happened. Finished swaps show *completed*, *refunded* (you got your own coins back) or *aborted*.
 

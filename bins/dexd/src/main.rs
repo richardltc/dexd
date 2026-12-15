@@ -102,6 +102,7 @@ fn run(args: Args) -> Result<(), String> {
 
     let cfg_remote = cfg.remote;
     let cfg_prices = cfg.prices;
+    let cfg_update = cfg.update;
     let mut cfg_p2p = cfg.p2p;
     if let Some(a) = args.p2p_listen {
         cfg_p2p.listen = vec![a];
@@ -130,6 +131,7 @@ fn run(args: Args) -> Result<(), String> {
         node.start_chains(&coins, &connect);
         node.start_rebroadcast();
         node.configure_prices(coins.iter().map(|c| c.to_string()).collect(), cfg_prices.enabled);
+        node.configure_updates(cfg_update.check);
         if cfg_p2p.enabled {
             let listen = cfg_p2p.listen.iter().map(|a| a.parse::<dex_net::Multiaddr>().map_err(|e| format!("[p2p] listen {a}: {e}"))).collect::<Result<Vec<_>, _>>()?;
             let mut net = dex_net::NetConfig::new(network, listen, datadir.join("p2p.key"));

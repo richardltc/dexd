@@ -53,6 +53,8 @@ pub use pairing::{DeviceInfo, PairOffer, PendingPair};
 mod orders;
 mod swaps;
 mod trades;
+mod update;
+pub use update::UpdateStatus;
 pub use trades::{TradeDto, TradesView};
 pub use live::{ChangeNotice, ChangeTracker, TOPICS};
 pub use orders::{BookPair, BookPush, BookView, FeeEstimate, OrderInfo, OrdersHub, Quote, QuoteFill, StartResult};
@@ -98,6 +100,10 @@ pub struct Node {
     prices_on: std::sync::atomic::AtomicBool,
     prices_running: std::sync::atomic::AtomicBool,
     price_coins: std::sync::OnceLock<Vec<String>>,
+    /// What the update check last found (see `update.rs`).
+    update: std::sync::Mutex<update::State>,
+    update_on: std::sync::atomic::AtomicBool,
+    update_busy: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Default)]
@@ -139,6 +145,9 @@ impl Node {
             prices_on: std::sync::atomic::AtomicBool::new(false),
             prices_running: std::sync::atomic::AtomicBool::new(false),
             price_coins: std::sync::OnceLock::new(),
+            update: std::sync::Mutex::new(update::State::default()),
+            update_on: std::sync::atomic::AtomicBool::new(false),
+            update_busy: std::sync::atomic::AtomicBool::new(false),
             clock_override: std::sync::Mutex::new(None),
         })
     }

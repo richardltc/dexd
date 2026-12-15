@@ -37,6 +37,9 @@ pub enum ErrorCode {
     PairingFailed = 1401,
     Internal = 1500,
     ClockWrong = 1600,
+    UpdateFailed = 1700,
+    UpdateUnavailable = 1701,
+    UpdateBlocked = 1702,
 }
 
 impl ErrorCode {
@@ -83,6 +86,9 @@ impl ErrorCode {
             ErrorCode::NotAllowed => "This device is not allowed to do that. Use the computer dexd runs on, or pair this device again with a role that allows it (view or full).",
             ErrorCode::PairingFailed => "The pairing code is wrong, used or expired, or the owner declined. Ask for a new code with pair.start on the computer dexd runs on, and try again within two minutes.",
             ErrorCode::ClockWrong => "This computer's clock is several minutes out, so other people would not see your offers. Turn on automatic time in your system settings (or set the clock right), then try again.",
+            ErrorCode::UpdateFailed => "The update could not be checked or installed, and nothing was changed. The message says why (no internet, the download did not match its signature, or dexd's folder is not writable). Try again later, or download the release by hand from its page.",
+            ErrorCode::UpdateUnavailable => "There is nothing to install: no newer release is known (ask with update.check), it is already installed (restart dexd to use it), or this build cannot install updates by itself (the message says which).",
+            ErrorCode::UpdateBlocked => "A swap is still running. dexd never updates while one is, so that it cannot be interrupted. Wait until swaps.list shows every swap as finished, then try again.",
             ErrorCode::Internal => "This is a bug in dexd. Please report it, with the log.",
         }
     }

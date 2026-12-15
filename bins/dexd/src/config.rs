@@ -83,6 +83,14 @@ names = []
 # rough. You can also switch this on and off on the Settings page; that choice is saved and wins over this line.
 enabled = false
 
+[update]
+# dexd looks on GitHub (github.com/richardltc/dexd) for a newer release 45 seconds after it starts and then every 12 hours,
+# and tells you on the web page and with `dex-cli update` when there is one. GitHub sees this computer's internet address.
+# Nothing is installed unless you say so. When you do, dexd checks the download against a signature made with the
+# project's release key, keeps the old program (as dexd.previous), never updates while a swap is running and never
+# restarts by itself. Only done on mainnet. Set this to false to stop looking.
+check = true
+
 [log]
 # error, warn, info, debug or trace. The RUST_LOG environment variable overrides it.
 level = "info"
@@ -97,6 +105,7 @@ pub struct Config {
     pub p2p: P2p,
     pub remote: Remote,
     pub prices: Prices,
+    pub update: Update,
     pub log: Log,
 }
 
@@ -168,6 +177,18 @@ impl Default for Remote {
 #[serde(default, deny_unknown_fields)]
 pub struct Prices {
     pub enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Update {
+    pub check: bool,
+}
+
+impl Default for Update {
+    fn default() -> Self {
+        Self { check: true }
+    }
 }
 
 #[derive(Debug, Deserialize)]

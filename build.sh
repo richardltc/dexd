@@ -9,6 +9,12 @@
 #   ./build.sh --no-upload     build only: do not publish a GitHub release
 #   ./build.sh --yes           publish without asking first
 #   ./build.sh --dry-run       build, then show what the release would be, but change nothing on GitHub
+#   ./build.sh --make-key      make the release signing key once (kept outside the repository) and show its public half
+#
+# Releases are signed: SHA256SUMS.sig is a signature of SHA256SUMS made with the key in $DEX_RELEASE_KEY (default
+# ~/.config/dexd/release-key.pem). Installed copies of dexd only accept an update signed by the matching public key,
+# which must be listed in crates/dex-update/src/key.rs before the build. Keep the key private and back it up: whoever has
+# it can make updates that every installed dexd will accept, and if it is lost, installed copies cannot be updated.
 #
 # After a good build it publishes a GitHub release (default richardltc/dexd, tag v<version>): it commits the version
 # change, pushes main, and uploads both platforms' programs, SHA256SUMS and BUILD-INFO.txt. It asks first. It needs the
@@ -24,7 +30,9 @@ cd "$(dirname "$0")"
 ROOT=$PWD
 export PATH="$ROOT/tools/zig:$HOME/.cargo/bin:$PATH"
 
-BUMP=1; TESTS=1; ONLY=""; UPLOAD=1; YES=0; DRY=0
+BUMP=1; TESTS=1; ONLY=""; UPLOAD=1; YES=0; DRY=0; MAKEKEY=0
+KEY="${DEX_RELEASE_KEY:-$HOME/.config/dexd/release-key.pem}"
+KEYS_RS=crates/dex-update/src/key.rs
 GH_USER="${DEX_GH_USER:-richardltc}"; GH_REPO="${DEX_GH_REPO:-richardltc/dexd}"
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -34,7 +42,8 @@ while [ $# -gt 0 ]; do
     --no-upload) UPLOAD=0 ;;
     --yes) YES=1 ;;
     --dry-run) DRY=1 ;;
-    -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --make-key) MAKEKEY=1 ;;
+    -h|--help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $1 (try --help)" >&2; exit 2 ;;
   esac
   shift
@@ -44,6 +53,23 @@ case "$ONLY" in ""|linux|windows) ;; *) echo "--only takes linux or windows" >&2
 
 say() { printf '\n==> %s\n' "$*"; }
 die() { printf '\nERROR: %s\n' "$*" >&2; exit 1; }
+
+pubhex() { openssl pkey -in "$KEY" -pubout -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \n'; }
+
+if [ "$MAKEKEY" = 1 ]; then
+  command -v openssl >/dev/null || die "openssl not found"
+  [ ! -e "$KEY" ] || die "$KEY already exists: not overwriting a signing key. Its public half is: $(pubhex)"
+  mkdir -p "$(dirname "$KEY")"; chmod 700 "$(dirname "$KEY")"
+  ( umask 077; openssl genpkey -algorithm ed25519 -out "$KEY" )
+  chmod 600 "$KEY"
+  say "release key made: $KEY"
+  echo "Back this file up somewhere safe and private (a password manager or an encrypted drive). It is never committed or uploaded."
+  echo
+  echo "Put this public key in $KEYS_RS, in the list KEYS_HEX:"
+  echo "    \"$(pubhex)\","
+  echo "Then commit that change before building a release. Releases before the one that contains it cannot update themselves."
+  exit 0
+fi
 
 # ---- tools
 command -v cargo >/dev/null || die "cargo not found (install rustup from https://rustup.rs)"
@@ -63,6 +89,9 @@ if [ "$UPLOAD" = 1 ]; then
   GH_TOKEN="$(gh auth token --user "$GH_USER" 2>/dev/null)" || die "gh is not logged in as $GH_USER (gh auth login)"
   [ -n "$GH_TOKEN" ] || die "gh is not logged in as $GH_USER (gh auth login)"
   export GH_TOKEN
+  command -v openssl >/dev/null || die "openssl not found (it signs the release)"
+  [ -f "$KEY" ] || die "no release signing key at $KEY. Make one once with: ./build.sh --make-key"
+  grep -q "\"$(pubhex)\"" "$KEYS_RS" || die "the public half of $KEY ($(pubhex)) is not listed in $KEYS_RS, so installed copies would refuse this release. Add it (./build.sh --make-key shows the line), commit, and run again"
 fi
 
 # ---- version
@@ -159,6 +188,19 @@ fi
 
 # ---- hand over
 ( cd "$OUT" && sha256sum -- * > SHA256SUMS )
+if [ -f "$KEY" ] && command -v openssl >/dev/null; then
+  say "signing SHA256SUMS"
+  openssl pkeyutl -sign -inkey "$KEY" -rawin -in "$OUT/SHA256SUMS" -out "$OUT/SHA256SUMS.sig"
+  pubpem=$(mktemp); openssl pkey -in "$KEY" -pubout -out "$pubpem"
+  openssl pkeyutl -verify -pubin -inkey "$pubpem" -rawin -in "$OUT/SHA256SUMS" -sigfile "$OUT/SHA256SUMS.sig" >/dev/null || die "the signature does not verify"
+  rm -f "$pubpem"
+  [ "$(stat -c %s "$OUT/SHA256SUMS.sig")" = 64 ] || die "the signature is not 64 bytes"
+  echo "ok  SHA256SUMS.sig (ed25519, public key $(pubhex))"
+elif [ "$UPLOAD" = 1 ]; then
+  die "cannot sign the release"
+else
+  echo "note: no release key at $KEY, so this build is not signed (fine for your own use; installed copies would not accept it as an update)"
+fi
 {
   echo "dexd $version"
   echo "built  $(date -u +%Y-%m-%dT%H:%M:%SZ)"

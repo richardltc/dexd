@@ -403,6 +403,7 @@ async function refresh() {
   S.info = await rpc("node.info"); // also carries the clock check, so it is read each time
   document.getElementById("ver").textContent = S.info.version || "";
   S.prices = readPrices(await rpc("prices.get").catch(() => null));
+  S.update = await rpc("update.status").catch(() => null);
   if (firstTime) {
     const net = document.getElementById("net");
     if (S.info.network !== "mainnet") {
@@ -447,6 +448,33 @@ function drawHeader() {
 // ---------------------------------------------------------------- pages
 
 /** A warning at the top of every page when other computers say this computer's clock is wrong. */
+/** Says a newer dexd exists, with an Install button on the computer dexd runs on. Installing never restarts dexd. */
+function updateBanner() {
+  const u = S.update;
+  if (!u || (!u.available && !u.installed)) return null;
+  const box = h("div", { class: "alert update", role: "status" });
+  const error = h("div");
+  function show(u) {
+    if (u.installed) {
+      box.replaceChildren(h("strong", {}, `dexd ${u.installed} is installed. `), "Restart dexd to start using it (you will need to unlock your wallet again). Your swaps carry on until then.");
+      return;
+    }
+    const install = h("button", { type: "button" }, `Install ${u.latest}`);
+    install.addEventListener("click", async () => {
+      install.textContent = "Downloading and checking…";
+      const done = await guarded(error, install, () => rpc("update.install"));
+      if (done) { S.update = done; say("Update installed. Restart dexd to use it."); show(done); } else install.textContent = `Install ${u.latest}`;
+    });
+    box.replaceChildren(
+      h("strong", {}, `dexd ${u.latest} is available `), h("span", { class: "muted" }, `(you have ${u.current}). `),
+      u.page ? h("a", { href: u.page, target: "_blank", rel: "noopener noreferrer" }, "What's new") : null, " ",
+      u.can_install && !isDevice ? [install, h("span", { class: "hint" }, " It is checked against the project's signature first, and dexd is not restarted.")] : h("span", { class: "muted" }, isDevice ? "Install it from the computer dexd runs on." : u.note || ""),
+      error);
+  }
+  show(u);
+  return box;
+}
+
 function clockBanner() {
   const w = S.info?.clock_warning;
   return w ? h("div", { class: "alert warn", role: "alert" }, "Clock problem. ", w) : null;
@@ -454,7 +482,7 @@ function clockBanner() {
 
 function page(title, ...content) {
   document.title = `${title} · dexd`;
-  app.replaceChildren(clockBanner(), ...content.flat(Infinity).filter((c) => c != null && c !== false));
+  app.replaceChildren(clockBanner(), updateBanner(), ...content.flat(Infinity).filter((c) => c != null && c !== false));
   app.focus({ preventScroll: true });
   window.scrollTo(0, 0);
 }
@@ -1094,6 +1122,30 @@ function deviceCard() {
     h("div", { class: "actions" }, forget));
 }
 
+/** Settings: whether a newer dexd exists, and a button to look now. Looking is `[update] check` in dexd.toml. */
+function updatesCard() {
+  const status = h("p", {});
+  const error = h("div");
+  const check = h("button", { type: "button", class: "secondary" }, "Check now");
+  function show() {
+    const u = S.update;
+    if (!u) { status.textContent = "Not available from this dexd."; return; }
+    const when = u.checked_at ? ` Last looked ${Math.max(0, Math.round((Date.now() / 1000 - u.checked_at) / 60))} minutes ago.` : "";
+    status.textContent = u.installed ? `dexd ${u.installed} is installed: restart dexd to use it.`
+      : u.available ? `dexd ${u.latest} is available (you have ${u.current}).${when}`
+      : u.latest ? `dexd ${u.current} is the newest version.${when}`
+      : `dexd ${u.current}. ${u.enabled ? "It has not looked for a newer version yet." : "It does not look for updates by itself (turned off, or not on mainnet)."}${u.error ? ` Last problem: ${u.error}` : ""}`;
+  }
+  check.addEventListener("click", async () => {
+    const v = await guarded(error, check, () => rpc("update.check"));
+    if (v) { S.update = v; show(); say(v.available ? "A newer version is available." : "dexd is up to date."); }
+  });
+  show();
+  return h("div", { class: "card" }, h("h2", {}, "Updates"), status,
+    h("p", { class: "muted" }, "dexd looks on GitHub for a newer version when it starts and every 12 hours (GitHub sees this computer's internet address); turn that off with ", h("code", {}, "[update] check = false"), " in dexd.toml. Nothing is installed without your say-so, and an update is only accepted if it carries the project's signature."),
+    isDevice ? null : h("div", { class: "actions" }, check), error);
+}
+
 /** Settings: switch the outside price services on or off. Off by default, because they see this computer's address. */
 function pricesCard() {
   if (localStorage.getItem("dexd.role") === "view") return null; // a view-only device cannot change settings
@@ -1139,7 +1191,7 @@ function pricesCard() {
 
 async function viewSettings() {
   const slot = h("div");
-  page("Settings", h("h1", {}, "Settings"), h("p", { class: "lead" }, "How dexd is running. Most things are changed in dexd.toml; prices can be switched here."), slot, pricesCard(), isDevice ? null : devicesCard());
+  page("Settings", h("h1", {}, "Settings"), h("p", { class: "lead" }, "How dexd is running. Most things are changed in dexd.toml; prices can be switched here."), slot, updatesCard(), pricesCard(), isDevice ? null : devicesCard());
   let lastDraw = Date.now();
   async function draw() {
     lastDraw = Date.now();

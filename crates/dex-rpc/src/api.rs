@@ -2,7 +2,7 @@
 
 use jsonrpsee::core::RpcResult;
 use jsonrpsee::proc_macros::rpc;
-pub use dex_node::{PricesView, TradesView, DeviceInfo, PairOffer, PendingPair, ChangeNotice, BookPair, BookPush, BookView, OrderInfo, ProposalInfo, NetInfoDto, OutMessage, ReceiveResult, Quote, StartResult, SwapEvents, SwapInfo, SwapPush, BackupChallenge, CoinBalance, CoinStatus, NewAddress, SendResult, WalletTx, CreatedWallet, NodeInfo, WalletStatus};
+pub use dex_node::{UpdateStatus, PricesView, TradesView, DeviceInfo, PairOffer, PendingPair, ChangeNotice, BookPair, BookPush, BookView, OrderInfo, ProposalInfo, NetInfoDto, OutMessage, ReceiveResult, Quote, StartResult, SwapEvents, SwapInfo, SwapPush, BackupChallenge, CoinBalance, CoinStatus, NewAddress, SendResult, WalletTx, CreatedWallet, NodeInfo, WalletStatus};
 
 #[rpc(server, namespace = "wallet", namespace_separator = ".")]
 pub trait WalletRpc {
@@ -195,6 +195,29 @@ pub trait PricesRpc {
     /// names of the coins dexd follows, nothing about the wallet, offers or amounts. Returns the same as `prices.get`.
     #[method(name = "enable")]
     async fn enable(&self, enabled: bool) -> RpcResult<PricesView>;
+}
+
+/// Finding and installing a newer dexd.
+#[rpc(server, namespace = "update", namespace_separator = ".")]
+pub trait UpdateRpc {
+    /// What the last look for a newer release found: `{enabled, current, latest, available, page, can_install, checked_at,
+    /// error, installed, note}`. `enabled` is whether dexd looks by itself (`[update] check` in dexd.toml; mainnet only).
+    /// `note` is plain English for the person when there is something to do or something they cannot do from here.
+    #[method(name = "status")]
+    async fn status(&self) -> RpcResult<UpdateStatus>;
+
+    /// Looks for a newer release now (this contacts GitHub, which sees this computer's internet address) and returns
+    /// the same as `update.status`. Error 1700 if GitHub cannot be reached or answers nonsense.
+    #[method(name = "check")]
+    async fn check(&self) -> RpcResult<UpdateStatus>;
+
+    /// Downloads and installs the newest release. It is installed only if its checksum list carries a valid signature
+    /// from the project's release key, the program matches its signed checksum, the version is newer than the running
+    /// one and the new program starts and reports that version. The old program is kept as `dexd.previous`. It never
+    /// restarts dexd (restart it to use the new version) and is refused while a swap is running (1702). 1701 if there is
+    /// nothing to install, 1700 if something did not check out (nothing is changed then). Returns `update.status`.
+    #[method(name = "install")]
+    async fn install(&self) -> RpcResult<UpdateStatus>;
 }
 
 /// The live list of swaps that finished on the network.

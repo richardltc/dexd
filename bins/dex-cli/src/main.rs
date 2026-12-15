@@ -38,7 +38,7 @@ struct Args {
     /// Print the raw JSON answer instead of the short readable form (for scripts).
     #[arg(long)]
     json: bool,
-    /// Method to call, e.g. wallet.status. Or a shortcut: `quote 1.5 LTC RDD`, `swap 1.5 LTC RDD`, `balance`, `receive LTC`, `pair [view|full]`, `devices`, `unpair <id>`, `check` (a self-test for support).
+    /// Method to call, e.g. wallet.status. Or a shortcut: `quote 1.5 LTC RDD`, `swap 1.5 LTC RDD`, `balance`, `receive LTC`, `pair [view|full]`, `devices`, `unpair <id>`, `update`, `check` (a self-test for support).
     method: String,
     /// Parameters, as name=value.
     params: Vec<String>,
@@ -282,6 +282,37 @@ fn shortcut(args: &Args, token: &str) -> Result<Option<Result<(), String>>, Stri
             let id = args.params.first().ok_or("say which device: dex-cli unpair <id> (dex-cli devices lists them)")?;
             let done = call(args, token, "devices.revoke", serde_json::json!({"id": id}))?;
             println!("{}", if done.as_bool().unwrap_or(false) { "The device has been removed; its login stops working at once." } else { "There is no such device." });
+            Ok(Some(Ok(())))
+        }
+        "update" => {
+            let st = call(args, token, "update.check", serde_json::json!({}))?;
+            if args.json {
+                show(&st);
+                return Ok(Some(Ok(())));
+            }
+            let (cur, latest) = (text(&st, "current"), text(&st, "latest"));
+            if let Some(v) = st.get("installed").and_then(Value::as_str) {
+                println!("dexd {v} is already installed. Restart dexd to use it (you will need to unlock your wallet again).");
+            } else if !st.get("available").and_then(Value::as_bool).unwrap_or(false) {
+                println!("dexd {cur} is the newest version.");
+            } else {
+                println!("A newer dexd is available: {latest} (you have {cur}).\nNotes: {}", text(&st, "page"));
+                if let Some(n) = st.get("note").and_then(Value::as_str) {
+                    println!("{n}");
+                }
+                if st.get("can_install").and_then(Value::as_bool).unwrap_or(false) {
+                    println!("\nInstalling checks the download against the project's release signature first, keeps your current program as dexd.previous, and does not restart dexd or touch a running swap.");
+                    eprint!("Download and install {latest} now? [y/N] ");
+                    let mut answer = String::new();
+                    std::io::stdin().read_line(&mut answer).map_err(|e| format!("cannot read your answer: {e}"))?;
+                    if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                        let done = call(args, token, "update.install", serde_json::json!({}))?;
+                        println!("{}", text(&done, "note"));
+                    } else {
+                        println!("Nothing was installed.");
+                    }
+                }
+            }
             Ok(Some(Ok(())))
         }
         "ui" => {

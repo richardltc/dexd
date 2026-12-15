@@ -1,0 +1,22 @@
+[package]
+name = "dex-update"
+description = "Finds a newer dexd release and installs it, but only after a signature made with the project's release key checks out."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+tokio.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
+tracing.workspace = true
+hex.workspace = true
+ed25519-dalek = { version = "3.0.0", default-features = false }
+sha2 = { version = "0.11.3", default-features = false }
+
+[dev-dependencies]
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["rand_core", "zeroize"] }
+tempfile.workspace = true
