@@ -1464,6 +1464,66 @@ async function viewMarkets() {
     amt.select();
   }
 
+
+  // ---- the price chart, drawn from the verified trades dexd has heard of (trades.recent): one point per finished swap
+  const RANGES = [["24H", 86400], ["7D", 7 * 86400], ["30D", 30 * 86400], ["All", 0]];
+  let range = "7D";
+  try { const r = localStorage.getItem("dexd.chartrange"); if (RANGES.some((x) => x[0] === r)) range = r; } catch {}
+  let trades = [];
+  const chartBox = h("div", { class: "card mk-chart" });
+  /** [{t, price (Number, only for drawing), priceText, amount}] for this pair, oldest first, within the chosen range. */
+  function chartPoints() {
+    const [a] = sel.pair.split("-");
+    const span = RANGES.find((x) => x[0] === range)[1];
+    const from = span ? Date.now() / 1000 - span : 0;
+    return trades.filter((x) => x.pair === sel.pair && x.base === a && x.time >= from).map((x) => {
+      const bs = toScaled(x.base_amount), qs = toScaled(x.quote_amount);
+      if (!bs || !qs || bs <= 0n) return null;
+      const p = (qs * 100000000n) / bs;
+      return { t: x.time, price: Number(p) / 1e8, priceText: groupText(tidyPrice(fmtScaled(p))), amount: x.base_amount };
+    }).filter(Boolean).sort((x, y) => x.t - y.t);
+  }
+  function drawChart() {
+    const [a, b] = sel.pair.split("-");
+    const pts = chartPoints();
+    const tabs = h("div", { class: "segs small", role: "group", "aria-label": "Time range" }, RANGES.map(([name]) => h("button", { type: "button", class: `seg${name === range ? " on" : ""}`, "aria-pressed": String(name === range), onclick: () => { range = name; try { localStorage.setItem("dexd.chartrange", name); } catch {} drawChart(); } }, name)));
+    const title = h("div", { class: "row between" }, h("h3", {}, "Price of ", coinLabel(a), " in ", coinLabel(b)), tabs);
+    if (!pts.length) {
+      chartBox.replaceChildren(title, h("p", { class: "muted" }, trades.some((x) => x.pair === sel.pair) ? "No finished swaps in this time range. Try a longer one." : "No finished swaps on this pair have been reported yet. The chart fills in as swaps finish on the network."));
+      return;
+    }
+    const W = 640, H = 280, L = 62, R = 14, T = 12, B = 30;
+    const now = Date.now() / 1000;
+    const spanSecs = RANGES.find((x) => x[0] === range)[1];
+    const t0 = spanSecs ? now - spanSecs : pts[0].t, t1 = Math.max(now, pts[pts.length - 1].t);
+    let lo = Math.min(...pts.map((x) => x.price)), hi = Math.max(...pts.map((x) => x.price));
+    if (hi - lo < hi * 0.02) { lo = hi * 0.99; hi = hi * 1.01 || 1; }
+    const pad = (hi - lo) * 0.1; lo = Math.max(0, lo - pad); hi += pad;
+    const X = (t) => L + ((t - t0) / Math.max(1, t1 - t0)) * (W - L - R);
+    const Y = (v) => T + (1 - (v - lo) / (hi - lo)) * (H - T - B);
+    const ns = "http://www.w3.org/2000/svg";
+    const el = (name, attrs, text) => { const e = document.createElementNS(ns, name); for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v); if (text != null) e.textContent = text; return e; };
+    const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, class: "chart", role: "img", "aria-label": `Price of ${a} in ${b}: ${pts.length} finished swaps, the last at ${pts[pts.length - 1].priceText} ${b}` });
+    for (let i = 0; i <= 4; i++) {
+      const v = lo + ((hi - lo) * i) / 4, y = Y(v);
+      svg.append(el("line", { x1: L, x2: W - R, y1: y, y2: y, class: "ch-grid" }), el("text", { x: L - 8, y: y + 4, "text-anchor": "end", class: "ch-text" }, groupText(tidyPrice(fmtScaled(BigInt(Math.round(v * 1e8)))))));
+    }
+    const long = t1 - t0 > 2 * 86400;
+    for (let i = 0; i <= 4; i++) {
+      const t = t0 + ((t1 - t0) * i) / 4, d = new Date(t * 1000);
+      svg.append(el("text", { x: X(t), y: H - 8, "text-anchor": i === 0 ? "start" : i === 4 ? "end" : "middle", class: "ch-text" }, long ? d.toLocaleDateString([], { day: "numeric", month: "short" }) : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })));
+    }
+    svg.append(el("polyline", { points: pts.map((x) => `${X(x.t).toFixed(1)},${Y(x.price).toFixed(1)}`).join(" "), class: "ch-line" }));
+    for (const x of pts) {
+      const dot = el("circle", { cx: X(x.t).toFixed(1), cy: Y(x.price).toFixed(1), r: 4, class: "ch-dot" });
+      dot.append(el("title", {}, `${x.priceText} ${b} per ${a}: ${groupText(x.amount)} ${a}, ${new Date(x.t * 1000).toLocaleString()}`));
+      svg.append(dot);
+    }
+    const last = pts[pts.length - 1];
+    chartBox.replaceChildren(title, svg, h("p", { class: "muted" }, "Last swap: ", h("strong", { class: "num" }, `${last.priceText} ${b}`), ` per ${a}, ${new Date(last.t * 1000).toLocaleString()}. ${pts.length === 1 ? "One swap so far." : `${pts.length} swaps shown.`} Each dot is a finished swap, checked by dexd on the chains.`));
+  }
+  const loadTrades = () => rpc("trades.recent", { limit: 1000 }).then((r) => { trades = r.trades || []; drawChart(); }).catch(() => {});
+
   // ---- the page
   const coinRow = h("div", { class: "mk-row", role: "group", "aria-label": "Coins" });
   const pairRow = h("div", { class: "mk-row small", role: "group", "aria-label": "Pairs" });
@@ -1525,7 +1585,7 @@ async function viewMarkets() {
           h("td", { class: "act" }, h("button", { type: "button", class: "secondary small", "aria-label": `Trade ${pairLabel(p)}`, onclick: () => { choose(a, p); window.scrollTo(0, 0); } }, "Trade")));
       }))));
   }
-  function drawAll() { drawPicker(); drawHead(); drawBook(); drawOverview(); offerWords(); }
+  function drawAll() { drawPicker(); drawHead(); drawChart(); drawBook(); drawOverview(); offerWords(); }
   const redraw = serial(async () => drawAll());
   async function drawBooks() {
     try {
@@ -1543,12 +1603,14 @@ async function viewMarkets() {
   page("Markets", backupBanner(), h("h1", { class: "sr-only" }, "Markets"),
     h("div", { class: "mk-pick" }, h("h2", {}, "Trading pairs"), coinRow, pairRow),
     head,
-    h("div", { class: "mk-layout" }, bookBox, offerForm),
+    h("div", { class: "mk-layout" }, chartBox, bookBox, offerForm),
     overview);
   drawAll();
   loadSuggestion();
   rpc("wallet.balance").then((bs) => { for (const x of bs) held[x.coin] = x.confirmed; offerWords(); }).catch(() => {});
   rpc("orders.list").then((l) => { mineList = l; offerWords(); }).catch(() => {});
+  loadTrades();
+  onChange(["trades"], () => loadTrades());
   await drawBooks();
   every(15000, () => { drawBooks(); });
   listen("book.subscribe", {}, (n) => {

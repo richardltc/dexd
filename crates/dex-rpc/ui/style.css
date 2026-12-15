@@ -30,7 +30,7 @@ nav a { padding: .45rem .9rem; border-radius: 8px; text-decoration: none; color:
 nav a:hover { background: var(--info-bg); color: var(--text); }
 nav a[aria-current="page"] { background: var(--accent); color: var(--accent-text); }
 .lockstate { margin-left: auto; font-size: .9rem; color: var(--muted); display: flex; gap: .6rem; align-items: center; }
-main { max-width: 1160px; margin: 0 auto; padding: 1.5rem 1.25rem 4rem; outline: none; }
+main { max-width: 1400px; margin: 0 auto; padding: 1.5rem 1.25rem 4rem; outline: none; }
 h1 { font-size: 1.6rem; margin: 0 0 .25rem; }
 h2 { font-size: 1.15rem; margin: 0 0 .75rem; }
 .lead { color: var(--muted); margin: 0 0 1.25rem; }
@@ -199,7 +199,7 @@ output.total { display: block; padding: .55rem .7rem; border: 1px solid var(--li
 .stat { display: flex; flex-direction: column; font-size: .85rem; }
 .stat strong { font-size: 1.15rem; }
 .buyc { color: var(--buy); } .sellc { color: var(--sell); }
-.mk-layout { display: grid; gap: 1rem; grid-template-columns: minmax(0, 1fr) 21rem; align-items: start; margin-bottom: 1rem; }
+.mk-layout { display: grid; gap: 1rem; grid-template-columns: minmax(0, 1fr) 25rem 19rem; align-items: start; margin-bottom: 1rem; }
 .mk-books { display: grid; gap: 1rem; min-width: 0; }
 .mk-books .card, .mk-offer { margin: 0; }
 .mk-book h3 { margin: -1.1rem -1.25rem .6rem; padding: .6rem 1.25rem; font-size: 1rem; border-radius: var(--radius) var(--radius) 0 0; }
@@ -219,7 +219,18 @@ tr.on td { background: var(--info-bg); }
 dialog.modal { border: 1px solid var(--line); border-radius: 14px; background: var(--card); color: var(--text); padding: 1.25rem 1.4rem; width: min(30rem, calc(100vw - 2rem)); }
 dialog.modal::backdrop { background: rgb(0 0 0 / .5); }
 dialog.modal h2 { display: flex; align-items: center; gap: .5rem; }
-@media (max-width: 860px) { .mk-layout { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 1180px) { .mk-layout { grid-template-columns: minmax(0, 1fr) 19rem; } .mk-chart { grid-column: 1 / -1; } }
+@media (max-width: 860px) { .mk-layout { grid-template-columns: minmax(0, 1fr); } .mk-chart { order: 2; } }
 .mk-overview { overflow-x: auto; }
 .mk-overview td, .mk-overview th { white-space: nowrap; }
 @media (max-width: 640px) { .mk-overview .hide-s { display: none; } .stats { gap: .8rem 1.4rem; } .mk-pair { font-size: 1.4rem; } }
+.mk-chart { margin: 0; }
+.mk-chart h3 { margin: 0; font-size: 1rem; }
+.row.between { justify-content: space-between; align-items: center; margin-bottom: .5rem; }
+.row.between > * { flex: 0 1 auto; }
+.segs.small { margin: 0; } .segs.small .seg { padding: .2rem .7rem; font-size: .85rem; }
+svg.chart { width: 100%; height: auto; display: block; }
+.ch-grid { stroke: var(--line); stroke-width: 1; }
+.ch-text { fill: var(--muted); font: 11px system-ui, sans-serif; }
+.ch-line { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linejoin: round; }
+.ch-dot { fill: var(--card); stroke: var(--accent); stroke-width: 2; }

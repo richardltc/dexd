@@ -588,5 +588,5 @@ Follows `docs/pairing-proposal.md` and the choices of the same day. What exists 
 ## 2026-12-15: One Markets page instead of Swap and Offers (branch `markets-page`)
 - A tester's design: the Swap page "makes no sense as it is", so it and the Offers page become one **Markets** page: coin buttons, then that coin's pair buttons, a header with best buy, best sell, spread and offer count, the order book, a Make-an-offer panel and a markets overview. Pressing Buy or Sell on a book row opens a pop-up with everything filled in. **My Offers** stays for cancelling and for swaps in progress.
 - The Swap page's quote-and-pick-the-best-offers flow (`swap.quote`, `swap.start`) is no longer in the page. The RPC methods stay.
-- The mock-up's price chart is left out: dexd keeps no price history. It could be drawn later from the verified trade feed.
+- The mock-up's price chart is drawn from the verified trade feed (`trades.recent`), one dot per finished swap; there is no depth view yet.
 - Built on a separate branch while the look is polished; not in a release yet.

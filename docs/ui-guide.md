@@ -41,7 +41,7 @@ One card per coin with your balance, **Receive** and **Send**.
 5. **Markets overview** at the bottom lists every pair with its best buy, best sell, spread and number of offers. *Trade* jumps to that pair.
 6. The swap page follows each swap: a plain-English status, a progress bar, the **deadline** (keep dexd running until then) and what you must do, if anything.
 
-There is no price chart yet: dexd has no price history to draw from (this page was redesigned on 2026-12-15 from a mock-up that had one).
+The **price chart** next to the book plots the price (second coin per first coin) of the swaps that finished on that pair, one dot per swap, for 24 hours, 7 days, 30 days or all of what dexd has (`trades.recent`: up to 1,000 swaps from the last 90 days, each checked by dexd against both chains). Hover a dot for its amount and time. Few swaps happen on small pairs, so the chart may be empty or have only a few dots. There is no depth view yet.
 
 ## My Offers
 What you have published, with a *Cancel* button (press it, then *Yes, cancel it* within five seconds), and the swaps in progress, including ones that started because someone took your offer. Offers show *Paused* when your wallet is locked.
