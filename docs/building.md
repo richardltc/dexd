@@ -25,7 +25,7 @@ Each run raises the version by 0.0.1 (`0.1.0` becomes `0.1.1`; `0.1.9` becomes `
 - With `wine` installed, the Windows `dexd --version` is run as well.
 
 ## Known limits
-- The Windows programs have been built and inspected but not run on Windows yet. Try `dexd.exe --network regtest --datadir <folder>` on a real Windows 10 or 11 machine before trusting a release.
+- The Windows programs have been run on a real Windows machine and work. Run `dexd.exe --network regtest --datadir <folder>` on a Windows 10 or 11 machine before trusting each new release.
 - On Windows, a newly created data folder is locked to the current user with `icacls` (inherited by the wallet and other files inside). If that fails, dexd refuses to start. This has not yet been run on a real Windows machine.
 - No code signing: Windows SmartScreen will warn about an unsigned program the first time.
 - macOS and Linux on ARM are not built yet.
