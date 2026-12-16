@@ -783,7 +783,8 @@ async function viewWallet() {
   const slot = h("div", { class: "grid" });
   const errorSlot = h("div");
   const panelSlot = h("div", { class: "panelslot" }); // Receive and Send open here, full width under the cards
-  page("Wallet", h("h1", {}, "Wallet"), h("p", { class: "lead" }, "Your coins. They stay on this computer, under your control."), backupBanner(), errorSlot, slot, panelSlot);
+  const catchup = h("p", { class: "notice catchup", hidden: true }, "Your wallet is catching up with each coin's network. Balances can read too low until it has finished, and sending is switched off until then.");
+  page("Wallet", h("h1", {}, "Wallet"), h("p", { class: "lead" }, "Your coins. They stay on this computer, under your control."), backupBanner(), errorSlot, catchup, slot, panelSlot);
   const cards = new Map(); // coin -> {el, update}: a refresh changes the numbers only, never what the user is typing or reading
   let opener = null;
   const panel = {
@@ -829,6 +830,7 @@ async function viewWallet() {
       }
       cards.get(b.coin).update(b, sync[b.coin]);
     }
+    catchup.hidden = balances.every((b) => coinState(sync[b.coin], b).ok);
     errorSlot.replaceChildren();
   }
   try {
@@ -897,9 +899,10 @@ function coinCard(coin, redraw, panel) {
     if (b.immature_units > 0) extra.push(`${b.immature} not spendable yet`);
     if (b.locked_in_swaps && !/^0(\.0+)?$/.test(b.locked_in_swaps)) extra.push(`${b.locked_in_swaps} locked in swaps`);
     const state = coinState(status, b);
-    // no payments while the wallet is still being read: the balance is incomplete (dexd refuses them too)
-    send.disabled = !!b.scanning;
-    send.title = b.scanning ? "Sending is switched off while dexd is still reading your wallet. It comes back by itself." : "";
+    // no payments until the coin is up to date and the wallet has been read: the balance is incomplete before that
+    // (dexd refuses them while it reads the wallet too)
+    send.disabled = !state.ok;
+    send.title = state.ok ? "" : "Sending is switched off while dexd is still catching up with this coin. It comes back by itself.";
     // the pill is only replaced when it says something different: a redraw with the same words must not blink or replay
     // the little pop; the pop is for the moment a coin turns from busy to done
     const key = `${state.ok}|${state.text}`;
@@ -907,10 +910,14 @@ function coinCard(coin, redraw, panel) {
       head.replaceChildren(h("span", { class: "name" }, coinLabel(coin)), stateBadge(state, state.ok && lastBadge !== null && lastBadge.startsWith("false")));
       lastBadge = key;
     }
+    // a number that is not final must not look final: a zero while catching up is "checking", not "empty"
+    const empty = /^0(\.0+)?$/.test(b.confirmed);
     numbers.replaceChildren(
-      h("div", { class: "big num" }, /^0(\.0+)?$/.test(b.confirmed) ? "0" : groupText(b.confirmed), h("span", { class: "unit" }, ` ${coin}`)),
-      worthEl(b.confirmed_units, coin),
-      h("div", { class: "muted" }, state.ok ? "ready to use" : "found so far"),
+      state.ok || !empty
+        ? h("div", { class: state.ok ? "big num" : "big num pending" }, empty ? "0" : groupText(b.confirmed), h("span", { class: "unit" }, ` ${coin}`))
+        : h("div", { class: "big checking" }, "Checking your coins…"),
+      state.ok ? worthEl(b.confirmed_units, coin) : null,
+      h("div", { class: "muted" }, state.ok ? "ready to use" : empty ? "Balance not final yet" : "found so far, not final yet"),
       extra.map((t) => h("div", { class: "muted num" }, groupText(t))),
       // while the wallet is being read the pill says so (with a hover note that the balance may be incomplete)
       b.warnings.filter((w) => !(b.scanning && w.startsWith("Still reading blocks"))).map((w) => h("div", { class: "alert warn" }, w)),

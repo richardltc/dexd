@@ -68,6 +68,8 @@ th { font-size: .8rem; text-transform: uppercase; letter-spacing: .04em; color: 
 .num { font-variant-numeric: tabular-nums; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .big { font-size: 1.6rem; font-weight: 700; }
 .grid > .card .big { font-size: 2.1rem; line-height: 1.2; margin-top: .35rem; }
+.big.pending { opacity: .6; }
+.grid > .card .big.checking { font-size: 1.15rem; font-weight: 600; color: var(--muted); line-height: 2.5rem; margin-top: .35rem; }
 .big .unit { font-size: 1rem; font-weight: 600; color: var(--muted); font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
 /* Receive and Send open in one full-width panel under the cards, so no card stretches and the grid stays still */
 .panelslot { margin-top: 1rem; }

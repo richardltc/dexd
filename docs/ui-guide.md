@@ -26,7 +26,7 @@ Each coin has a badge with a ring.
 - **Amber, filling:** still catching up. The ring shows the percentage; hover over the badge for the numbers.
 - **Green, full, with a tick:** "up to date": the chain and your wallet have both been read.
 - While amber, **Send is switched off, and offers and swaps that use that coin are refused** ("still reading blocks for your wallet"). Wait for green. It comes back by itself.
-- The balance reads "found so far" while a coin is catching up and "ready to use" once it is green.
+- While a coin is catching up its balance is not final: a zero reads "Checking your coins…", a found amount is dimmed and reads "found so far, not final yet", a note above the cards says so, and Send for that coin is switched off. Once the coin is green it reads "ready to use".
 
 ## Wallet
 One card per coin with your balance, **Receive** and **Send**.
