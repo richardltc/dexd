@@ -12,6 +12,23 @@ dexd swaps **Bitcoin (BTC), Litecoin (LTC), ReddCoin (RDD) and Divi (DIVI)** wit
 - **Plain English.** Errors say what went wrong and what to do next.
 - **Open to other front ends.** Everything dexd does is available over JSON-RPC, so anyone can write their own screen or script ([`docs/rpc.md`](docs/rpc.md)).
 
+## A look at it
+These screenshots are from a test network (note the "regtest (test coins)" tag at the top) with demonstration balances and offers, not real money.
+
+**Markets:** offers for a pair, the price of finished swaps, and the form to make your own.
+
+![The Markets page showing the LTC / RDD pair with a price chart, sell and buy offers, and the Make an offer form](docs/images/markets.png)
+
+**Your swap, step by step:** what is done, what dexd is waiting for, and how many confirmations each side has.
+
+![A swap in progress: five steps, with the first two done and confirmations counting on the third](docs/images/swap.png)
+
+**Wallet:** your four coins, each with its state and a Receive and Send button.
+
+![The Wallet page with BTC, LTC, RDD and DIVI balances, all up to date](docs/images/wallet.png)
+
+It works on a phone too: <img src="docs/images/swap-phone.png" alt="The swap page on a phone" width="260" align="top">
+
 ## Safety
 - **Your coins are never held by anyone else.** Keys are made from your recovery words and stay on your computer.
 - **A swap cannot half-complete.** If the other side disappears, you get your own coins back when the time lock runs out. dexd saves each step to disk before it acts, so a swap carries on after a restart.
