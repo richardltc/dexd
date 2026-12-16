@@ -140,6 +140,18 @@ impl Price {
         n / d.max(1)
     }
 
+    /// `quote * den / num` in `u128`, rounded as asked: how much base coin the given quote coin amount is worth at this
+    /// price. `None` if the result does not fit in `u64`.
+    pub fn base_for_quote(&self, quote: Amount, rounding: Rounding) -> Option<Amount> {
+        let n = quote.0 as u128 * self.quote_per_base_den as u128;
+        let d = self.quote_per_base_num as u128;
+        let b = match rounding {
+            Rounding::Down => n / d,
+            Rounding::Up => n.div_ceil(d),
+        };
+        u64::try_from(b).ok().map(Amount)
+    }
+
     /// `base * num / den` in `u128`, rounded as asked. `None` if the result does not fit in `u64`.
     pub fn quote_for_base(&self, base: Amount, rounding: Rounding) -> Option<Amount> {
         let n = base.0 as u128 * self.quote_per_base_num as u128;
@@ -167,6 +179,19 @@ fn gcd(mut a: u128, mut b: u128) -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base_for_quote_goes_back_the_other_way() {
+        let price = Price::new(5, 1).unwrap(); // 5 quote units per base unit
+        assert_eq!(price.base_for_quote(Amount(100), Rounding::Down), Some(Amount(20)));
+        assert_eq!(price.base_for_quote(Amount(101), Rounding::Down), Some(Amount(20)));
+        assert_eq!(price.base_for_quote(Amount(101), Rounding::Up), Some(Amount(21)));
+        // rounded up, the base amount is always worth at least the quote amount
+        for q in [1u64, 7, 99, 100_000] {
+            let b = price.base_for_quote(Amount(q), Rounding::Up).unwrap();
+            assert!(price.quote_for_base(b, Rounding::Down).unwrap().0 >= q);
+        }
+    }
 
     #[test]
     fn parses_exactly() {

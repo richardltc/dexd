@@ -157,7 +157,36 @@ pub struct ChainParams {
     pub genesis_hash: Hash32,
 }
 
+/// Bytes of network fee, at the coin's fee rate, that one side of a swap typically pays: locking the coins (about 250),
+/// and claiming or refunding them (about 400, at the 2.25 times the normal rate that the fixed claim fee uses).
+pub const SWAP_FEE_VBYTES: u64 = 250 + 900;
+/// A trade is warned about when the network fees of a swap would be more than this share of it, in percent...
+pub const FEE_SHARE_WARN_PERCENT: u64 = 5;
+/// ... and refused when they would be more than this share.
+pub const FEE_SHARE_BLOCK_PERCENT: u64 = 10;
+
 impl ChainParams {
+    /// About what one side of a swap pays in network fees on this coin, at `fee_per_kb`.
+    pub fn swap_fee(&self, fee_per_kb: Amount) -> Amount {
+        Amount(fee_per_kb.0.saturating_mul(SWAP_FEE_VBYTES) / 1000)
+    }
+
+    /// The least this coin may be traded for: the amount at which the swap fee, at this coin's default rate, is the
+    /// blocking share of it. The same on every dexd, so every dexd agrees which offers are valid. Never below dust.
+    pub fn minimum_trade(&self) -> Amount {
+        let by_fee = self.swap_fee(self.default_fee_per_kb).0.saturating_mul(100).div_ceil(FEE_SHARE_BLOCK_PERCENT);
+        Amount(by_fee.max(self.dust_limit().0))
+    }
+
+    /// The share, in percent (rounded up), of `amount` that a swap's network fees on this coin would be at `fee_per_kb`.
+    pub fn fee_share_percent(&self, fee_per_kb: Amount, amount: u64) -> u64 {
+        if amount == 0 {
+            return u64::MAX;
+        }
+        let fee = u128::from(self.swap_fee(fee_per_kb).0) * 100;
+        u64::try_from(fee.div_ceil(u128::from(amount))).unwrap_or(u64::MAX)
+    }
+
     /// Dust limit for an ordinary output, DERIVED with Bitcoin Core's rule: an output is dust if it
     /// costs more than a third of its value to spend at the dust relay fee. Spending a P2PKH/P2SH output
     /// costs 148 input bytes, and the output itself is 34 bytes (P2PKH) or 32 (P2SH); 182 bytes covers both.
@@ -613,5 +642,30 @@ mod tests {
     #[test]
     fn disabled_coins_have_no_params() {
         assert!(params(CoinId::Pec, Network::Mainnet).is_none());
+    }
+
+    #[test]
+    fn the_least_trade_keeps_fees_at_or_under_a_tenth() {
+        for c in [CoinId::Btc, CoinId::Ltc, CoinId::Rdd, CoinId::Divi] {
+            let p = params(c, Network::Mainnet).unwrap();
+            let least = p.minimum_trade();
+            assert!(least >= p.dust_limit(), "{c:?}");
+            assert!(p.fee_share_percent(p.default_fee_per_kb, least.0) <= FEE_SHARE_BLOCK_PERCENT, "{c:?}: fees at the least trade");
+            // and a little less is over the share, unless dust is what sets the least
+            if least > p.dust_limit() {
+                assert!(p.fee_share_percent(p.default_fee_per_kb, least.0 - least.0 / 20) > FEE_SHARE_BLOCK_PERCENT, "{c:?}: a bit less is too small");
+            }
+        }
+    }
+
+    #[test]
+    fn the_least_btc_trade_is_the_known_figure() {
+        // 20 sat/vB x 1,150 bytes = 23,000 sat of fees, which is a tenth of 230,000 sat
+        let p = params(CoinId::Btc, Network::Mainnet).unwrap();
+        assert_eq!(p.swap_fee(p.default_fee_per_kb), Amount(23_000));
+        assert_eq!(p.minimum_trade(), Amount(230_000));
+        assert_eq!(p.fee_share_percent(p.default_fee_per_kb, 230_000), 10);
+        assert_eq!(p.fee_share_percent(p.default_fee_per_kb, 460_000), 5);
+        assert_eq!(p.fee_share_percent(p.default_fee_per_kb, 0), u64::MAX);
     }
 }

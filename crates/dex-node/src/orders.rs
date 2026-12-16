@@ -211,6 +211,13 @@ fn bad(msg: impl Into<String>) -> DexError {
     DexError::new(ErrorCode::InvalidParams, msg)
 }
 
+/// The least of the pair's first coin a trade at `price` may have, so that network fees stay under the blocking share on
+/// both coins (see `ChainParams::minimum_trade`). `None` if the amount would not fit.
+pub(crate) fn least_base_for_trade(pb: &dex_chain::ChainParams, pq: &dex_chain::ChainParams, price: &Price) -> Option<Amount> {
+    let from_quote = price.base_for_quote(pq.minimum_trade(), Rounding::Up)?;
+    Some(Amount(pb.minimum_trade().0.max(from_quote.0)))
+}
+
 impl Node {
     fn orders_check_coins(&self, o: &SignedOrder) -> Result<(CoinId, CoinId), String> {
         let (base, quote) = coins_of(o).ok_or("the pair is not valid")?;
@@ -221,9 +228,17 @@ impl Node {
             return Err("the smallest amount is below the dust limit".into());
         }
         match price.quote_for_base(Amount(o.body.min_base_amount), Rounding::Down) {
-            Some(q) if q >= pq.dust_limit() => Ok((base, quote)),
-            _ => Err("the smallest amount is worth less than the dust limit of the other coin".into()),
+            Some(q) if q >= pq.dust_limit() => {}
+            _ => return Err("the smallest amount is worth less than the dust limit of the other coin".into()),
         }
+        // network fees would take too large a share of it (not on regtest, which is for trying things with tiny amounts)
+        if self.settings.network != dex_types::Network::Regtest {
+            match least_base_for_trade(pb, pq, &price) {
+                Some(least) if o.body.min_base_amount >= least.0 => {}
+                _ => return Err("the smallest amount is too small: network fees would take more than a tenth of it".into()),
+            }
+        }
+        Ok((base, quote))
     }
 
     /// Counts misbehaviour against a peer (without waiting for the network task).
@@ -756,6 +771,21 @@ impl Node {
         let body = OrderBody { maker: vec![], pair: pair.clone(), side, base_amount: amount.0, min_base_amount: min.0, price_num: price.quote_per_base_num, price_den: price.quote_per_base_den, created_at: now, expires_at: now + lifetime, nonce: u64::from_le_bytes(nonce) };
         let order = SignedOrder::sign(self.p2p()?.identity(), body).map_err(|e| DexError::internal(e.to_string()))?;
         order.check(now).map_err(|e| bad(e.to_string()))?;
+        // say how much is enough when the smallest part is too small for the fees
+        if self.settings.network != dex_types::Network::Regtest
+            && let (Some(pb), Some(pq)) = (dex_chain::params(base, self.settings.network), dex_chain::params(quote, self.settings.network))
+            && let Some(least) = least_base_for_trade(pb, pq, &price)
+            && min.0 < least.0
+        {
+            let fee = |c: CoinId, p: &dex_chain::ChainParams| format!("{} {c}", p.swap_fee(p.default_fee_per_kb).format(c.decimals()));
+            return Err(DexError::new(
+                ErrorCode::TradeTooSmall,
+                format!(
+                    "the smallest part of this offer is too small: network fees for a swap are about {} on {base} and {} on {quote}, more than a tenth of {} {base}. The smallest part must be at least {} {base} (it is {} {base} now). Offer more, or raise the smallest part.",
+                    fee(base, pb), fee(quote, pq), min.format(base.decimals()), least.format(base.decimals()), min.format(base.decimals())
+                ),
+            ));
+        }
         self.orders_check_coins(&order).map_err(bad)?;
 
         // the maker must hold what it offers, on top of what its other orders already promise
@@ -1070,6 +1100,42 @@ mod tests {
         // an old snapshot is not used
         node.prices.lock().unwrap().as_mut().unwrap().fetched_at = unix_now() - 3600;
         assert!(node.book_get("LTC-RDD".into(), None).unwrap().suggested_price.is_none());
+    }
+
+    fn mainnet_node() -> (Arc<Node>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("dexd.redb")).unwrap());
+        let keystore = Keystore::new(dir.path().join("wallet.dexw"), KdfParams::insecure_for_tests());
+        (Node::new(NodeSettings { data_dir: dir.path().into(), rpc_listen: "127.0.0.1:0".into(), network: Network::Mainnet }, keystore, store), dir)
+    }
+
+    fn with_min(maker: &Arc<Node>, min: u64, nonce: u64) -> SignedOrder {
+        let now = unix_now();
+        let body = OrderBody { maker: vec![], pair: "LTC-RDD".into(), side: Side::Sell, base_amount: 100_000_000, min_base_amount: min, price_num: 5, price_den: 1, created_at: now, expires_at: now + 600, nonce };
+        SignedOrder::sign(maker.p2p().unwrap().identity(), body).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn offers_too_small_for_the_network_fees_are_refused_on_mainnet_but_not_on_regtest() {
+        let ((maker, _d1), (main, _d2), (reg, _d3)) = (node(), mainnet_node(), node());
+        // LTC-RDD at 5 RDD per LTC. Fees: about 0.000115 LTC and 0.00115 RDD a side, so the least is 0.00115 LTC
+        // (a tenth of it is the fee) from the LTC side, and 1.15 RDD = 0.23 LTC... checked below from the same figures
+        let pb = dex_chain::params(CoinId::Ltc, Network::Mainnet).unwrap();
+        let pq = dex_chain::params(CoinId::Rdd, Network::Mainnet).unwrap();
+        let price = Price::new(5, 1).unwrap();
+        let least = least_base_for_trade(pb, pq, &price).unwrap();
+        assert!(least.0 >= pb.minimum_trade().0, "never below the first coin's own least");
+        assert!(price.quote_for_base(least, Rounding::Down).unwrap() >= pq.minimum_trade(), "and the other coin's least is met too");
+        assert!(price.quote_for_base(Amount(least.0 - 1), Rounding::Down).unwrap() < pq.minimum_trade() || least.0 == pb.minimum_trade().0);
+
+        let small = with_min(&maker, 100_000, 1); // 0.001 LTC
+        let just_right = with_min(&maker, least.0, 2);
+        let a_bit_less = with_min(&maker, least.0 - 1, 3);
+        assert!(main.orders_check_coins(&small).unwrap_err().contains("too small"));
+        assert!(main.orders_check_coins(&a_bit_less).is_err());
+        assert_eq!(main.orders_check_coins(&just_right), Ok((CoinId::Ltc, CoinId::Rdd)));
+        // regtest is for trying things with tiny amounts
+        assert!(reg.orders_check_coins(&small).is_ok());
     }
 
     /// An order that passes the coin checks (the smallest part is above both coins' dust limits).

@@ -247,6 +247,19 @@ impl Node {
             .into_iter()
             .map(|(c, units)| FeeEstimate { coin: c.ticker().into(), units, text: format!("about {} {c}", Amount(units).format(c.decimals())) })
             .collect();
+        // fees that would eat a large share of a swap: said plainly, with the numbers (the blocking share is checked when offers are made)
+        for (coin, amounts) in [(give_coin, planned.fills.iter().map(|f| f.give).collect::<Vec<_>>()), (get_coin, planned.fills.iter().map(|f| f.get).collect::<Vec<_>>())] {
+            let Some(p) = dex_chain::params(coin, self.settings.network) else { continue };
+            let rate = self.fee_per_kb(coin);
+            let worst = amounts.iter().map(|a| p.fee_share_percent(rate, *a)).max().unwrap_or(0);
+            if worst > dex_chain::params::FEE_SHARE_WARN_PERCENT {
+                warnings.push(format!(
+                    "Network fees on {coin} would be about {}% of this swap (about {} {coin} each way). Fees are the same whatever the size, so a bigger swap makes them a smaller share.",
+                    worst.min(999),
+                    p.swap_fee(rate).format(coin.decimals())
+                ));
+            }
+        }
         // each swap needs the maker's coin confirmed, then ours, then a last confirmation of the claim
         let secs = |c: CoinId| dex_chain::params(c, self.settings.network).map_or(0, |p| u64::from(p.min_confirmations) * u64::from(p.target_block_secs));
         let block = dex_chain::params(get_coin, self.settings.network).map_or(0, |p| u64::from(p.target_block_secs));
