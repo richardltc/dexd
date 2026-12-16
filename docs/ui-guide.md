@@ -3,9 +3,11 @@
 The page is built into dexd and is served only to your own computer. Written 2026-12-11 from the page's code (0.1.11); I have not walked through it in a real browser, so tell me where it differs.
 
 ## Opening it
-1. Start dexd (`dexd`, leave the window open).
-2. In another window run `dex-cli ui`. It opens your browser at the page with the access token attached, then removes the token from the address bar. The token changes every time dexd starts, so run the command again after a restart.
+1. Start dexd (`dexd`, leave the window open). When you start it by hand from a terminal on a desktop, it opens the page in your browser by itself, with the access token attached, and then the page removes the token from the address bar. The token changes every time dexd starts, so a page left open from before a restart needs reopening.
+2. If no browser opens, or you closed the page, run `dex-cli ui` in another window. It does the same thing.
 3. If the page says dexd did not accept its token, run `dex-cli ui` again. Do not copy the address between computers: it works only on the computer dexd runs on.
+
+dexd does not open a browser when it runs without a terminal (a service, a startup script), over ssh, with no desktop, or when it listens beyond this computer. To stop it for one start use `dexd --no-browser`; to stop it for good put `open_browser = false` under `[ui]` in `dexd.toml`.
 
 Each coin has a small round picture beside its ticker, so coins are easy to tell apart: the logo for BTC, LTC and RDD, and a purple "D" badge for DIVI (no logo file yet). The ticker is always written too.
 

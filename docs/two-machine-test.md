@@ -16,7 +16,7 @@ Status: written 2026-12-11, **not yet followed by anyone**. dexd 0.1.11 has pass
 ```
 dexd                                   # leave it running (a terminal of its own)
 dex-cli check                          # self-test: all lines should pass
-dex-cli ui                             # opens the web UI with the access token
+dex-cli ui                             # opens the web UI again (dexd also opens it at start on a desktop)
 ```
 - [ ] DIVI and RDD show **amber rings** while they sync and **green "up to date"** when both the headers and the wallet scan are done. The first sync on mainnet can take several minutes.
 - [ ] Send, offers and swaps are blocked while a coin says "reading blocks" (error 1207). That is expected.

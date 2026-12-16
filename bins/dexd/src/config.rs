@@ -91,6 +91,12 @@ enabled = false
 # restarts by itself. Only done on mainnet. Set this to false to stop looking.
 check = true
 
+[ui]
+# When dexd starts in a terminal on a desktop, open its web page in your browser (the same page `dex-cli ui` opens).
+# Never done when dexd runs without a terminal or a desktop (a service, a server) or listens beyond this computer.
+# `dexd --no-browser` skips it once.
+open_browser = true
+
 [log]
 # error, warn, info, debug or trace. The RUST_LOG environment variable overrides it.
 level = "info"
@@ -106,6 +112,7 @@ pub struct Config {
     pub remote: Remote,
     pub prices: Prices,
     pub update: Update,
+    pub ui: Ui,
     pub log: Log,
 }
 
@@ -193,6 +200,18 @@ impl Default for Update {
 
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+pub struct Ui {
+    pub open_browser: bool,
+}
+
+impl Default for Ui {
+    fn default() -> Self {
+        Self { open_browser: true }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Log {
     pub level: String,
 }
@@ -224,6 +243,7 @@ mod tests {
         assert!(!c.rpc.allow_remote);
         assert!(c.p2p.enabled);
         assert_eq!(c.p2p.listen, P2p::default().listen);
+        assert!(c.ui.open_browser);
         assert_eq!(c.log.level, "info");
         assert_eq!(c.network, dex_types::Network::Mainnet);
     }

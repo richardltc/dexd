@@ -608,3 +608,8 @@ Follows `docs/pairing-proposal.md` and the choices of the same day. What exists 
 - **Trust:** the macOS programs are built on GitHub's machines, so they are trusted as far as that build is; the signature says "the maintainer released these exact files", not "built on the maintainer's computer". `BUILD-INFO.txt` names the workflow run.
 - **Not done:** Apple notarisation (needs a paid Apple Developer account), so a browser download is blocked at first (right-click Open, or `xattr -d com.apple.quarantine`). The release notes say so. No macOS program has been run on a real Mac yet; the Intel one is only run on the runner if Rosetta is there.
 - The updater knows the macOS file names (`macos-aarch64`, `macos-x86_64`).
+
+## 2026-12-16: dexd opens its web page at start
+- **What:** when dexd is started from a terminal on a desktop, it opens the web page in the default browser (the same address `dex-cli ui` opens, token in the fragment), so a normal user never needs `dex-cli`. On by default; `--no-browser` or `[ui] open_browser = false` turns it off.
+- **Only when someone is there:** needs a terminal on stdin and stderr, a display on Linux (not over ssh), and an RPC address on this computer. A service, a startup script or a server never opens one, so a crash loop cannot open a tab each time.
+- **Tested:** with a real terminal (pty) and a stand-in `xdg-open`: opens with a terminal, not without, not with `--no-browser`. Not tried on a real Mac or Windows desktop.

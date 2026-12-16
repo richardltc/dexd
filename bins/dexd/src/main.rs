@@ -4,6 +4,7 @@
 
 mod crash;
 mod config;
+mod browser;
 
 use std::fs::File;
 use std::net::SocketAddr;
@@ -32,6 +33,9 @@ struct Args {
     /// Peer-network listen address, e.g. /ip4/0.0.0.0/tcp/7651 (overrides dexd.toml; use a different port for a second dexd on one machine).
     #[arg(long, value_name = "MULTIADDR")]
     p2p_listen: Option<String>,
+    /// Do not open the web page in a browser at start (overrides dexd.toml).
+    #[arg(long)]
+    no_browser: bool,
     /// Log level: error, warn, info, debug or trace (overrides dexd.toml).
     #[arg(long, value_name = "LEVEL")]
     log_level: Option<String>,
@@ -103,6 +107,7 @@ fn run(args: Args) -> Result<(), String> {
     let cfg_remote = cfg.remote;
     let cfg_prices = cfg.prices;
     let cfg_update = cfg.update;
+    let open_browser = cfg.ui.open_browser && !args.no_browser;
     let mut cfg_p2p = cfg.p2p;
     if let Some(a) = args.p2p_listen {
         cfg_p2p.listen = vec![a];
@@ -160,6 +165,9 @@ fn run(args: Args) -> Result<(), String> {
         node.start_swaps().await;
         node.start_orders().await;
         node.start_trades().await;
+        if open_browser {
+            browser::open_ui(bound, &token);
+        }
         if !has_wallet {
             tracing::info!("no wallet yet: create one with `dex-cli wallet.create`, or restore one with `dex-cli wallet.restore`");
         }
