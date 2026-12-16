@@ -731,7 +731,7 @@ async function viewProgress(id) {
     box.replaceChildren(
       ...notes.map((n) => h("div", { class: "alert warn" }, n)),
       h("div", { class: "card" },
-        h("div", { class: "coin" }, h("span", { class: "name" }, `${fmtUnits(info.amount_a_units, info.coin_a)} `, coinLabel(info.coin_a), " ⇄ ", `${fmtUnits(info.amount_b_units, info.coin_b)} `, coinLabel(info.coin_b)), stateTag(info)),
+        h("div", { class: "coin" }, h("span", { class: "name swappair" }, h("span", { class: "amt" }, `${fmtUnits(info.amount_a_units, info.coin_a)} `, coinLabel(info.coin_a)), h("span", { class: "arrows", "aria-label": "for" }, "⇄"), h("span", { class: "amt" }, `${fmtUnits(info.amount_b_units, info.coin_b)} `, coinLabel(info.coin_b))), stateTag(info)),
         h("p", { class: "status-line" }, info.status),
         info.steps?.length ? stepList(info.steps) : h("progress", { max: 100, value: info.progress_percent, "aria-label": "Progress" }),
         h("p", { class: "muted" }, info.steps?.length ? `You are the ${info.role === "taker" ? "one who asked for the swap" : "one who made the offer"}.` : `${info.progress_percent}% · you are the ${info.role === "taker" ? "one who asked for the swap" : "one who made the offer"}`),
