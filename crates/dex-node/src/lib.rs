@@ -159,6 +159,16 @@ impl Node {
         self.clock_offset.fetch_add(secs, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// `advance_swap_clock`, and the chain followers' clocks too, which judge whether a block's time is plausible. A test
+    /// that also moves the test chains' time forward (`setmocktime`) by about the same amount can then pass a swap's
+    /// timelock for real. A Rust call only; dexd never calls it.
+    pub fn advance_clocks(&self, secs: u32) {
+        self.advance_swap_clock(secs);
+        for h in self.chains.get().map(|v| v.as_slice()).unwrap_or_default() {
+            h.advance_clock(secs);
+        }
+    }
+
     /// Sets the fee rates the user chose (per kB, by coin). Call once at start. Each must be at least the coin's relay
     /// minimum and at most 1000 times it, so a typo cannot burn coins in fees.
     pub fn set_fee_overrides(&self, fees: HashMap<CoinId, Amount>) -> Result<(), DexError> {

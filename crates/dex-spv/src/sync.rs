@@ -80,6 +80,12 @@ pub struct SyncHandle {
 }
 
 impl SyncHandle {
+    /// Moves the clock this chain follower uses for header times ("not more than 2 hours ahead") and mempool expiry
+    /// forward by `secs`. For tests that need a real chain to pass a timelock without waiting hours; dexd never calls it.
+    pub fn advance_clock(&self, secs: u32) {
+        self.shared.clock_skew.fetch_add(secs, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// For each connected peer: its address and its clock minus ours (seconds), from its greeting. Used to notice a
     /// wrong clock on this computer.
     pub fn peer_clock_offsets(&self) -> Vec<(IpAddr, i64)> {
@@ -273,6 +279,9 @@ struct PeerView {
 
 struct Shared {
     params: &'static ChainParams,
+    /// Seconds added to this computer's clock when judging header times, so a test can move time forward (see
+    /// `SyncHandle::advance_clock`). Zero in dexd itself.
+    clock_skew: std::sync::atomic::AtomicU32,
     cfg: SyncConfig,
     chain: Mutex<HeaderChain>,
     peers: Mutex<HashMap<SocketAddr, PeerView>>,
@@ -338,6 +347,7 @@ pub fn spawn(params: &'static ChainParams, cfg: SyncConfig) -> SyncHandle {
         mempool: Mutex::new(crate::mempool::MempoolView::default()),
         events: tokio::sync::broadcast::channel(256).0,
         refused_software: Default::default(),
+        clock_skew: std::sync::atomic::AtomicU32::new(0),
         status: Mutex::new(SyncStatus { state: "starting", peers: 0, tip_height: start_tip, verified_height: base_height, peer_height: 0, progress: 0.0, swaps_paused: false, scanned_height: None, scan_from: 0, scan_active: false, warnings: vec![] }),
     });
     tokio::spawn(manage(shared.clone()));
@@ -422,7 +432,7 @@ async fn mempool_session(s: &Arc<Shared>, peer: &mut Peer) -> Result<(), SpvErro
                 let Ok(tx) = dex_chain::Tx::deserialize(&m.payload, s.params) else { continue };
                 let txid = tx.txid(s.params);
                 let scan = lock(&s.scan);
-                let kept = lock(&s.mempool).consider(&tx, txid, |script| scan.is_watched(script), |op| scan.utxos.get(op).is_some_and(|u| u.spent.is_none()), u64::from(now_secs()));
+                let kept = lock(&s.mempool).consider(&tx, txid, |script| scan.is_watched(script), |op| scan.utxos.get(op).is_some_and(|u| u.spent.is_none()), u64::from(s.now()));
                 if kept {
                     tracing::debug!("{}: unconfirmed spend of a watched output: {txid}", s.params.coin.ticker());
                 }
@@ -431,7 +441,7 @@ async fn mempool_session(s: &Arc<Shared>, peer: &mut Peer) -> Result<(), SpvErro
         }
         if last_expire.elapsed() >= Duration::from_secs(60) {
             last_expire = Instant::now();
-            lock(&s.mempool).expire(u64::from(now_secs()));
+            lock(&s.mempool).expire(u64::from(s.now()));
         }
     }
 }
@@ -457,6 +467,11 @@ async fn save_task(shared: Arc<Shared>) {
 }
 
 impl Shared {
+    /// This computer's clock plus any skew a test added.
+    fn now(&self) -> u32 {
+        now_secs().saturating_add(self.clock_skew.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
     /// Recomputes the status from the chain and the peers. Returns the old and new status for logging.
     fn refresh(&self) -> (SyncStatus, SyncStatus) {
         let chain = lock(&self.chain);
@@ -818,7 +833,7 @@ async fn follow_peer(s: &Shared, addr: SocketAddr, group: u64) -> Result<(), Spv
         let last = batch.last().expect("not empty").hash();
         let (update, tip) = {
             let mut chain = lock(&s.chain);
-            let update = chain.add_headers(&batch, now_secs())?;
+            let update = chain.add_headers(&batch, s.now())?;
             (update, chain.tip_height())
         };
         if update.new_tip {
@@ -934,6 +949,7 @@ mod tests {
             mempool: Mutex::new(crate::mempool::MempoolView::default()),
             events: tokio::sync::broadcast::channel(16).0,
             refused_software: Default::default(),
+            clock_skew: std::sync::atomic::AtomicU32::new(0),
             status: Mutex::new(SyncStatus { state: "starting", peers: 0, tip_height: 100, verified_height: 100, peer_height: 0, progress: 0.0, swaps_paused: false, scanned_height: None, scan_from: 0, scan_active: false, warnings: vec![] }),
         };
         (shared, hs)
@@ -1004,6 +1020,7 @@ mod tests {
             mempool: Mutex::new(crate::mempool::MempoolView::default()),
             events: tokio::sync::broadcast::channel(16).0,
             refused_software: Default::default(),
+            clock_skew: std::sync::atomic::AtomicU32::new(0),
             status: Mutex::new(SyncStatus { state: "starting", peers: 0, tip_height: 0, verified_height: 0, peer_height: 0, progress: 0.0, swaps_paused: false, scanned_height: None, scan_from: 0, scan_active: false, warnings: vec![] }),
         };
         assert!(s.refresh().1.warnings.is_empty(), "no peer-count warning for a proof-of-work coin");
@@ -1023,6 +1040,7 @@ mod tests {
             mempool: Mutex::new(crate::mempool::MempoolView::default()),
             events: tokio::sync::broadcast::channel(16).0,
             refused_software: std::sync::atomic::AtomicUsize::new(5),
+            clock_skew: std::sync::atomic::AtomicU32::new(0),
             status: Mutex::new(SyncStatus { state: "starting", peers: 0, tip_height: 100, verified_height: 100, peer_height: 0, progress: 0.0, swaps_paused: false, scanned_height: None, scan_from: 0, scan_active: false, warnings: vec![] }),
         };
         let st = s.refresh().1;
