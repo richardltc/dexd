@@ -40,6 +40,7 @@ h2 { font-size: 1.15rem; margin: 0 0 .75rem; }
 label { display: block; font-weight: 600; margin: .75rem 0 .25rem; }
 .hint { font-weight: 400; color: var(--muted); font-size: .9rem; }
 input, select, textarea { width: 100%; font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: .55rem .7rem; }
+input[type="checkbox"], input[type="radio"] { width: auto; flex: none; }
 input[readonly] { background: transparent; border-style: dashed; }
 textarea { min-height: 5.5rem; resize: vertical; }
 button, .button { font: inherit; font-weight: 600; cursor: pointer; border-radius: 8px; padding: .55rem 1.1rem; border: 1px solid var(--accent); background: var(--accent); color: var(--accent-text); text-decoration: none; display: inline-block; }
@@ -207,7 +208,9 @@ output.total { display: block; padding: .55rem .7rem; border: 1px solid var(--li
 .stat { display: flex; flex-direction: column; font-size: .85rem; }
 .stat strong { font-size: 1.15rem; }
 .buyc { color: var(--buy); } .sellc { color: var(--sell); }
-.mk-layout { display: grid; gap: 1rem; grid-template-columns: minmax(0, 1fr) 25rem 19rem; align-items: start; margin-bottom: 1rem; }
+.mk-layout { display: grid; gap: 1rem; grid-template-columns: minmax(0, 1fr) 25rem 19rem; grid-template-areas: "chart books form" "overview overview form"; grid-template-rows: auto 1fr; align-items: start; margin-bottom: 1rem; }
+/* the overview sits under the chart and books, so a tall offer form on the right leaves no empty gap */
+.mk-chart { grid-area: chart; } .mk-books { grid-area: books; } .mk-offer { grid-area: form; } .mk-overview { grid-area: overview; margin: 0; }
 .mk-books { display: grid; gap: 1rem; min-width: 0; }
 .mk-books .card, .mk-offer { margin: 0; }
 .mk-book h3 { margin: -1.1rem -1.25rem .6rem; padding: .6rem 1.25rem; font-size: 1rem; border-radius: var(--radius) var(--radius) 0 0; }
@@ -231,8 +234,8 @@ tr.on td { background: var(--info-bg); }
 dialog.modal { border: 1px solid var(--line); border-radius: 14px; background: var(--card); color: var(--text); padding: 1.25rem 1.4rem; width: min(30rem, calc(100vw - 2rem)); }
 dialog.modal::backdrop { background: rgb(0 0 0 / .5); }
 dialog.modal h2 { display: flex; align-items: center; gap: .5rem; }
-@media (max-width: 1180px) { .mk-layout { grid-template-columns: minmax(0, 1fr) 19rem; } .mk-chart { grid-column: 1 / -1; } }
-@media (max-width: 860px) { .mk-layout { grid-template-columns: minmax(0, 1fr); } .mk-chart { order: 2; } }
+@media (max-width: 1180px) { .mk-layout { grid-template-columns: minmax(0, 1fr) 19rem; grid-template-areas: "chart chart" "books form" "overview overview"; grid-template-rows: none; } }
+@media (max-width: 860px) { .mk-layout { grid-template-columns: minmax(0, 1fr); grid-template-areas: "books" "form" "chart" "overview"; } }
 .mk-overview { overflow-x: auto; }
 .mk-overview td, .mk-overview th { white-space: nowrap; }
 @media (max-width: 640px) { .mk-overview .hide-s { display: none; } .stats { gap: .8rem 1.4rem; } .mk-pair { font-size: 1.4rem; } }

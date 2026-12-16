@@ -1690,7 +1690,7 @@ async function viewMarkets() {
         const ask = v?.asks[0], bid = v?.bids[0];
         const cellp = (o, cls) => h("td", { class: `num ${cls}` }, o ? `${groupText(plainPrice(o.price))} ${b}` : "–");
         return h("tr", { class: p === sel.pair ? "on" : "" },
-          h("td", {}, coinIcon(a, 20), " ", pairLabel(p)), cellp(bid, "buyc"), cellp(ask, "sellc"),
+          h("td", {}, h("span", { class: "coinlabel" }, coinIcon(a, 20), pairLabel(p))), cellp(bid, "buyc"), cellp(ask, "sellc"),
           h("td", { class: "num hide-s" }, spreadText(ask, bid) ?? "–"), h("td", { class: "num hide-s" }, String(v ? v.asks.length + v.bids.length : 0)),
           h("td", { class: "act" }, h("button", { type: "button", class: "secondary small", "aria-label": `Trade ${pairLabel(p)}`, onclick: () => { choose(a, p); window.scrollTo(0, 0); } }, "Trade")));
       }))));
@@ -1713,8 +1713,7 @@ async function viewMarkets() {
   page("Markets", backupBanner(), h("h1", { class: "sr-only" }, "Markets"),
     h("div", { class: "mk-pick" }, h("h2", {}, "Trading pairs"), coinRow, pairRow),
     head,
-    h("div", { class: "mk-layout" }, chartBox, bookBox, offerForm),
-    overview);
+    h("div", { class: "mk-layout" }, chartBox, bookBox, offerForm, overview));
   drawAll();
   loadSuggestion();
   rpc("wallet.balance").then((bs) => { for (const x of bs) held[x.coin] = x.confirmed; offerWords(); }).catch(() => {});
