@@ -147,6 +147,11 @@ pub struct BookView {
     pub suggested_basis: Option<String>,
     /// `offers` (other people's offers on this pair) or `outside` (an outside price service, only when switched on).
     pub suggested_source: Option<String>,
+    /// The least of the pair's first coin, in its smallest units, that a trade may have, so that a swap's network fees stay
+    /// under a tenth of it (see error 1208). `0` where this is not enforced (regtest). The second coin has its own least
+    /// (`least_quote_units`); an offer must meet both, at its price.
+    pub least_base_units: u64,
+    pub least_quote_units: u64,
 }
 
 /// A starting price from the best other-people's selling and buying prices (both times 10^8): halfway between them when
@@ -713,7 +718,9 @@ impl Node {
                 None => (None, None, None),
             },
         };
-        Ok(BookView { pair, asks, bids, suggested_price, suggested_basis, suggested_source })
+        let least = |c: CoinId| if self.settings.network == dex_types::Network::Regtest { 0 } else { dex_chain::params(c, self.settings.network).map_or(0, |p| p.minimum_trade().0) };
+        let (least_base_units, least_quote_units) = parse_pair(&pair).map_or((0, 0), |(b, q)| (least(b), least(q)));
+        Ok(BookView { pair, asks, bids, suggested_price, suggested_basis, suggested_source, least_base_units, least_quote_units })
     }
 
     pub fn orders_list(&self) -> Vec<OrderInfo> {

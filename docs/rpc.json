@@ -1664,12 +1664,21 @@
               }
             ],
             "description": "`offers` (other people's offers on this pair) or `outside` (an outside price service, only when switched on)."
+          },
+          "least_base_units": {
+            "type": "integer",
+            "description": "The least of the pair's first coin, in its smallest units, that a trade may have, so that a swap's network fees stay under a tenth of it (see error 1208). `0` where this is not enforced (regtest). The second coin has its own least (`least_quote_units`); an offer must meet both, at its price."
+          },
+          "least_quote_units": {
+            "type": "integer"
           }
         },
         "required": [
           "pair",
           "asks",
-          "bids"
+          "bids",
+          "least_base_units",
+          "least_quote_units"
         ]
       },
       "ChangeNotice": {

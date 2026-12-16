@@ -1386,6 +1386,7 @@ async function viewMarkets() {
   let peerCount = null; // other dexds this one is connected to (null: not known)
   const held = {}; // coin -> spendable balance text
   let suggested = null; // { pair, price, basis }
+  let least = null; // { pair, base, quote }: the least a trade of each coin may be, in smallest units (0: no limit)
   let typedPrice = false;
   let side = "sell";
 
@@ -1395,6 +1396,7 @@ async function viewMarkets() {
   const suggestion = h("div", { "aria-live": "polite" });
   const amount = h("input", { id: "of-amount", inputmode: "decimal", autocomplete: "off", placeholder: "0.0", required: true });
   const price = h("input", { id: "of-price", inputmode: "decimal", autocomplete: "off", placeholder: "0.0", required: true });
+  const leastNote = h("div", { class: "least", "aria-live": "polite" });
   const minimum = h("input", { id: "of-min", inputmode: "decimal", autocomplete: "off", placeholder: "no minimum" });
   const amountLabel = h("label", { for: "of-amount" });
   const priceLabel = h("label", { for: "of-price" });
@@ -1441,6 +1443,26 @@ async function viewMarkets() {
     } else {
       preview.replaceChildren();
     }
+    showLeast();
+  }
+  /** How little an offer may be, so that network fees (the same whatever the size) stay under a tenth of it. */
+  function showLeast() {
+    if (!least || least.pair !== sel.pair || (least.base === 0n && least.quote === 0n)) {
+      leastNote.replaceChildren();
+      return;
+    }
+    const [a, b] = sel.pair.split("-");
+    const scale = (units, coin) => units * 10n ** BigInt(8 - (DECIMALS[coin] ?? 8));
+    const lb = scale(least.base, a), lq = scale(least.quote, b);
+    const y = toScaled(price.value);
+    // the second coin's own least, at this price, in the first coin (rounded up)
+    const fromQuote = y ? (lq * 100000000n + y - 1n) / y : 0n;
+    const need = lb > fromQuote ? lb : fromQuote;
+    const mine = toScaled(minimum.value.trim() || amount.value.trim());
+    const short = mine !== null && mine > 0n && mine < need;
+    leastNote.replaceChildren(h("div", { class: short ? "alert warn" : "muted" },
+      short ? "Too small. " : null, `The least an offer (or its smallest part) may be is ${y ? "" : "at least "}`, h("strong", {}, `${groupText(fmtScaled(need))} ${a}`),
+      ". Network fees are the same whatever the size of a swap, so anything smaller would lose more than a tenth of itself to them."));
   }
   function showSuggestion() {
     const [a, b] = sel.pair.split("-");
@@ -1467,20 +1489,22 @@ async function viewMarkets() {
       const view = await rpc("book.get", { pair, depth: 1 });
       if (pair !== sel.pair) return;
       suggested = view.suggested_price ? { pair, price: tidyPrice(view.suggested_price), basis: view.suggested_basis, source: view.suggested_source } : null;
+      least = { pair, base: BigInt(view.least_base_units ?? 0), quote: BigInt(view.least_quote_units ?? 0) };
     } catch {
       suggested = null;
+      least = null;
     }
     if (suggested && !typedPrice) price.value = suggested.price;
     offerWords();
     showSuggestion();
   }
   price.addEventListener("input", () => { typedPrice = true; showSuggestion(); });
-  for (const el of [amount, price]) el.addEventListener("input", offerWords);
+  for (const el of [amount, price, minimum]) el.addEventListener("input", offerWords);
   const offerForm = h("form", { class: "card mk-offer", autocomplete: "off" },
     h("h2", {}, "Make an offer"),
     h("div", { class: "segs", role: "group", "aria-label": "I want to" }, buyBtn, sellBtn),
     amountLabel, amount, priceLabel, price,
-    suggestion, preview,
+    leastNote, suggestion, preview,
     h("label", { for: "of-min" }, "Minimum amount ", h("span", { class: "hint" }, "(optional)")), minimum,
     offerError,
     h("div", { class: "actions publish" }, publish),

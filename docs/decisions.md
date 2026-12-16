@@ -626,4 +626,5 @@ Follows `docs/pairing-proposal.md` and the choices of the same day. What exists 
 - **Same on every dexd:** the block uses each coin's built-in default fee rate, never a user's own setting, so all dexd agree which offers are valid. Offers below it from other peers are ignored when they arrive, and saved ones below it are not loaded. The warning uses the user's own fee rate.
 - **Least amounts at the default rates:** BTC 0.0023, LTC 0.00115, RDD 0.0115, DIVI 0.00115 (and the other coin of a pair must meet its own, converted at the offer's price). New error 1208 `TradeTooSmall` says how much is the least.
 - **Not applied on regtest**, which is for trying things with tiny amounts.
-- **Open:** the Make an offer form does not show the least amount before you press the button (the error does). Offers from other people made before this that are below it are not loaded after an update.
+- **Shown before you press:** `book.get` carries `least_base_units` and `least_quote_units`; the Make an offer form shows the least at the typed price, and warns when the amount or smallest part is below it.
+- **Open:** offers from other people made before this that are below it are not loaded after an update.
