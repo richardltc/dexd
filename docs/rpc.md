@@ -39,7 +39,7 @@ curl -s -H "Authorization: Bearer $(cat ~/.dexd/rpc.cookie)" \
 | `wallet.restore` | `password`, `words` | `WalletStatus` (backup counts as confirmed) |
 | `wallet.unlock` | `password`, `timeout_secs?` | `WalletStatus` |
 | `wallet.lock` | – | `WalletStatus` |
-| `wallet.backup_challenge` | – | `{positions, instructions}`: three 1-based word positions |
+| `wallet.backup_challenge` | – | `{positions, instructions}`: three 1-based word positions, smallest first |
 | `wallet.confirm_backup` | `words` (array, in the order of `positions`) | `WalletStatus`. One attempt per challenge. |
 
 `WalletStatus` = `{exists, unlocked, backup_confirmed, unlocked_until (unix secs or null), next_step}`.

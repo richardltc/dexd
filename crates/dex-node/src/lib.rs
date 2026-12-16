@@ -425,7 +425,7 @@ fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// Picks `n` distinct positions in `1..=len`, in random order.
+/// Picks `n` distinct positions in `1..=len` at random, and returns them smallest first (easier to follow on a written copy).
 fn random_positions(len: usize, n: usize) -> Result<Vec<usize>, DexError> {
     let mut out = Vec::with_capacity(n);
     while out.len() < n {
@@ -436,6 +436,7 @@ fn random_positions(len: usize, n: usize) -> Result<Vec<usize>, DexError> {
             out.push(p);
         }
     }
+    out.sort_unstable();
     Ok(out)
 }
 

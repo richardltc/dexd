@@ -414,6 +414,18 @@ async function refresh() {
   drawHeader();
 }
 
+/** Opens or closes the menu on a phone (on a wide screen the menu is always showing and the button is not). */
+function setMenu(open) {
+  document.querySelector("header.top").classList.toggle("menu-open", open);
+  document.getElementById("menubtn").setAttribute("aria-expanded", String(open));
+}
+document.getElementById("menubtn").addEventListener("click", () => setMenu(document.getElementById("menubtn").getAttribute("aria-expanded") !== "true"));
+// choosing a page (or pressing Escape) folds it away again
+document.getElementById("nav").addEventListener("click", (e) => { if (e.target.closest("a")) setMenu(false); });
+addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && document.getElementById("menubtn").getAttribute("aria-expanded") === "true") { setMenu(false); document.getElementById("menubtn").focus(); }
+});
+
 function drawHeader() {
   const nav = document.getElementById("nav");
   const state = document.getElementById("lockstate");
@@ -426,6 +438,11 @@ function drawHeader() {
     else a.removeAttribute("aria-current");
   }
   state.hidden = !S.wallet?.exists || S.showingWords;
+  // phones: the menu folds away behind a button, whose dot shows the wallet state
+  const menubtn = document.getElementById("menubtn");
+  menubtn.hidden = nav.hidden;
+  menubtn.querySelector(".dot").classList.toggle("on", Boolean(ready));
+  if (nav.hidden) setMenu(false);
   state.replaceChildren();
   if (ready) {
     const lockButton = h("button", { class: "secondary", type: "button" }, "Lock wallet");

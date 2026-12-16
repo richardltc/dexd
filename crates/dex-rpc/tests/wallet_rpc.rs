@@ -54,6 +54,23 @@ async fn wrong_token_is_rejected() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_backup_check_asks_for_the_words_smallest_number_first() {
+    let h = start().await;
+    call(&h, "wallet.create", json!({"password": "correct horse"})).await.unwrap();
+    // many challenges, so a chance ordering cannot pass by luck
+    for _ in 0..40 {
+        let ch = call(&h, "wallet.backup_challenge", json!({})).await.unwrap();
+        let positions: Vec<u64> = serde_json::from_value(ch["positions"].clone()).unwrap();
+        assert_eq!(positions.len(), 3);
+        assert!(positions.windows(2).all(|w| w[0] < w[1]), "positions must be distinct and ascending: {positions:?}");
+        let text = ch["instructions"].as_str().unwrap();
+        let first = text.find(&format!("#{}", positions[0])).unwrap();
+        let last = text.find(&format!("#{}", positions[2])).unwrap();
+        assert!(first < last, "the instructions list them in the same order: {text}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn create_confirm_lock_unlock() {
     let h = start().await;
     let s = call(&h, "wallet.status", json!({})).await.unwrap();

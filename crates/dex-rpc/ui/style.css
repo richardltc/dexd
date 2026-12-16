@@ -29,6 +29,11 @@ nav { display: flex; gap: .25rem; flex: 1; flex-wrap: wrap; }
 nav a { padding: .45rem .9rem; border-radius: 8px; text-decoration: none; color: var(--muted); font-weight: 600; }
 nav a:hover { background: var(--info-bg); color: var(--text); }
 nav a[aria-current="page"] { background: var(--accent); color: var(--accent-text); }
+/* the menu button only exists on phones (see the small-screen rules below) */
+.menubtn { display: none; }
+.menubtn .bars { width: 1.1rem; height: 2px; background: currentColor; box-shadow: 0 -6px 0 currentColor, 0 6px 0 currentColor; }
+.menubtn .dot { width: .6rem; height: .6rem; border-radius: 50%; background: var(--warn); }
+.menubtn .dot.on { background: var(--ring-done); }
 .lockstate { margin-left: auto; font-size: .9rem; color: var(--muted); display: flex; gap: .6rem; align-items: center; }
 main { max-width: 1400px; margin: 0 auto; padding: 1.5rem 1.25rem 4rem; outline: none; }
 h1 { font-size: 1.6rem; margin: 0 0 .25rem; }
@@ -108,9 +113,14 @@ code { background: var(--bg); padding: .05rem .35rem; border-radius: 5px; }
 @media (max-width: 640px) {
   main { padding: 1rem .75rem 3rem; }
   .top { padding: .6rem .75rem; gap: .5rem; }
-  nav { order: 3; flex: 1 0 100%; flex-wrap: wrap; }
-  nav a { padding: .7rem .8rem; white-space: nowrap; flex: 1 1 auto; text-align: center; }
-  .lockstate { margin-left: 0; }
+  /* the menu folds away behind a button; the dot on it shows whether the wallet is unlocked */
+  .top .brand { flex: 1 1 0; min-width: 0; flex-wrap: wrap; row-gap: .15rem; }
+  .menubtn { display: inline-flex; align-items: center; gap: .55rem; margin-left: auto; order: 1; }
+  nav { order: 2; flex: 1 0 100%; display: none; }
+  .top.menu-open nav { display: grid; grid-template-columns: 1fr 1fr; gap: .35rem; }
+  nav a { padding: .7rem .8rem; white-space: nowrap; text-align: center; }
+  .lockstate { order: 3; flex: 1 0 100%; margin-left: 0; display: none; justify-content: space-between; }
+  .top.menu-open .lockstate { display: flex; }
   input, select, textarea, button, .button { min-height: 2.75rem; font-size: 1rem; }
   button, .button { padding: .6rem 1rem; }
   .actions button, .actions .button { flex: 1 1 auto; }
