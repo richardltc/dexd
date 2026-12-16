@@ -169,7 +169,7 @@ fn run(args: Args) -> Result<(), String> {
             browser::open_ui(bound, &token);
         }
         if !has_wallet {
-            tracing::info!("no wallet yet: create one with `dex-cli wallet.create`, or restore one with `dex-cli wallet.restore`");
+            tracing::info!("no wallet yet: create or restore one on the web page (`dex-cli ui` opens it), or with `dex-cli wallet.create` or `dex-cli wallet.restore`");
         }
 
         let mut stop = node.shutdown_requested();
