@@ -795,6 +795,10 @@ impl Node {
                 if scanning {
                     warnings.push("Still reading blocks: the balance may be incomplete.".into());
                 }
+                // the scan has stopped moving: say so on the Wallet page too, not only in the coin status
+                if st.warnings.iter().any(|w| w == dex_spv::sync::STALL_WARNING) {
+                    warnings.push(dex_spv::sync::STALL_WARNING.into());
+                }
                 CoinBalance {
                     coin: c.ticker().into(),
                     confirmed: Amount(confirmed).format(c.decimals()),

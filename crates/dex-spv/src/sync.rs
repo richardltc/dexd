@@ -294,6 +294,8 @@ struct Shared {
     events: tokio::sync::broadcast::Sender<ChainEvent>,
     /// Peers turned away because their software is older than the chain's minimum (`ChainParams::min_peer_software`).
     refused_software: std::sync::atomic::AtomicUsize,
+    /// The wallet scan has stopped moving (see `StallWatch`): shown as a warning.
+    scan_stalled: std::sync::atomic::AtomicBool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -347,6 +349,7 @@ pub fn spawn(params: &'static ChainParams, cfg: SyncConfig) -> SyncHandle {
         mempool: Mutex::new(crate::mempool::MempoolView::default()),
         events: tokio::sync::broadcast::channel(256).0,
         refused_software: Default::default(),
+        scan_stalled: Default::default(),
         clock_skew: std::sync::atomic::AtomicU32::new(0),
         status: Mutex::new(SyncStatus { state: "starting", peers: 0, tip_height: start_tip, verified_height: base_height, peer_height: 0, progress: 0.0, swaps_paused: false, scanned_height: None, scan_from: 0, scan_active: false, warnings: vec![] }),
     });
@@ -515,6 +518,9 @@ impl Shared {
                 peers.len(), self.cfg.quorum, min.name, min.min[0], min.min[1], min.min[2], min.min[3]
             ));
         }
+        if self.scan_stalled.load(std::sync::atomic::Ordering::Relaxed) {
+            warnings.push(STALL_WARNING.into());
+        }
         if conflict {
             warnings.push("Peers disagree about this coin's chain. New swaps are paused until they agree.".into());
         }
@@ -572,6 +578,7 @@ async fn manage(shared: Arc<Shared>) {
     let mut tried: HashSet<SocketAddr> = HashSet::new();
     let mut last_resolve: Option<Instant> = None;
     let mut scan_log = ScanLog::default();
+    let mut stall = StallWatch::default();
     loop {
         let live = lock(&shared.busy_groups).len();
         if live < shared.cfg.target_peers {
@@ -618,6 +625,11 @@ async fn manage(shared: Arc<Shared>) {
         shared.log_changes(&old, &new);
         if let Some(line) = scan_log.step(coin, &new, Instant::now()) {
             tracing::info!("{line}");
+        }
+        let (stalled, line) = stall.step(coin, &new, Instant::now());
+        shared.scan_stalled.store(stalled, std::sync::atomic::Ordering::Relaxed);
+        if let Some(line) = line {
+            if stalled { tracing::warn!("{line}") } else { tracing::info!("{line}") }
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
@@ -673,6 +685,47 @@ impl ScanLog {
             }
             _ => None,
         }
+    }
+}
+
+/// What the wallet scan is stuck on is not shown to the user; this is what they are told.
+pub const STALL_WARNING: &str = "Reading blocks for your wallet has stopped moving, so your balance and new payments may be out of date. dexd keeps trying other peers; if this stays, restart dexd.";
+
+/// The scan reads a few blocks behind the tip within seconds. If it is behind and has not moved for this long, it is stuck.
+const STALL_AFTER: Duration = Duration::from_secs(180);
+
+/// Notices a wallet scan that is behind the chain and not moving. (A scan that is level with the chain is simply
+/// waiting for the next block: that is not a stall.)
+#[derive(Default)]
+struct StallWatch {
+    at: Option<u32>,
+    since: Option<Instant>,
+    stalled: bool,
+}
+
+impl StallWatch {
+    /// Whether the scan is stuck now, and a line for the log when that changes.
+    fn step(&mut self, coin: &str, st: &SyncStatus, now: Instant) -> (bool, Option<String>) {
+        let behind = st.scan_active && st.state == "synced" && st.scanned_height.is_some_and(|h| h < st.verified_height);
+        if !behind {
+            self.at = None;
+            self.since = None;
+            return (false, self.stalled.then(|| { self.stalled = false; format!("{coin}: the wallet scan is up to date again") }));
+        }
+        if self.at != st.scanned_height {
+            self.at = st.scanned_height;
+            self.since = Some(now);
+            let log = self.stalled.then(|| format!("{coin}: the wallet scan is moving again"));
+            self.stalled = false;
+            return (false, log);
+        }
+        let waited = self.since.map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+        if waited >= STALL_AFTER && !self.stalled {
+            self.stalled = true;
+            let h = st.scanned_height.unwrap_or(0);
+            return (true, Some(format!("{coin}: the wallet scan has not moved for {} s (stuck at block {h} of {}); dexd keeps trying other peers", waited.as_secs(), st.verified_height)));
+        }
+        (self.stalled, None)
     }
 }
 
@@ -949,6 +1002,7 @@ mod tests {
             mempool: Mutex::new(crate::mempool::MempoolView::default()),
             events: tokio::sync::broadcast::channel(16).0,
             refused_software: Default::default(),
+            scan_stalled: Default::default(),
             clock_skew: std::sync::atomic::AtomicU32::new(0),
             status: Mutex::new(SyncStatus { state: "starting", peers: 0, tip_height: 100, verified_height: 100, peer_height: 0, progress: 0.0, swaps_paused: false, scanned_height: None, scan_from: 0, scan_active: false, warnings: vec![] }),
         };
@@ -1020,6 +1074,7 @@ mod tests {
             mempool: Mutex::new(crate::mempool::MempoolView::default()),
             events: tokio::sync::broadcast::channel(16).0,
             refused_software: Default::default(),
+            scan_stalled: Default::default(),
             clock_skew: std::sync::atomic::AtomicU32::new(0),
             status: Mutex::new(SyncStatus { state: "starting", peers: 0, tip_height: 0, verified_height: 0, peer_height: 0, progress: 0.0, swaps_paused: false, scanned_height: None, scan_from: 0, scan_active: false, warnings: vec![] }),
         };
@@ -1040,6 +1095,7 @@ mod tests {
             mempool: Mutex::new(crate::mempool::MempoolView::default()),
             events: tokio::sync::broadcast::channel(16).0,
             refused_software: std::sync::atomic::AtomicUsize::new(5),
+            scan_stalled: Default::default(),
             clock_skew: std::sync::atomic::AtomicU32::new(0),
             status: Mutex::new(SyncStatus { state: "starting", peers: 0, tip_height: 100, verified_height: 100, peer_height: 0, progress: 0.0, swaps_paused: false, scanned_height: None, scan_from: 0, scan_active: false, warnings: vec![] }),
         };
@@ -1057,5 +1113,64 @@ mod tests {
         assert_eq!(g("2001:db8::1"), g("2001:db8:ffff::2"), "same /32");
         assert_ne!(g("2001:db8::1"), g("2001:db9::1"));
         assert_ne!(g("0.1.0.0"), g("::1"), "v4 and v6 groups never collide");
+    }
+
+    fn scan_state(scanned: Option<u32>, verified: u32, state: &'static str, active: bool) -> SyncStatus {
+        let mut st = scan_status(scanned, verified, active);
+        st.state = state;
+        st
+    }
+
+    #[test]
+    fn a_scan_that_stops_behind_the_chain_is_reported_as_stuck_and_then_as_moving_again() {
+        let (mut w, t0) = (StallWatch::default(), Instant::now());
+        let st = scan_state(Some(900), 1_000, "synced", true);
+        assert_eq!(w.step("LTC", &st, t0), (false, None));
+        // a little while, no news
+        assert_eq!(w.step("LTC", &st, t0 + Duration::from_secs(120)), (false, None));
+        // long enough: stuck, said once
+        let (stuck, line) = w.step("LTC", &st, t0 + STALL_AFTER);
+        assert!(stuck && line.as_deref().is_some_and(|l| l.contains("has not moved") && l.contains("900")), "{line:?}");
+        assert_eq!(w.step("LTC", &st, t0 + STALL_AFTER + Duration::from_secs(60)), (true, None), "not repeated");
+        // it moves: back to normal, said once
+        let (stuck, line) = w.step("LTC", &scan_state(Some(901), 1_000, "synced", true), t0 + STALL_AFTER + Duration::from_secs(61));
+        assert!(!stuck && line.as_deref().is_some_and(|l| l.contains("moving again")));
+    }
+
+    #[test]
+    fn a_scan_level_with_the_chain_or_not_running_is_never_stuck() {
+        let (mut w, t0) = (StallWatch::default(), Instant::now());
+        for (st, label) in [
+            (scan_state(Some(1_000), 1_000, "synced", true), "waiting for the next block"),
+            (scan_state(None, 1_000, "synced", false), "no scan"),
+            (scan_state(Some(10), 1_000, "syncing", true), "peers still coming and going"),
+        ] {
+            for secs in [0, 100, 1_000, 100_000] {
+                assert_eq!(w.step("LTC", &st, t0 + Duration::from_secs(secs)), (false, None), "{label}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_warning_is_shown_only_while_the_scan_is_stuck() {
+        let s = Shared {
+            params: dex_chain::params(dex_types::CoinId::Ltc, dex_types::Network::Regtest).unwrap(),
+            clock_skew: Default::default(),
+            cfg: SyncConfig { target_peers: 8, quorum: 3, connect: vec![], cache_path: None },
+            chain: Mutex::new(HeaderChain::new(dex_chain::params(dex_types::CoinId::Ltc, dex_types::Network::Regtest).unwrap(), 100, [9; 32])),
+            peers: Mutex::new(HashMap::new()),
+            busy_groups: Mutex::new(HashSet::new()),
+            status: Mutex::new(SyncStatus { state: "starting", peers: 0, tip_height: 0, verified_height: 0, peer_height: 0, progress: 0.0, swaps_paused: false, scanned_height: None, scan_from: 0, scan_active: false, warnings: vec![] }),
+            scan: Mutex::new(ScanState::default()),
+            mempool: Mutex::new(crate::mempool::MempoolView::default()),
+            events: tokio::sync::broadcast::channel(4).0,
+            refused_software: Default::default(),
+            scan_stalled: Default::default(),
+        };
+        assert!(!s.refresh().1.warnings.iter().any(|w| w.contains("stopped moving")));
+        s.scan_stalled.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(s.refresh().1.warnings.iter().any(|w| w.contains("stopped moving")));
+        s.scan_stalled.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(!s.refresh().1.warnings.iter().any(|w| w.contains("stopped moving")));
     }
 }

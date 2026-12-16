@@ -42,6 +42,9 @@ pub struct Peer {
     pub inbox: Vec<Message>,
 }
 
+/// A download of blocks may take this many times the per-message time limit in all.
+const BLOCKS_DEADLINE_FACTOR: u32 = 4;
+
 impl Peer {
     /// Connects and completes the version handshake. Every step has a timeout.
     pub async fn connect(addr: SocketAddr, params: &'static ChainParams, wait: Duration) -> Result<Peer, SpvError> {
@@ -254,7 +257,16 @@ impl Peer {
 
     /// Downloads several blocks with one request and checks each one's merkle root. Returns them in the order of
     /// `hashes`. Fails if the peer sends a block that was not asked for, does not have one, or is too slow.
+    ///
+    /// The time limit on each message starts again whenever the peer sends anything (peers keep announcing new
+    /// transactions), so a peer that takes the request and never sends the blocks could otherwise keep this waiting
+    /// for ever. The whole download therefore has its own limit.
     pub async fn get_blocks(&mut self, hashes: &[Hash32]) -> Result<Vec<Block>, SpvError> {
+        let limit = self.wait.saturating_mul(BLOCKS_DEADLINE_FACTOR);
+        timeout(limit, self.get_blocks_inner(hashes)).await.map_err(|_| SpvError::Timeout("blocks (the peer kept the connection busy but did not send them)"))?
+    }
+
+    async fn get_blocks_inner(&mut self, hashes: &[Hash32]) -> Result<Vec<Block>, SpvError> {
         let items: Vec<(u32, Hash32)> = hashes.iter().map(|h| (MSG_BLOCK, *h)).collect();
         self.send("getdata", &wire::inv_payload(&items)).await?;
         let mut got: std::collections::HashMap<Hash32, Block> = std::collections::HashMap::new();
