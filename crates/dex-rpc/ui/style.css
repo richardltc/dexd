@@ -225,6 +225,12 @@ output.total { display: block; padding: .55rem .7rem; border: 1px solid var(--li
 .mk-btn.quiet .coinicon { opacity: .5; filter: grayscale(1); }
 .mk-count { background: var(--info-bg); color: var(--accent); border-radius: 999px; padding: 0 .45rem; font-size: .8rem; line-height: 1.3rem; font-weight: 700; }
 .mk-btn[aria-pressed="true"] { background: var(--info-bg); border-color: var(--accent); color: var(--accent); }
+@media (max-width: 640px) {
+  /* the coin and pair buttons stay on one line each and scroll sideways, so the offers are not pushed down the screen */
+  .mk-row { flex-wrap: nowrap; overflow-x: auto; gap: .45rem; padding-bottom: .35rem; scrollbar-width: thin; }
+  .mk-btn { flex: none; white-space: nowrap; padding: .45rem .75rem; gap: .35rem; }
+  .mk-row.small .mk-btn { padding: .35rem .6rem; font-size: .88rem; }
+}
 .mk-head { display: flex; align-items: center; justify-content: space-between; gap: 1rem 2rem; flex-wrap: wrap; margin: 1rem 0; }
 .mk-pair { display: flex; align-items: center; gap: .6rem; font-size: 1.7rem; margin: 0; }
 .stats { display: flex; gap: 1.5rem 2.2rem; flex-wrap: wrap; }

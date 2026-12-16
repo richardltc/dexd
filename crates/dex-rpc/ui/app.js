@@ -1713,6 +1713,11 @@ async function viewMarkets() {
         n ? [h("span", { class: "mk-count", "aria-hidden": "true" }, String(n)), h("span", { class: "sr" }, ` (${n} ${n === 1 ? "offer" : "offers"})`)] : null,
         n === 0 ? h("span", { class: "sr" }, " (no offers)") : null);
     }));
+    // on a phone each row scrolls sideways: bring the chosen button into view (nothing happens where the row fits)
+    for (const row of [coinRow, pairRow]) {
+      const on = row.querySelector('[aria-pressed="true"]');
+      if (on && row.scrollWidth > row.clientWidth) row.scrollLeft += on.getBoundingClientRect().left - row.getBoundingClientRect().left - 16;
+    }
   }
   function drawHead() {
     const [a, b] = sel.pair.split("-");
