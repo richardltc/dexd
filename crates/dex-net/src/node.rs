@@ -977,10 +977,17 @@ fn on_command(swarm: &mut Swarm<Behaviour>, st: &mut State, c: Cmd) {
                 };
                 let _ = reply.send(r);
             });
-            if let Err(e) = swarm.dial(peer).map(|()| *st.dialing.entry(peer).or_insert(0) += 1) {
-                tracing::debug!("dial {peer}: {e}");
-                for w in st.dial_waiters.remove(&peer).unwrap_or_default() {
-                    let _ = w.send(Err(NetError::Unreachable(e.to_string())));
+            match swarm.dial(peer) {
+                Ok(()) => *st.dialing.entry(peer).or_insert(0) += 1,
+                // Already connected, or another dial to this peer is running (dexd's own background dialing, or an earlier
+                // request): not a failure. The waiter just registered is answered when that connection is up, or with
+                // the error if it fails.
+                Err(libp2p::swarm::DialError::DialPeerConditionFalse(_)) => tracing::debug!("dial {peer}: already connected or dialing, waiting for it"),
+                Err(e) => {
+                    tracing::debug!("dial {peer}: {e}");
+                    for w in st.dial_waiters.remove(&peer).unwrap_or_default() {
+                        let _ = w.send(Err(NetError::Unreachable(e.to_string())));
+                    }
                 }
             }
         }

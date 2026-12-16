@@ -106,6 +106,29 @@ async fn providers_of_a_key_are_found_through_the_network() {
     assert!(c.info().await.unwrap().peers.iter().any(|p| p.peer_id == a.peer_id()));
 }
 
+/// Asking for the same peer twice at once (or while dexd's own background dialing is already reaching it) used to fail the
+/// second request with "dial condition was configured to only happen when both disconnected ... NotDialing". It must wait
+/// for the connection that is already being made.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_requests_to_dial_the_same_peer_both_succeed() {
+    let dir = tempfile::tempdir().unwrap();
+    let quiet = |name: &str| {
+        let mut c = cfg(dir.path(), name);
+        c.target_peers = 0;
+        c
+    };
+    let (a, b) = (P2p::start(quiet("a")).unwrap(), P2p::start(quiet("b")).unwrap());
+    // connect once so the two learn each other's addresses, then drop the connection (a ban cuts it, lifting it allows a new one)
+    a.dial(addr(&b).await).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    a.ban(b.peer_id(), 60).await;
+    until("the connection to drop", 10, async || !a.info().await.unwrap().peers.iter().any(|p| p.peer_id == b.peer_id())).await;
+    assert!(a.unban(b.peer_id()).await);
+    let (r1, r2, r3) = tokio::join!(a.dial_peer(b.peer_id()), a.dial_peer(b.peer_id()), a.dial_peer(b.peer_id()));
+    assert!(r1.is_ok() && r2.is_ok() && r3.is_ok(), "{r1:?} {r2:?} {r3:?}");
+    assert!(a.info().await.unwrap().peers.iter().any(|p| p.peer_id == b.peer_id()));
+}
+
 #[test]
 fn addresses_can_be_written_as_ip_and_port() {
     let ok = |s: &str, want: &str| assert_eq!(dex_net::parse_address(s).unwrap().to_string(), want, "{s}");
