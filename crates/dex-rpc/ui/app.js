@@ -1633,11 +1633,19 @@ async function viewMarkets() {
   const bookBox = h("div", { class: "mk-books" });
   const overview = h("div", { class: "card mk-overview" });
   const pairLabel = (p) => p.replace("-", " / ");
+  /** How many offers are on a pair right now (yours too), or null while they are still being loaded. */
+  const offersOn = (p) => { const v = books.get(p); return v ? v.asks.length + v.bids.length : null; };
   function drawPicker() {
-    coinRow.replaceChildren(...names.map((c) => h("button", { type: "button", class: "mk-btn", "aria-pressed": String(c === sel.coin), onclick: () => choose(c) }, coinIcon(c, 24), " ", c)));
+    // a coin or pair nobody has offered on is greyed (still pressable: you may want to be the first to offer)
+    const coinQuiet = (c) => pairsFor(c).every((p) => offersOn(p) === 0);
+    coinRow.replaceChildren(...names.map((c) => h("button", { type: "button", class: `mk-btn${coinQuiet(c) ? " quiet" : ""}`, "aria-pressed": String(c === sel.coin), onclick: () => choose(c) }, coinIcon(c, 24), " ", c, coinQuiet(c) ? h("span", { class: "sr" }, " (no offers)") : null)));
     pairRow.replaceChildren(...pairsFor(sel.coin).map((p) => {
-      const [a, b] = p.split("-");
-      return h("button", { type: "button", class: "mk-btn", "aria-pressed": String(p === sel.pair), onclick: () => choose(sel.coin, p) }, coinIcon(a, 18), " ", pairLabel(p));
+      const [a] = p.split("-");
+      const n = offersOn(p);
+      return h("button", { type: "button", class: `mk-btn${n === 0 ? " quiet" : ""}`, title: n === 0 ? "Nobody has offered on this pair yet" : null, "aria-pressed": String(p === sel.pair), onclick: () => choose(sel.coin, p) },
+        coinIcon(a, 18), " ", pairLabel(p),
+        n ? [h("span", { class: "mk-count", "aria-hidden": "true" }, String(n)), h("span", { class: "sr" }, ` (${n} ${n === 1 ? "offer" : "offers"})`)] : null,
+        n === 0 ? h("span", { class: "sr" }, " (no offers)") : null);
     }));
   }
   function drawHead() {

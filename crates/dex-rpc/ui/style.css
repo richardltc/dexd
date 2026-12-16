@@ -197,6 +197,9 @@ output.total { display: block; padding: .55rem .7rem; border: 1px solid var(--li
 .mk-row { display: flex; gap: .6rem; flex-wrap: wrap; margin: 0 0 .6rem; }
 .mk-btn { display: inline-flex; align-items: center; gap: .45rem; background: var(--card); color: var(--text); border: 1px solid var(--line); padding: .5rem 1.1rem; border-radius: 12px; font-weight: 700; box-shadow: 0 1px 2px rgb(0 0 0 / .06); }
 .mk-row.small .mk-btn { padding: .35rem .85rem; font-size: .92rem; border-radius: 10px; }
+.mk-btn.quiet { color: var(--muted); font-weight: 500; background: transparent; box-shadow: none; border-style: dashed; }
+.mk-btn.quiet .coinicon { opacity: .5; filter: grayscale(1); }
+.mk-count { background: var(--info-bg); color: var(--accent); border-radius: 999px; padding: 0 .45rem; font-size: .8rem; line-height: 1.3rem; font-weight: 700; }
 .mk-btn[aria-pressed="true"] { background: var(--info-bg); border-color: var(--accent); color: var(--accent); }
 .mk-head { display: flex; align-items: center; justify-content: space-between; gap: 1rem 2rem; flex-wrap: wrap; margin: 1rem 0; }
 .mk-pair { display: flex; align-items: center; gap: .6rem; font-size: 1.7rem; margin: 0; }
