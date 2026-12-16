@@ -782,8 +782,32 @@ async function viewProgress(id) {
 async function viewWallet() {
   const slot = h("div", { class: "grid" });
   const errorSlot = h("div");
-  page("Wallet", h("h1", {}, "Wallet"), h("p", { class: "lead" }, "Your coins. They stay on this computer, under your control."), backupBanner(), errorSlot, slot);
+  const panelSlot = h("div", { class: "panelslot" }); // Receive and Send open here, full width under the cards
+  page("Wallet", h("h1", {}, "Wallet"), h("p", { class: "lead" }, "Your coins. They stay on this computer, under your control."), backupBanner(), errorSlot, slot, panelSlot);
   const cards = new Map(); // coin -> {el, update}: a refresh changes the numbers only, never what the user is typing or reading
+  let opener = null;
+  const panel = {
+    /** Shows `body` under the cards with a heading and a Close button; focus goes to `focusOn` (or the heading). */
+    open(coin, title, body, button, focusOn) {
+      panel.close(false);
+      opener = button;
+      const heading = h("h2", { id: "panel-title", tabindex: "-1" }, title);
+      const close = h("button", { type: "button", class: "secondary" }, "Close");
+      close.addEventListener("click", () => panel.close(true));
+      const el = h("section", { class: "card panel", "aria-labelledby": "panel-title" }, h("div", { class: "panelhead" }, heading, close), body);
+      el.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.stopPropagation(); panel.close(true); } });
+      panelSlot.replaceChildren(el);
+      cards.forEach((c, k) => c.mark(k === coin ? button : null));
+      el.scrollIntoView({ block: "nearest", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+      ((focusOn && el.querySelector(focusOn)) || heading).focus({ preventScroll: true });
+    },
+    close(returnFocus) {
+      panelSlot.replaceChildren();
+      cards.forEach((c) => c.mark(null));
+      if (returnFocus && opener) opener.focus();
+      opener = null;
+    },
+  };
   let lastDraw = 0;
   let quick = false; // without the live socket: look every 2 s while a coin is syncing or the wallet is being read, else every 10 s
   const draw = serial(async () => {
@@ -799,7 +823,7 @@ async function viewWallet() {
     const sync = Object.fromEntries(coins.map((c) => [c.coin, c]));
     for (const b of balances) {
       if (!cards.has(b.coin)) {
-        const card = coinCard(b.coin, () => draw().catch(() => {}));
+        const card = coinCard(b.coin, () => draw().catch(() => {}), panel);
         cards.set(b.coin, card);
         slot.append(card.el);
       }
@@ -818,14 +842,17 @@ async function viewWallet() {
   });
 }
 
-function coinCard(coin, redraw) {
+function coinCard(coin, redraw, panel) {
   const head = h("div", { class: "coin" });
   const numbers = h("div");
-  const area = h("div"); // the address or the send form: never rebuilt by a refresh
-  const receive = h("button", { type: "button", class: "secondary" }, "Receive");
+  const receive = h("button", { type: "button" }, "Receive");
   receive.addEventListener("click", async () => {
+    const area = h("div"); // the address: never rebuilt by a refresh
     const a = await guarded(area, receive, () => rpc("wallet.new_address", { coin }));
-    if (!a) return;
+    if (!a) {
+      panel.open(coin, `Receive ${coin}`, area, receive);
+      return;
+    }
     const copy = h("button", { type: "button", class: "secondary" }, "Copy");
     const addr = h("div", { class: "addr", id: `addr-${coin}` }, a.address);
     copy.addEventListener("click", async () => {
@@ -842,11 +869,27 @@ function coinCard(coin, redraw) {
       }
     });
     const qr = a.qr ? h("div", { class: "addr-qr" }, qrSvg(a.qr, `QR code for the ${coin} address`, 200)) : null;
-    area.replaceChildren(h("p", { class: "muted" }, `Send only ${coin} to this address:`), ...(qr ? [qr] : []), addr, h("div", { class: "actions" }, copy));
+    area.replaceChildren(
+      h("p", {}, `Send only ${coin} to this address:`),
+      ...(qr ? [qr] : []),
+      addr,
+      h("div", { class: "actions" }, copy),
+      h("p", { class: "muted" }, "Each time you press Receive you get a fresh address. The earlier ones still belong to you."),
+    );
+    panel.open(coin, `Receive ${coin}`, area, receive, "button");
   });
   const send = h("button", { type: "button", class: "secondary" }, "Send");
-  send.addEventListener("click", () => area.replaceChildren(sendForm(coin, redraw)));
-  const el = h("section", { class: "card", "aria-label": coin }, head, numbers, h("div", { class: "actions" }, receive, send), area);
+  send.addEventListener("click", () => {
+    const form = sendForm(coin, redraw);
+    panel.open(coin, `Send ${coin}`, form, send, "input");
+  });
+  const el = h("section", { class: "card", "aria-label": coin }, head, numbers, h("div", { class: "actions" }, receive, send));
+  function mark(active) {
+    el.classList.toggle("active", Boolean(active));
+    receive.setAttribute("aria-expanded", String(active === receive));
+    send.setAttribute("aria-expanded", String(active === send));
+  }
+  mark(null);
   let lastBadge = null;
   function update(b, status) {
     const extra = [];
@@ -865,7 +908,7 @@ function coinCard(coin, redraw) {
       lastBadge = key;
     }
     numbers.replaceChildren(
-      h("div", { class: "big num" }, groupText(b.confirmed)),
+      h("div", { class: "big num" }, /^0(\.0+)?$/.test(b.confirmed) ? "0" : groupText(b.confirmed), h("span", { class: "unit" }, ` ${coin}`)),
       worthEl(b.confirmed_units, coin),
       h("div", { class: "muted" }, state.ok ? "ready to use" : "found so far"),
       extra.map((t) => h("div", { class: "muted num" }, groupText(t))),
@@ -873,7 +916,7 @@ function coinCard(coin, redraw) {
       b.warnings.filter((w) => !(b.scanning && w.startsWith("Still reading blocks"))).map((w) => h("div", { class: "alert warn" }, w)),
     );
   }
-  return { el, update };
+  return { el, update, mark };
 }
 
 /** How far the wallet scan (whole blocks, looking for the wallet's coins) has come. Separate from the header sync. */
@@ -925,12 +968,11 @@ function sendForm(coin, redraw) {
   const form = h(
     "form",
     { autocomplete: "off" },
-    h("h2", {}, `Send ${coin}`),
     field(`to-${coin}`, "To address", { required: true, spellcheck: "false", autocomplete: "off" }),
     field(`amt-${coin}`, "Amount", { required: true, inputmode: "decimal", autocomplete: "off" }),
     isDevice ? field(`pw-${coin}`, "Wallet password", { type: "password", required: true, autocomplete: "current-password" }, "(needed to send from a paired device)") : null,
     error,
-    h("div", { class: "actions" }, h("button", { type: "submit" }, "Check")),
+    h("div", { class: "actions" }, h("button", { type: "submit" }, "Review payment")),
     result,
   );
   form.addEventListener("submit", async (ev) => {

@@ -67,6 +67,15 @@ th, td { text-align: left; padding: .5rem .4rem; border-bottom: 1px solid var(--
 th { font-size: .8rem; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
 .num { font-variant-numeric: tabular-nums; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .big { font-size: 1.6rem; font-weight: 700; }
+.grid > .card .big { font-size: 2.1rem; line-height: 1.2; margin-top: .35rem; }
+.big .unit { font-size: 1rem; font-weight: 600; color: var(--muted); font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+/* Receive and Send open in one full-width panel under the cards, so no card stretches and the grid stays still */
+.panelslot { margin-top: 1rem; }
+.panel { margin: 0; padding: 1.25rem 1.5rem; border-color: var(--accent); }
+.panelhead { display: flex; justify-content: space-between; align-items: center; gap: 1rem; margin-bottom: 1rem; }
+.panelhead h2 { margin: 0; font-size: 1.3rem; }
+.panel form, .panel > div:not(.panelhead) { max-width: 38rem; }
+.grid > .card.active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
 th.num { font-family: inherit; } /* column headings stay in the normal font; only the figures are monospaced */
 .grid > .card { min-width: 0; overflow-x: auto; } /* a very long figure scrolls inside its card instead of running out of it */
 .coin { display: flex; justify-content: space-between; align-items: baseline; gap: .5rem; }
@@ -127,6 +136,8 @@ code { background: var(--bg); padding: .05rem .35rem; border-radius: 5px; }
   .actions.publish { position: sticky; bottom: 0; margin: 1rem -.9rem -.9rem; padding: .6rem .9rem; background: var(--card); border-top: 1px solid var(--line); border-radius: 0 0 var(--radius) var(--radius); }
   .card { padding: .9rem; }
   .big { font-size: 1.4rem; }
+  .grid > .card .big { font-size: 1.9rem; }
+  .panel { padding: 1rem; }
   .kv { grid-template-columns: 1fr; gap: 0; }
   .kv dt { margin-top: .5rem; }
   table { display: block; overflow-x: auto; }

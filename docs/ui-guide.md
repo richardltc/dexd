@@ -31,7 +31,7 @@ Each coin has a badge with a ring.
 ## Wallet
 One card per coin with your balance, **Receive** and **Send**.
 - **Receive** shows an address to give to somebody, with a QR code a phone wallet can scan. **Copy** puts it on the clipboard. Each press can give a fresh address.
-- **Send:** enter the address and the amount, press *Check*. dexd shows what will leave your wallet, the fee and where the rest goes. Press *Send it* to send. Nothing leaves until then.
+- **Send:** enter the address and the amount, press *Review payment*. dexd shows what will leave your wallet, the fee and where the rest goes. Press *Send it* to send. Nothing leaves until then.
 - Coins marked **immature** (new mining or staking rewards) or **unconfirmed** cannot be spent yet. Coins **locked in swaps** are in a swap that is running.
 
 ## Markets (look, buy, sell and make offers on one page)
