@@ -181,13 +181,14 @@ code { background: var(--bg); padding: .05rem .35rem; border-radius: 5px; }
 .swapitem:hover, .swapitem:focus-visible { border-color: var(--accent); }
 .swaphead { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .4rem .75rem; }
 .swappair { display: inline-flex; flex-wrap: wrap; align-items: center; gap: .15rem .5rem; font-weight: 700; font-size: 1.05rem; }
-.swappair .amt { white-space: nowrap; }
+.swappair .amt { white-space: nowrap; display: inline-flex; align-items: center; gap: .35rem; } /* the number sits level with the coin's icon, not on the text baseline */
+.side-amount { display: flex; align-items: center; gap: .35rem; }
 .swappair .arrows { color: var(--muted); }
 .swapstatus { display: block; margin-top: .35rem; color: var(--muted); }
 
 .step { align-items: flex-start; }
-.step .dot { margin-top: .05rem; }
-.steptext { display: flex; flex-direction: column; gap: .3rem; min-width: 0; }
+.steptext { display: flex; flex-direction: column; gap: .3rem; min-width: 0; line-height: 1.75rem; } /* the first line is as tall as the circle, so the number and the words share a line */
+.steptext .confs { line-height: 1.3; }
 .confs { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .6rem; font-weight: 400; font-size: .9rem; color: var(--muted); }
 .cdots { display: inline-flex; flex-wrap: wrap; gap: .25rem; }
 .cdot { width: .65rem; height: .65rem; border-radius: 50%; border: 2px solid var(--line); }
