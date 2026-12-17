@@ -252,6 +252,11 @@ td.act { text-align: right; }
 .cancel-note { font-size: .85rem; color: var(--muted); max-width: 26ch; text-align: right; }
 .cancel-note:empty { display: none; }
 button.small { padding: .2rem .8rem; font-size: .9rem; }
+/* order book rows: every cell is centred on the row, and the Buy/Sell button and the "yours" tag take the same width, so the columns line up whichever a row has (on a touch screen the button is taller than the text) */
+.mk-book td { vertical-align: middle; }
+.mk-book td.act { white-space: nowrap; width: 1%; }
+.mk-book td.act .tag, .mk-book td.act button { box-sizing: border-box; min-width: 4.6rem; text-align: center; }
+.mk-book td.act .tag { display: inline-block; }
 button.buy, button.sell { background: transparent; }
 button.buy { color: var(--buy); border-color: var(--buy); } button.sell { color: var(--sell); border-color: var(--sell); }
 button.buy:hover { background: var(--buy-bg); } button.sell:hover { background: var(--sell-bg); }
