@@ -587,6 +587,21 @@ fn usable(addr: &Multiaddr, allow_local: bool) -> bool {
     }
 }
 
+/// True for an address that goes through a relay (`.../p2p-circuit/...`). It works only while the peer's reservation at
+/// the relay does, so one that did not come from a live connection is likely to be stale.
+fn is_relayed(addr: &Multiaddr) -> bool {
+    addr.iter().any(|p| matches!(p, Protocol::P2pCircuit))
+}
+
+/// What we tell a peer that asks for peers: those we are connected to first (they are alive), then others we know of.
+/// A relayed address of a peer we are not connected to is never passed on: it is most likely stale, and sharing it keeps
+/// dead addresses circulating between nodes long after the peers behind them are gone.
+fn pex_share(known: &HashMap<PeerId, Multiaddr>, connected: &HashMap<PeerId, PeerInfo>, requester: PeerId, allow_local: bool) -> Vec<String> {
+    let mut share: Vec<&Multiaddr> = connected.keys().filter(|p| **p != requester).filter_map(|p| known.get(p)).collect();
+    share.extend(known.iter().filter(|(p, a)| **p != requester && !connected.contains_key(*p) && !is_relayed(a)).map(|(_, a)| a));
+    share.into_iter().filter(|a| usable(a, allow_local)).take(PEX_SHARE).map(|a| a.to_string()).collect()
+}
+
 /// Adds an address ending in `/p2p/<id>`. `replace` lets it overwrite what we had. Returns whether the table changed.
 fn add_known(known: &mut HashMap<PeerId, Multiaddr>, addr: Multiaddr, me: PeerId, allow_local: bool, replace: bool) -> bool {
     let Some(peer) = peer_of(&addr) else { return false };
@@ -836,7 +851,9 @@ async fn run(mut swarm: Swarm<Behaviour>, mut cmd: mpsc::Receiver<Cmd>, out: Out
         anon_seeds: disc_seeds.into_iter().map(|addr| AnonSeed { addr, fails: 0, next: Instant::now() }).collect(),
     };
     for (peer, addr) in st.known.clone() {
-        kad_add(&mut swarm, &peer, addr);
+        if !is_relayed(&addr) {
+            kad_add(&mut swarm, &peer, addr);
+        }
     }
     st.known = known;
     if let Some(path) = st.disc.bans_path.clone() {
@@ -1253,17 +1270,17 @@ fn on_event(swarm: &mut Swarm<Behaviour>, st: &mut State, out: &Out, id_proto: &
         }
         SwarmEvent::Behaviour(BehaviourEvent::Pex(request_response::Event::Message { peer, message, .. })) => match message {
             request_response::Message::Request { channel, .. } => {
-                // connected peers first: they are known to be alive
-                let mut share: Vec<&Multiaddr> = st.peers.keys().filter(|p| **p != peer).filter_map(|p| st.known.get(p)).collect();
-                share.extend(st.known.iter().filter(|(p, _)| **p != peer && !st.peers.contains_key(*p)).map(|(_, a)| a));
-                let text: Vec<String> = share.into_iter().filter(|a| usable(a, st.disc.allow_local)).take(PEX_SHARE).map(|a| a.to_string()).collect();
+                let text = pex_share(&st.known, &st.peers, peer, st.disc.allow_local);
                 let _ = swarm.behaviour_mut().pex.send_response(channel, text.join("\n").into_bytes());
             }
             request_response::Message::Response { response, .. } => {
                 let me = *swarm.local_peer_id();
                 let text = String::from_utf8_lossy(&response);
                 for a in text.lines().take(PEX_SHARE).filter_map(|l| l.trim().parse::<Multiaddr>().ok()) {
-                    if let Some(p) = peer_of(&a) {
+                    // a relayed address from a stranger is not put in the DHT: the DHT dials its whole table on a timer
+                    if let Some(p) = peer_of(&a)
+                        && !is_relayed(&a)
+                    {
                         kad_add(swarm, &p, a.clone());
                     }
                     st.dirty |= add_known(&mut st.known, a, me, st.disc.allow_local, false);
@@ -1449,5 +1466,47 @@ fn relay_event(st: &mut State, e: relay::Event) {
             tracing::info!("relay: link {src_peer_id} to {dst_peer_id} closed after {secs} s, {how} ({})", st.relay_load.summary());
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod pex_tests {
+    use super::*;
+
+    fn direct(p: PeerId, n: u8) -> Multiaddr {
+        format!("/ip4/8.8.8.{n}/tcp/7651/p2p/{p}").parse().unwrap()
+    }
+    fn relayed(p: PeerId, relay: PeerId) -> Multiaddr {
+        format!("/ip4/8.8.4.4/tcp/7651/p2p/{relay}/p2p-circuit/p2p/{p}").parse().unwrap()
+    }
+
+    #[test]
+    fn a_relayed_address_is_recognised() {
+        let (a, r) = (PeerId::random(), PeerId::random());
+        assert!(is_relayed(&relayed(a, r)));
+        assert!(!is_relayed(&direct(a, 1)));
+    }
+
+    #[test]
+    fn peer_exchange_never_passes_on_a_relayed_address_of_a_peer_we_are_not_connected_to() {
+        let (asker, alive_direct, alive_relayed, gone_direct, gone_relayed, relay) =
+            (PeerId::random(), PeerId::random(), PeerId::random(), PeerId::random(), PeerId::random(), PeerId::random());
+        let mut known = HashMap::new();
+        known.insert(alive_direct, direct(alive_direct, 1));
+        known.insert(alive_relayed, relayed(alive_relayed, relay));
+        known.insert(gone_direct, direct(gone_direct, 2));
+        known.insert(gone_relayed, relayed(gone_relayed, relay));
+        known.insert(asker, direct(asker, 3));
+        let mut connected = HashMap::new();
+        for p in [alive_direct, alive_relayed, asker] {
+            connected.insert(p, PeerInfo { peer_id: p, address: known[&p].clone(), outbound: true });
+        }
+        let shared = pex_share(&known, &connected, asker, false);
+        let has = |a: &Multiaddr| shared.contains(&a.to_string());
+        assert!(has(&known[&alive_direct]), "a connected peer is shared");
+        assert!(has(&known[&alive_relayed]), "a relayed address of a peer we are talking to is alive");
+        assert!(has(&known[&gone_direct]), "a direct address we are not connected to may still be worth a try");
+        assert!(!has(&known[&gone_relayed]), "a relayed address of an absent peer is most likely stale");
+        assert!(!has(&known[&asker]), "not the asker itself");
     }
 }
