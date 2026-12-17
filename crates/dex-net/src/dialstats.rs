@@ -62,21 +62,32 @@ impl DialStats {
         source
     }
 
-    /// Once a minute, if anything was dialled: one line with the counts, then they start again from zero.
-    pub fn take_summary(&mut self, now: Instant) -> Option<String> {
+    /// A dial the gate refused before it began: it never ran, so it is not a dial or a failure.
+    pub fn denied(&mut self, id: &ConnectionId) {
+        self.ours.remove(id);
+        self.running.remove(id);
+    }
+
+    /// Once a minute, if anything was dialled: one line with the counts, then they start again from zero. `stopped` is
+    /// how many dials the gate refused since the last line.
+    pub fn take_summary(&mut self, now: Instant, stopped: u32) -> Option<String> {
         if now.saturating_duration_since(self.since) < EVERY {
             return None;
         }
         self.since = now;
         let counts = std::mem::take(&mut self.counts);
-        if counts.is_empty() {
+        if counts.is_empty() && stopped == 0 {
             return None;
         }
         let parts: Vec<String> = counts
             .iter()
             .map(|(s, c)| format!("{s}: {} dials, {} failed ({} of those through a relay)", c.dials, c.failed, c.failed_relayed))
             .collect();
-        Some(format!("dials in the last minute: {}", parts.join("; ")))
+        let mut line = format!("dials in the last minute: {}", if parts.is_empty() { "none".to_string() } else { parts.join("; ") });
+        if stopped > 0 {
+            line.push_str(&format!("; the dial gate held back {stopped} more (relayed addresses that failed a moment ago)"));
+        }
+        Some(line)
     }
 }
 
@@ -96,10 +107,11 @@ mod tests {
         assert_eq!(d.failed(&a, true), "saved peers");
         assert_eq!(d.failed(&b, true), LIBP2P);
         d.connected(&c);
-        assert_eq!(d.take_summary(t + Duration::from_secs(30)), None, "not yet a minute");
-        let s = d.take_summary(t + EVERY).unwrap();
+        assert_eq!(d.take_summary(t + Duration::from_secs(30), 0), None, "not yet a minute");
+        let s = d.take_summary(t + EVERY, 7).unwrap();
         assert!(s.contains("saved peers: 1 dials, 1 failed (1 of those through a relay)"), "{s}");
         assert!(s.contains("libp2p itself (DHT, gossip or hole punching): 2 dials, 1 failed (1 of those"), "{s}");
-        assert_eq!(d.take_summary(t + EVERY * 2), None, "nothing dialled since: no line");
+        assert!(s.contains("held back 7 more"), "{s}");
+        assert_eq!(d.take_summary(t + EVERY * 2, 0), None, "nothing dialled since: no line");
     }
 }

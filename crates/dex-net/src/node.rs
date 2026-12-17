@@ -9,6 +9,7 @@ use libp2p::kad::{self, store::MemoryStore};
 use libp2p::gossipsub::{self, IdentTopic, MessageAcceptance, MessageId};
 use libp2p::multiaddr::Protocol;
 use libp2p::request_response::{self, OutboundRequestId, ProtocolSupport, ResponseChannel};
+use crate::dialgate::{Gate, GateBehaviour};
 use crate::dialstats::DialStats;
 use crate::relayload::{self, RelayLoad};
 use crate::reputation::Reputation;
@@ -137,12 +138,13 @@ pub struct NetInfo {
 /// so the struct lives in a module that allows it.
 #[allow(unreachable_code)]
 mod behaviour {
-    use super::{MemoryStore, SwapCodec, autonat, connection_limits, dcutr, gossipsub, identify, kad, mdns, ping, relay, request_response, upnp};
+    use super::{GateBehaviour, MemoryStore, SwapCodec, autonat, connection_limits, dcutr, gossipsub, identify, kad, mdns, ping, relay, request_response, upnp};
     use libp2p::swarm::NetworkBehaviour;
 
     #[derive(NetworkBehaviour)]
     pub struct Behaviour {
         pub limits: connection_limits::Behaviour,
+        pub gate: GateBehaviour,
         pub swap: request_response::Behaviour<SwapCodec>,
         pub book: request_response::Behaviour<SwapCodec>,
         pub pex: request_response::Behaviour<SwapCodec>,
@@ -237,7 +239,10 @@ impl P2p {
         let mut gossip = Some(gossip);
         let (use_upnp, use_relay) = (cfg.upnp, cfg.relay_server);
         let only_global = cfg.network != Network::Regtest;
+        let gate = Gate::new(Instant::now());
+        let gate_for_swarm = gate.clone();
         let Ok(builder) = builder.with_behaviour(|key, relay_client| Behaviour {
+            gate: GateBehaviour::new(gate_for_swarm),
             limits: connection_limits::Behaviour::new(
                 connection_limits::ConnectionLimits::default()
                     .with_max_established_incoming(Some(cfg.max_inbound.clamp(1, u32::MAX as usize) as u32))
@@ -307,7 +312,7 @@ impl P2p {
             swarm.add_external_address(a.clone());
         }
         let disc = Discovery { declared: cfg.external_addrs.clone(), bans_path: cfg.bans_path.clone(), target: cfg.target_peers, peers_path: cfg.peers_path.clone(), allow_local, seeds };
-        tokio::spawn(run(swarm, cmd_rx, out, id_proto, known, disc));
+        tokio::spawn(run(swarm, cmd_rx, out, id_proto, known, disc, gate));
         Ok(P2p { cmd: cmd_tx, peer_id, identity, channels: std::sync::Mutex::new(Some(Channels { swap: swap_rx, book: book_rx, gossip: gossip_rx, peers: peer_rx })) })
     }
 
@@ -532,6 +537,8 @@ struct State {
     relay_load: RelayLoad,
     /// Who makes our outgoing dials (see `dialstats`).
     dials: DialStats,
+    /// Holds back dials to peers whose relayed address just failed (see `dialgate`).
+    gate: Gate,
     /// The bans as last written to disk (peer and times banned), to see when the file needs rewriting.
     saved_bans: Vec<(PeerId, u32)>,
     anon_seeds: Vec<AnonSeed>,
@@ -807,15 +814,15 @@ fn maintain(swarm: &mut Swarm<Behaviour>, st: &mut State) {
         if let Some(addr) = st.known.get(&peer).cloned() {
             // not tried again until this attempt has had time to finish
             st.backoff.insert(peer, (fails, now + Duration::from_secs(15)));
-            let _ = dial_counted(swarm, st, addr, "saved peers (every 3 s, 3 at a time)");
+            let _ = dial_counted(swarm, st, addr, "saved peers (every 3 s, 3 at a time)", false);
         }
     }
-    if let Some(line) = st.dials.take_summary(Instant::now()) {
+    if let Some(line) = st.dials.take_summary(Instant::now(), st.gate.take_blocked()) {
         tracing::info!("p2p: {line}");
     }
 }
 
-async fn run(mut swarm: Swarm<Behaviour>, mut cmd: mpsc::Receiver<Cmd>, out: Out, id_proto: String, known: HashMap<PeerId, Multiaddr>, mut disc: Discovery) {
+async fn run(mut swarm: Swarm<Behaviour>, mut cmd: mpsc::Receiver<Cmd>, out: Out, id_proto: String, known: HashMap<PeerId, Multiaddr>, mut disc: Discovery, gate: Gate) {
     let (internal_tx, mut internal_rx) = mpsc::channel(256);
     let disc_seeds = std::mem::take(&mut disc.seeds);
     let declared = disc.declared.clone();
@@ -847,6 +854,7 @@ async fn run(mut swarm: Swarm<Behaviour>, mut cmd: mpsc::Receiver<Cmd>, out: Out
         protected: HashSet::new(),
         relay_load: RelayLoad::default(),
         dials: DialStats::new(Instant::now()),
+        gate,
         saved_bans: vec![],
         anon_seeds: disc_seeds.into_iter().map(|addr| AnonSeed { addr, fails: 0, next: Instant::now() }).collect(),
     };
@@ -916,10 +924,13 @@ fn start_send(swarm: &mut Swarm<Behaviour>, st: &mut State, peer: PeerId, q: Que
 }
 
 /// Dials `addr` and counts the dial against its peer (if the address names one).
-fn dial_counted(swarm: &mut Swarm<Behaviour>, st: &mut State, addr: Multiaddr, source: &'static str) -> Result<(), libp2p::swarm::DialError> {
+fn dial_counted(swarm: &mut Swarm<Behaviour>, st: &mut State, addr: Multiaddr, source: &'static str, asked_for: bool) -> Result<(), libp2p::swarm::DialError> {
     let peer = peer_of(&addr);
     let opts = DialOpts::unknown_peer_id().address(addr).build();
     let id = opts.connection_id();
+    if asked_for {
+        st.gate.allow_next(id);
+    }
     swarm.dial(opts)?;
     st.dials.ours(id, source);
     if let Some(p) = peer {
@@ -943,7 +954,7 @@ fn queue_or_send(swarm: &mut Swarm<Behaviour>, st: &mut State, peer: PeerId, q: 
         start_send(swarm, st, peer, q);
     } else if let Some(addr) = st.known.get(&peer).cloned() {
         st.send_waiters.entry(peer).or_default().push(q);
-        let _ = dial_counted(swarm, st, addr, "a message waiting for a peer");
+        let _ = dial_counted(swarm, st, addr, "a message waiting for a peer", true);
     } else {
         let e = NetError::Unreachable("this peer is not connected and its address is not known".into());
         match q {
@@ -981,6 +992,7 @@ fn on_command(swarm: &mut Swarm<Behaviour>, st: &mut State, c: Cmd) {
                 }
                 let opts = DialOpts::unknown_peer_id().address(addr).build();
                 let id = opts.connection_id();
+                st.gate.allow_next(id);
                 match swarm.dial(opts) {
                     Ok(()) => {
                         st.dials.ours(id, "a request to connect (net.connect)");
@@ -1007,7 +1019,7 @@ fn on_command(swarm: &mut Swarm<Behaviour>, st: &mut State, c: Cmd) {
                 return;
             }
             st.dial_waiters.entry(peer).or_default().push(reply);
-            if let Err(e) = dial_counted(swarm, st, addr, "a request to connect (net.connect)") {
+            if let Err(e) = dial_counted(swarm, st, addr, "a request to connect (net.connect)", true) {
                 // "already dialing" is fine: the waiter is answered when that dial ends
                 tracing::debug!("dial: {e}");
             }
@@ -1028,6 +1040,7 @@ fn on_command(swarm: &mut Swarm<Behaviour>, st: &mut State, c: Cmd) {
             });
             let opts = DialOpts::peer_id(peer).build();
             let dial_id = opts.connection_id();
+            st.gate.allow_next(dial_id);
             match swarm.dial(opts) {
                 Ok(()) => {
                     st.dials.ours(dial_id, "a request to reach a peer (swap or order book)");
@@ -1122,15 +1135,29 @@ fn note_dial(st: &mut State, ev: &SwarmEvent<BehaviourEvent>) {
         SwarmEvent::Dialing { connection_id, .. } => {
             st.dials.started(*connection_id);
         }
-        SwarmEvent::ConnectionEstablished { connection_id, endpoint: ConnectedPoint::Dialer { .. }, .. } => st.dials.connected(connection_id),
+        SwarmEvent::ConnectionEstablished { connection_id, peer_id, endpoint, .. } => {
+            st.gate.connected(peer_id);
+            if matches!(endpoint, ConnectedPoint::Dialer { .. }) {
+                st.dials.connected(connection_id);
+            }
+        }
+        // the gate refused it before it began: not a dial, and not a failure of the peer
+        SwarmEvent::OutgoingConnectionError { connection_id, error: libp2p::swarm::DialError::Denied { .. }, .. } => st.dials.denied(connection_id),
         SwarmEvent::OutgoingConnectionError { connection_id, peer_id, error, .. } => {
-            let relayed = match error {
-                libp2p::swarm::DialError::Transport(list) => list.iter().any(|(a, _)| a.iter().any(|p| matches!(p, Protocol::P2pCircuit))),
-                _ => false,
+            let (any_relayed, all_relayed) = match error {
+                libp2p::swarm::DialError::Transport(list) => {
+                    let relayed = |a: &Multiaddr| a.iter().any(|p| matches!(p, Protocol::P2pCircuit));
+                    (list.iter().any(|(a, _)| relayed(a)), !list.is_empty() && list.iter().all(|(a, _)| relayed(a)))
+                }
+                _ => (false, false),
             };
-            let source = st.dials.failed(connection_id, relayed);
+            // a peer we could only try through a relay, and that failed: keep further tries at it spaced out
+            if all_relayed && let Some(p) = peer_id {
+                st.gate.relayed_failure(*p, Instant::now());
+            }
+            let source = st.dials.failed(connection_id, any_relayed);
             let who = peer_id.map_or("an unknown peer".to_string(), |p| p.to_string());
-            tracing::debug!("p2p: dial to {who} by {source} failed{}: {error}", if relayed { " (through a relay)" } else { "" });
+            tracing::debug!("p2p: dial to {who} by {source} failed{}: {error}", if any_relayed { " (through a relay)" } else { "" });
         }
         _ => {}
     }
