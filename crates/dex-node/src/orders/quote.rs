@@ -224,7 +224,22 @@ impl Node {
         if taken == Side::Buy {
             orders.reverse();
         }
-        let cands: Vec<Candidate> = orders.iter().filter_map(|o| Some(Candidate { base_amount: o.body.base_amount, min_base: o.body.min_base_amount, price: price_of(o)? })).collect();
+        // an offer's smallest part may be below what fees allow (see `swaps_take`): plan with the least we may take, and
+        // leave out offers that are too small to take at all. `orders` is trimmed first, because a fill names its order
+        // by position in this list.
+        let network = self.settings.network;
+        let min_take = |o: &SignedOrder| -> Option<u64> {
+            let mut min_base = o.body.min_base_amount;
+            if network != dex_types::Network::Regtest
+                && let Some((b, q)) = super::coins_of(o)
+                && let (Some(pb), Some(pq)) = (dex_chain::params(b, network), dex_chain::params(q, network))
+            {
+                min_base = min_base.max(super::least_base_for_trade(pb, pq, &price_of(o)?)?.0);
+            }
+            (min_base <= o.body.base_amount).then_some(min_base)
+        };
+        orders.retain(|o| price_of(o).is_some() && min_take(o).is_some());
+        let cands: Vec<Candidate> = orders.iter().filter_map(|o| Some(Candidate { base_amount: o.body.base_amount, min_base: min_take(o)?, price: price_of(o)? })).collect();
         let planned = plan(taken, &cands, target);
         if planned.fills.is_empty() {
             return Err(DexError::new(ErrorCode::NotEnoughLiquidity, format!("no orders can fill {give} for {get} right now")));

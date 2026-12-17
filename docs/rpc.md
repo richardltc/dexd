@@ -73,7 +73,7 @@ dexd runs on one network, chosen with `network = "..."` in `dexd.toml` or `--net
 | 1702 | `UpdateBlocked` | A swap is running; dexd never updates while one is |
 | 1600 | `ClockWrong` | This computer's clock is 4 minutes or more different from what other computers say, so an offer could not be seen by others; `orders.create` is refused until it is fixed |
 | 1207 | `WalletScanning` | `wallet.send` (also as a dry run) while dexd is still reading blocks for this coin's wallet: the balance is incomplete. Wait for `scanning: false` in `wallet.balance` |
-| 1208 | `TradeTooSmall` | `orders.create`, when the smallest part of the offer is so small that a swap's network fees (about 1,150 bytes at the coin's default fee rate, on each coin) would be more than a tenth of it. The message gives the least amount. Offers from other peers below it are ignored. Not applied on regtest |
+| 1208 | `TradeTooSmall` | `orders.create`, when the smallest part of the offer is so small that a swap's network fees (about 1,150 bytes at the coin's default fee rate, on each coin) would be more than a tenth of it. The message gives the least amount. Also `swaps.take` (and so `swap.quote`/`swap.start`), when the amount to take is below that least: the message says the least, or that the whole offer is too small to take. Offers from other peers with a smaller smallest part are listed in the book anyway (2026-12-17); `swap.quote` leaves out the ones it cannot take. Not applied on regtest |
 
 
 

@@ -628,3 +628,12 @@ Follows `docs/pairing-proposal.md` and the choices of the same day. What exists 
 - **Not applied on regtest**, which is for trying things with tiny amounts.
 - **Shown before you press:** `book.get` carries `least_base_units` and `least_quote_units`; the Make an offer form shows the least at the typed price, and warns when the amount or smallest part is below it.
 - **Open:** offers from other people made before this that are below it are not loaded after an update.
+
+## 2026-12-17: offers from others are listed whatever their smallest part; the fee block is held when taking
+
+- **Decision (user, 2026-12-17: "we should allow orders that are smaller, as they were able to add them on their version of dexd"):** an offer from another dexd is listed (and passed on) even when its smallest part is below the fee limit of 2026-12-16 (fees at most a tenth). Another version let its owner make it, and hiding it left it silently missing from the book.
+- **What stays:** dust limits still apply to listing. We still refuse to *make* such an offer ourselves (`orders.create`, error 1208). The block at ten percent now applies where the money moves: `swaps.take` refuses an amount below the least (error 1208, the message says the least, or that the offer is too small to take at all), and `swap.quote` plans only with amounts at or above it and leaves out offers that cannot be taken. So no swap is made where fees take more than a tenth.
+- **Why this changed:** a peer that sent such an offer used to be penalised for it ("invalid") and then banned, and its other offers vanished with it. Observed 2026-12-17 with two live peers: an offer of the kind was refused on arrival, 20 points each, hour-long bans.
+- **Also changed the same day (same cause, rate limit):** a peer going over the order rate limit loses points once a minute, not once per surplus order; orders in a snapshot we asked for are not counted; the limit is 3000 a minute (a neighbour forwards everyone's offers on a pair, so a busy market is N/8 a minute through one neighbour).
+- **Not done:** the book's total limit (20,000 offers on a node) can still be filled by many identities; see the plan for a cost to placing an offer.
+

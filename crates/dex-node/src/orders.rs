@@ -236,9 +236,10 @@ impl Node {
         Ok((base, quote, price))
     }
 
-    /// Our own limits: dust and the share of the amount that network fees may take. Another dexd version may set them
-    /// a little differently, so an order that fails here is not offered or listed by us, but its sender is not at fault.
-    fn orders_check_limits(&self, o: &SignedOrder, base: CoinId, quote: CoinId, price: &Price) -> Result<(), String> {
+    /// Dust, and, when `fee_share` is set, the share of the amount that network fees may take. We make offers only with
+    /// the fee share kept; offers from others are listed without it (decision 2026-12-17: another dexd version let its
+    /// owner make them, so they are shown), and the fee share is held at the moment of taking instead (`swaps_take`).
+    fn orders_check_limits(&self, o: &SignedOrder, base: CoinId, quote: CoinId, price: &Price, fee_share: bool) -> Result<(), String> {
         let (Some(pb), Some(pq)) = (dex_chain::params(base, self.settings.network), dex_chain::params(quote, self.settings.network)) else {
             return Err("a coin of the pair is not supported on this network".into());
         };
@@ -250,7 +251,7 @@ impl Node {
             _ => return Err("the smallest amount is worth less than the dust limit of the other coin".into()),
         }
         // network fees would take too large a share of it (not on regtest, which is for trying things with tiny amounts)
-        if self.settings.network != dex_types::Network::Regtest {
+        if fee_share && self.settings.network != dex_types::Network::Regtest {
             match least_base_for_trade(pb, pq, price) {
                 Some(least) if o.body.min_base_amount >= least.0 => {}
                 _ => return Err("the smallest amount is too small: network fees would take more than a tenth of it".into()),
@@ -261,7 +262,15 @@ impl Node {
 
     fn orders_check_coins(&self, o: &SignedOrder) -> Result<(CoinId, CoinId), String> {
         let (base, quote, price) = self.orders_check_shape(o)?;
-        self.orders_check_limits(o, base, quote, &price)?;
+        self.orders_check_limits(o, base, quote, &price, true)?;
+        Ok((base, quote))
+    }
+
+    /// What an offer from somebody else must pass to be listed: the same as `orders_check_coins` without the share of
+    /// the amount that fees may take.
+    fn orders_check_listed(&self, o: &SignedOrder) -> Result<(CoinId, CoinId), String> {
+        let (base, quote, price) = self.orders_check_shape(o)?;
+        self.orders_check_limits(o, base, quote, &price, false)?;
         Ok((base, quote))
     }
 
@@ -310,8 +319,8 @@ impl Node {
                 return Verdict::Reject;
             }
         };
-        // our own limits: not listed, not passed on, but the sender is not blamed for it
-        if let Err(why) = self.orders_check_limits(&order, base, quote, &price) {
+        // dust: not listed, not passed on, but the sender is not blamed for it
+        if let Err(why) = self.orders_check_limits(&order, base, quote, &price, false) {
             tracing::debug!("orders: ignored an order from {from:?}: {why}");
             return Verdict::Ignore;
         }
@@ -543,7 +552,7 @@ impl Node {
         }
         for bytes in rows {
             let Ok(o) = SignedOrder::from_bytes(&bytes) else { continue };
-            if self.orders_check_coins(&o).is_err() || lock(&self.orders.own).contains_key(&o.id()) {
+            if self.orders_check_listed(&o).is_err() || lock(&self.orders.own).contains_key(&o.id()) {
                 continue;
             }
             if lock(&self.orders.book).restore(o, now) == Ok(true) {
@@ -902,6 +911,19 @@ impl Node {
         if take.0 < order.body.min_base_amount || take.0 > order.body.base_amount {
             return Err(DexError::new(ErrorCode::InvalidAmount, format!("the amount must be between {} and {} {base}", Amount(order.body.min_base_amount).format(base.decimals()), Amount(order.body.base_amount).format(base.decimals()))));
         }
+        // network fees must not take more than a tenth of what is traded (offers are listed whatever their smallest part)
+        if self.settings.network != dex_types::Network::Regtest
+            && let (Some(pb), Some(pq)) = (dex_chain::params(base, self.settings.network), dex_chain::params(quote, self.settings.network))
+            && let Some(least) = least_base_for_trade(pb, pq, &price)
+            && take.0 < least.0
+        {
+            let what = if order.body.base_amount < least.0 {
+                format!("This offer is too small to take: it is for {} {base} in all, and network fees would take more than a tenth of anything up to that.", Amount(order.body.base_amount).format(base.decimals()))
+            } else {
+                format!("Take at least {} {base} of this offer (you asked for {} {base}).", least.format(base.decimals()), take.format(base.decimals()))
+            };
+            return Err(DexError::new(ErrorCode::TradeTooSmall, format!("Network fees would take more than a tenth of this trade. {what}")));
+        }
         let q = |r| price.quote_for_base(take, r).ok_or_else(|| bad("the amount at this price is too large"));
         // The maker gives coin A and the taker gives coin B. Rounding always favours the maker's stated price.
         let (coin_a, coin_b, a, b) = match order.body.side {
@@ -1191,10 +1213,26 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn an_order_under_our_fee_limit_is_ignored_and_its_sender_is_not_blamed() {
+    async fn an_offer_with_a_small_minimum_is_listed_but_cannot_be_taken_below_what_fees_allow() {
         let ((maker, _d1), (main, _d2)) = (node(), mainnet_node());
+        // 1 LTC for sale, at least 0.001 LTC: under our fee limit for the smallest part, but a big offer
         let small = with_min(&maker, 100_000, 1);
-        assert_eq!(main.ingest_order(&small.to_bytes(), None, None), Verdict::Ignore, "our own limit: not listed, no penalty");
+        assert_eq!(main.ingest_order(&small.to_bytes(), None, None), Verdict::Accept, "listed: another version let its owner make it");
+        assert!(main.orders_check_coins(&small).is_err(), "we still do not make offers like it ourselves");
+        // taking a sliver is refused, and the message says how much is the least
+        let pb = dex_chain::params(CoinId::Ltc, Network::Mainnet).unwrap();
+        let pq = dex_chain::params(CoinId::Rdd, Network::Mainnet).unwrap();
+        let least = least_base_for_trade(pb, pq, &Price::new(5, 1).unwrap()).unwrap();
+        let err = main.swaps_take(hex::encode(small.id()), "0.001".into()).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::TradeTooSmall, "{}", err.message);
+        assert!(err.message.contains(&least.format(8)), "{}", err.message);
+        // an offer too small to take at all is listed too, and says so when somebody tries
+        let tiny_body = OrderBody { maker: vec![], pair: "LTC-RDD".into(), side: Side::Sell, base_amount: 200_000, min_base_amount: 150_000, price_num: 5, price_den: 1, created_at: unix_now(), expires_at: unix_now() + 600, nonce: 2 };
+        let tiny = SignedOrder::sign(maker.p2p().unwrap().identity(), tiny_body).unwrap();
+        assert_eq!(main.ingest_order(&tiny.to_bytes(), None, None), Verdict::Accept);
+        let err = main.swaps_take(hex::encode(tiny.id()), "0.002".into()).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::TradeTooSmall);
+        assert!(err.message.contains("too small to take"), "{}", err.message);
         // an order that is wrong in itself is still the sender's fault
         let now = unix_now();
         let body = OrderBody { maker: vec![], pair: "LTC-LTC".into(), side: Side::Sell, base_amount: 100_000_000, min_base_amount: 10_000_000, price_num: 5, price_den: 1, created_at: now, expires_at: now + 600, nonce: 9 };
