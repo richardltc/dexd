@@ -11,6 +11,7 @@
 mod codec;
 mod identity;
 mod node;
+mod relayload;
 pub mod book;
 pub mod order;
 pub mod reputation;

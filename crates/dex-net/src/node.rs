@@ -9,6 +9,7 @@ use libp2p::kad::{self, store::MemoryStore};
 use libp2p::gossipsub::{self, IdentTopic, MessageAcceptance, MessageId};
 use libp2p::multiaddr::Protocol;
 use libp2p::request_response::{self, OutboundRequestId, ProtocolSupport, ResponseChannel};
+use crate::relayload::{self, RelayLoad};
 use crate::reputation::Reputation;
 use libp2p::swarm::{ConnectionId, SwarmEvent, dial_opts::DialOpts};
 use libp2p::swarm::behaviour::toggle::Toggle;
@@ -258,7 +259,7 @@ impl P2p {
             }
             .into(),
             autonat: autonat::Behaviour::new(key.public().to_peer_id(), autonat::Config { only_global_ips: only_global, ..Default::default() }),
-            relay: if use_relay { Some(relay::Behaviour::new(key.public().to_peer_id(), relay::Config::default())) } else { None }.into(),
+            relay: if use_relay { Some(relay::Behaviour::new(key.public().to_peer_id(), relay_config())) } else { None }.into(),
             relay_client,
             dcutr: dcutr::Behaviour::new(key.public().to_peer_id()),
             upnp: if use_upnp { Some(upnp::tokio::Behaviour::default()) } else { None }.into(),
@@ -526,9 +527,24 @@ struct State {
     rep: Reputation,
     clock: Instant,
     protected: HashSet<PeerId>,
+    /// What our relay carries (only used when we act as one).
+    relay_load: RelayLoad,
     /// The bans as last written to disk (peer and times banned), to see when the file needs rewriting.
     saved_bans: Vec<(PeerId, u32)>,
     anon_seeds: Vec<AnonSeed>,
+}
+
+/// The limits of the relay we run for others: the library's defaults, with the main ones named (see `relayload`).
+fn relay_config() -> relay::Config {
+    relay::Config {
+        max_circuits: relayload::MAX_CIRCUITS,
+        max_circuits_per_peer: relayload::MAX_CIRCUITS_PER_PEER,
+        max_reservations: relayload::MAX_RESERVATIONS,
+        max_reservations_per_peer: relayload::MAX_RESERVATIONS_PER_PEER,
+        max_circuit_duration: Duration::from_secs(relayload::MAX_CIRCUIT_SECS),
+        max_circuit_bytes: relayload::MAX_CIRCUIT_BYTES,
+        ..relay::Config::default()
+    }
 }
 
 impl State {
@@ -804,6 +820,7 @@ async fn run(mut swarm: Swarm<Behaviour>, mut cmd: mpsc::Receiver<Cmd>, out: Out
         rep: Reputation::new(),
         clock: Instant::now(),
         protected: HashSet::new(),
+        relay_load: RelayLoad::default(),
         saved_bans: vec![],
         anon_seeds: disc_seeds.into_iter().map(|addr| AnonSeed { addr, fails: 0, next: Instant::now() }).collect(),
     };
@@ -1251,6 +1268,7 @@ fn on_event(swarm: &mut Swarm<Behaviour>, st: &mut State, out: &Out, id_proto: &
             upnp::Event::NonRoutableGateway => tracing::info!("p2p: the router has no public address (UPnP not useful)"),
             _ => {}
         },
+        SwarmEvent::Behaviour(BehaviourEvent::Relay(e)) => relay_event(st, e),
         SwarmEvent::Behaviour(BehaviourEvent::RelayClient(relay::client::Event::ReservationReqAccepted { relay_peer_id, .. })) => {
             tracing::info!("p2p: {relay_peer_id} now relays for us");
         }
@@ -1347,5 +1365,48 @@ mod seed_tests {
             }
         }
         assert!(default_seeds(Network::Regtest).is_empty());
+    }
+}
+
+/// Logs what our relay does for others, with the load, so a refusal can be traced to the limit behind it.
+fn relay_event(st: &mut State, e: relay::Event) {
+    let now = Instant::now();
+    match e {
+        relay::Event::ReservationReqAccepted { src_peer_id, renewed } => {
+            st.relay_load.reserved(src_peer_id);
+            if !renewed {
+                tracing::info!("relay: {src_peer_id} now uses us as its relay ({} of {} peers)", st.relay_load.reservations(), relayload::MAX_RESERVATIONS);
+            }
+        }
+        relay::Event::ReservationClosed { src_peer_id } | relay::Event::ReservationTimedOut { src_peer_id } => {
+            st.relay_load.unreserved(&src_peer_id);
+        }
+        relay::Event::ReservationReqDenied { src_peer_id, status } => {
+            let why = st.relay_load.why_reservation_denied(&src_peer_id);
+            tracing::warn!("relay: refused {src_peer_id} a place ({status:?}): {why}");
+        }
+        relay::Event::CircuitReqAccepted { src_peer_id, dst_peer_id } => {
+            st.relay_load.opened(src_peer_id, dst_peer_id, now);
+            tracing::info!("relay: link {src_peer_id} to {dst_peer_id} opened ({})", st.relay_load.summary());
+        }
+        relay::Event::CircuitReqDenied { src_peer_id, dst_peer_id, status } => {
+            let why = st.relay_load.why_circuit_denied(&src_peer_id, &dst_peer_id);
+            tracing::warn!("relay: refused a link {src_peer_id} to {dst_peer_id} ({status:?}): {why}");
+        }
+        relay::Event::CircuitClosed { src_peer_id, dst_peer_id, error } => {
+            let lived = st.relay_load.closed(&src_peer_id, &dst_peer_id, now);
+            let cut = lived.is_some_and(RelayLoad::was_cut_by_limit);
+            if cut {
+                st.relay_load.closed_by_limit += 1;
+            }
+            let how = match (&error, cut) {
+                (_, true) => "cut at the time limit".to_string(),
+                (Some(err), _) => format!("ended with an error: {err} (a size limit looks like this)"),
+                (None, _) => "ended normally".to_string(),
+            };
+            let secs = lived.map_or(0, |d| d.as_secs());
+            tracing::info!("relay: link {src_peer_id} to {dst_peer_id} closed after {secs} s, {how} ({})", st.relay_load.summary());
+        }
+        _ => {}
     }
 }
