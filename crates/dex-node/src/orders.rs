@@ -224,11 +224,24 @@ pub(crate) fn least_base_for_trade(pb: &dex_chain::ChainParams, pq: &dex_chain::
 }
 
 impl Node {
-    fn orders_check_coins(&self, o: &SignedOrder) -> Result<(CoinId, CoinId), String> {
+    /// What is wrong in the order itself (not a pair we know, or a price that makes no sense). A peer that sends this
+    /// is at fault.
+    fn orders_check_shape(&self, o: &SignedOrder) -> Result<(CoinId, CoinId, Price), String> {
         let (base, quote) = coins_of(o).ok_or("the pair is not valid")?;
         let (pb, pq) = (dex_chain::params(base, self.settings.network), dex_chain::params(quote, self.settings.network));
-        let (Some(pb), Some(pq)) = (pb, pq) else { return Err("a coin of the pair is not supported on this network".into()) };
+        if pb.is_none() || pq.is_none() {
+            return Err("a coin of the pair is not supported on this network".into());
+        }
         let price = price_of(o).ok_or("the price is not valid")?;
+        Ok((base, quote, price))
+    }
+
+    /// Our own limits: dust and the share of the amount that network fees may take. Another dexd version may set them
+    /// a little differently, so an order that fails here is not offered or listed by us, but its sender is not at fault.
+    fn orders_check_limits(&self, o: &SignedOrder, base: CoinId, quote: CoinId, price: &Price) -> Result<(), String> {
+        let (Some(pb), Some(pq)) = (dex_chain::params(base, self.settings.network), dex_chain::params(quote, self.settings.network)) else {
+            return Err("a coin of the pair is not supported on this network".into());
+        };
         if Amount(o.body.min_base_amount) < pb.dust_limit() {
             return Err("the smallest amount is below the dust limit".into());
         }
@@ -238,11 +251,17 @@ impl Node {
         }
         // network fees would take too large a share of it (not on regtest, which is for trying things with tiny amounts)
         if self.settings.network != dex_types::Network::Regtest {
-            match least_base_for_trade(pb, pq, &price) {
+            match least_base_for_trade(pb, pq, price) {
                 Some(least) if o.body.min_base_amount >= least.0 => {}
                 _ => return Err("the smallest amount is too small: network fees would take more than a tenth of it".into()),
             }
         }
+        Ok(())
+    }
+
+    fn orders_check_coins(&self, o: &SignedOrder) -> Result<(CoinId, CoinId), String> {
+        let (base, quote, price) = self.orders_check_shape(o)?;
+        self.orders_check_limits(o, base, quote, &price)?;
         Ok((base, quote))
     }
 
@@ -264,14 +283,27 @@ impl Node {
             self.penalize_peer(p, 5);
             return Verdict::Ignore;
         }
-        let Ok(order) = SignedOrder::from_bytes(bytes) else { return Verdict::Reject };
+        let Ok(order) = SignedOrder::from_bytes(bytes) else {
+            tracing::debug!("orders: refused an order from {from:?}: it could not be read");
+            return Verdict::Reject;
+        };
         if let Some(t) = topic_name
             && t != topic(self.settings.network, &order.body.pair)
         {
+            tracing::debug!("orders: refused an order from {from:?}: it was sent on the wrong topic");
             return Verdict::Reject;
         }
-        if self.orders_check_coins(&order).is_err() {
-            return Verdict::Reject;
+        let (base, quote, price) = match self.orders_check_shape(&order) {
+            Ok(x) => x,
+            Err(why) => {
+                tracing::debug!("orders: refused an order from {from:?}: {why}");
+                return Verdict::Reject;
+            }
+        };
+        // our own limits: not listed, not passed on, but the sender is not blamed for it
+        if let Err(why) = self.orders_check_limits(&order, base, quote, &price) {
+            tracing::debug!("orders: ignored an order from {from:?}: {why}");
+            return Verdict::Ignore;
         }
         match lock(&self.orders.book).insert(order.clone(), now) {
             Ok(Inserted::New) => {
@@ -280,7 +312,10 @@ impl Node {
             }
             // renewed: pass it on so far-away peers keep it alive too
             Ok(Inserted::Refreshed) => Verdict::Accept,
-            Err(e) if e.is_sender_fault() => Verdict::Reject,
+            Err(e) if e.is_sender_fault() => {
+                tracing::debug!("orders: refused an order from {from:?}: {e}");
+                Verdict::Reject
+            }
             Err(_) => Verdict::Ignore,
         }
     }
@@ -1143,6 +1178,18 @@ mod tests {
         assert_eq!(main.orders_check_coins(&just_right), Ok((CoinId::Ltc, CoinId::Rdd)));
         // regtest is for trying things with tiny amounts
         assert!(reg.orders_check_coins(&small).is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_order_under_our_fee_limit_is_ignored_and_its_sender_is_not_blamed() {
+        let ((maker, _d1), (main, _d2)) = (node(), mainnet_node());
+        let small = with_min(&maker, 100_000, 1);
+        assert_eq!(main.ingest_order(&small.to_bytes(), None, None), Verdict::Ignore, "our own limit: not listed, no penalty");
+        // an order that is wrong in itself is still the sender's fault
+        let now = unix_now();
+        let body = OrderBody { maker: vec![], pair: "LTC-LTC".into(), side: Side::Sell, base_amount: 100_000_000, min_base_amount: 10_000_000, price_num: 5, price_den: 1, created_at: now, expires_at: now + 600, nonce: 9 };
+        let bad = SignedOrder::sign(maker.p2p().unwrap().identity(), body).unwrap();
+        assert_eq!(main.ingest_order(&bad.to_bytes(), None, None), Verdict::Reject);
     }
 
     /// An order that passes the coin checks (the smallest part is above both coins' dust limits).
