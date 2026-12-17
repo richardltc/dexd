@@ -275,12 +275,22 @@ impl Node {
 
     /// Checks an order from the network and puts it in the book.
     fn ingest_order(&self, bytes: &[u8], from: Option<PeerId>, topic_name: Option<&str>) -> Verdict {
+        self.ingest_order_counted(bytes, from, topic_name, true)
+    }
+
+    /// `counted` is false for orders in a snapshot we asked for: they are capped by the snapshot limit already, and a
+    /// peer must not be punished for answering a request.
+    fn ingest_order_counted(&self, bytes: &[u8], from: Option<PeerId>, topic_name: Option<&str>, counted: bool) -> Verdict {
         let now = unix_now();
-        if let Some(p) = from
+        if counted
+            && let Some(p) = from
             && !lock(&self.orders.rate).allow(p, now)
         {
-            tracing::debug!("orders: {p} sends too many orders; ignoring");
-            self.penalize_peer(p, 5);
+            // too many in a minute is a reason to ignore the rest, and only a reason for a penalty if it goes on
+            if lock(&self.orders.rate).penalty_due(p, now) {
+                tracing::debug!("orders: {p} sends too many orders; ignoring the rest and taking points off");
+                self.penalize_peer(p, 5);
+            }
             return Verdict::Ignore;
         }
         let Ok(order) = SignedOrder::from_bytes(bytes) else {
@@ -376,7 +386,7 @@ impl Node {
         while rest.len() >= 2 && n < SNAPSHOT_LIMIT {
             let len = u16::from_be_bytes([rest[0], rest[1]]) as usize;
             let Some(body) = rest.get(2..2 + len) else { break };
-            match self.ingest_order(body, Some(peer), None) {
+            match self.ingest_order_counted(body, Some(peer), None, false) {
                 Verdict::Accept => n += 1,
                 Verdict::Reject => self.penalize_peer(peer, 10),
                 Verdict::Ignore => {}
@@ -1226,6 +1236,23 @@ mod tests {
         let before = last.clone();
         node.save_book(&mut last);
         assert_eq!(last, before);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_busy_peer_is_not_punished_for_a_burst_or_a_snapshot() {
+        use dex_net::book::PEER_ORDERS_PER_MINUTE;
+        let ((other, _d1), (node, _d2)) = (node(), node());
+        let peer = other.p2p().unwrap().identity().public().to_peer_id();
+        let now = unix_now();
+        // the peer has used up its minute
+        for _ in 0..PEER_ORDERS_PER_MINUTE {
+            assert!(lock(&node.orders.rate).allow(peer, now));
+        }
+        let o = real_order(&other, 1);
+        // an order that arrives on gossip over the limit is ignored
+        assert_eq!(node.ingest_order(&o.to_bytes(), Some(peer), None), Verdict::Ignore);
+        // an order in a snapshot we asked for is not counted at all
+        assert_eq!(node.ingest_order_counted(&o.to_bytes(), Some(peer), None, false), Verdict::Accept);
     }
 
     #[tokio::test(flavor = "multi_thread")]

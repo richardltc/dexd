@@ -11,8 +11,13 @@ pub const STALE_AFTER: u64 = 30 * 60;
 pub const MAX_PER_MAKER: usize = 50;
 /// Orders in the whole book: a ceiling so a flood cannot use up memory.
 pub const MAX_TOTAL: usize = 20_000;
-/// A peer may send this many orders in a minute before the rest are ignored.
-pub const PEER_ORDERS_PER_MINUTE: usize = 60;
+/// A peer may send this many orders in a minute before the rest are ignored. A node that holds a lot of orders sends
+/// them in one go when it renews them or meets us, and a neighbour forwards everyone's orders on a pair, not only its own
+/// (orders live about ten minutes and are renewed before that, so a book of N orders is N/8 a minute through one
+/// neighbour). Checking a signature takes microseconds, so this only has to stop a flood, not a busy market.
+pub const PEER_ORDERS_PER_MINUTE: usize = 3000;
+/// Going over the limit costs a peer points at most this often, however many orders it sent over it.
+pub const OVER_LIMIT_PENALTY_EVERY: u64 = 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Inserted {
@@ -215,6 +220,7 @@ impl OrderBook {
 #[derive(Default)]
 pub struct RateLimiter {
     seen: HashMap<PeerId, VecDeque<u64>>,
+    last_penalty: HashMap<PeerId, u64>,
 }
 
 impl RateLimiter {
@@ -231,9 +237,21 @@ impl RateLimiter {
         true
     }
 
+    /// True if a peer that went over the limit should lose points now: once a minute, not once per surplus order.
+    pub fn penalty_due(&mut self, peer: PeerId, now: u64) -> bool {
+        match self.last_penalty.get(&peer) {
+            Some(t) if now.saturating_sub(*t) < OVER_LIMIT_PENALTY_EVERY => false,
+            _ => {
+                self.last_penalty.insert(peer, now);
+                true
+            }
+        }
+    }
+
     /// Forgets peers with nothing recent, so the table cannot grow without bound.
     pub fn prune(&mut self, now: u64) {
         self.seen.retain(|_, q| q.back().is_some_and(|t| now.saturating_sub(*t) < 60));
+        self.last_penalty.retain(|_, t| now.saturating_sub(*t) < OVER_LIMIT_PENALTY_EVERY);
     }
 }
 
@@ -372,6 +390,17 @@ mod tests {
         // and is forgotten once the order could no longer be live
         b.expire(NOW + crate::order::MAX_LIFETIME + 1);
         assert!(b.cancelled.is_empty());
+    }
+
+    #[test]
+    fn going_over_the_limit_costs_points_once_a_minute_not_once_per_order() {
+        let mut r = RateLimiter::default();
+        let a = Keypair::generate_ed25519().public().to_peer_id();
+        assert!(r.penalty_due(a, NOW), "the first time");
+        for i in 1..OVER_LIMIT_PENALTY_EVERY {
+            assert!(!r.penalty_due(a, NOW + i), "not again within the minute");
+        }
+        assert!(r.penalty_due(a, NOW + OVER_LIMIT_PENALTY_EVERY), "a minute later, if it is still going");
     }
 
     #[test]
