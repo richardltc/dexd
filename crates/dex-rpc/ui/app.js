@@ -191,7 +191,7 @@ function swapItem(s) {
   return h("li", {},
     h("a", { class: "swapitem", href: `#/swap/${s.swap_id}` },
       h("span", { class: "swaphead" },
-        h("span", { class: "swappair" }, h("span", { class: "amt" }, `${fmtUnits(s.amount_a_units, s.coin_a)} `, coinLabel(s.coin_a)), h("span", { class: "arrows", "aria-label": "for" }, "⇄"), h("span", { class: "amt" }, `${fmtUnits(s.amount_b_units, s.coin_b)} `, coinLabel(s.coin_b))),
+        h("span", { class: "swappair" }, h("span", { class: "amt" }, h("span", { class: "num" }, fmtUnits(s.amount_a_units, s.coin_a)), coinLabel(s.coin_a)), h("span", { class: "arrows", "aria-label": "for" }, "⇄"), h("span", { class: "amt" }, h("span", { class: "num" }, fmtUnits(s.amount_b_units, s.coin_b)), coinLabel(s.coin_b))),
         stateTag(s)),
       h("span", { class: "swapstatus" }, s.role === "maker" ? "Someone took your offer. " : "You took an offer. ", s.status),
     ));
@@ -224,7 +224,7 @@ function confirmRow(st) {
 function sideCard(sd, compact, reading) {
   const mine = sd.locked_by === "you";
   const who = mine ? "You lock" : "The other side locks";
-  const amount = h("div", { class: "side-amount" }, `${fmtUnits(sd.amount_units, sd.coin)} `, coinLabel(sd.coin));
+  const amount = h("div", { class: "side-amount" }, h("span", { class: "num" }, fmtUnits(sd.amount_units, sd.coin)), coinLabel(sd.coin));
   let line, value = null, max = 1;
   if (sd.state === "waiting") {
     line = reading?.has(sd.coin)
@@ -751,7 +751,7 @@ async function viewProgress(id) {
     box.replaceChildren(
       ...notes.map((n) => h("div", { class: "alert warn" }, n)),
       h("div", { class: "card" },
-        h("div", { class: "coin" }, h("span", { class: "name swappair" }, h("span", { class: "amt" }, `${fmtUnits(info.amount_a_units, info.coin_a)} `, coinLabel(info.coin_a)), h("span", { class: "arrows", "aria-label": "for" }, "⇄"), h("span", { class: "amt" }, `${fmtUnits(info.amount_b_units, info.coin_b)} `, coinLabel(info.coin_b))), stateTag(info)),
+        h("div", { class: "coin" }, h("span", { class: "name swappair" }, h("span", { class: "amt" }, h("span", { class: "num" }, fmtUnits(info.amount_a_units, info.coin_a)), coinLabel(info.coin_a)), h("span", { class: "arrows", "aria-label": "for" }, "⇄"), h("span", { class: "amt" }, h("span", { class: "num" }, fmtUnits(info.amount_b_units, info.coin_b)), coinLabel(info.coin_b))), stateTag(info)),
         h("p", { class: "status-line" }, info.status),
         info.steps?.length ? stepList(info.steps) : h("progress", { max: 100, value: info.progress_percent, "aria-label": "Progress" }),
         h("p", { class: "muted" }, info.steps?.length ? `You are the ${info.role === "taker" ? "one who asked for the swap" : "one who made the offer"}.` : `${info.progress_percent}% · you are the ${info.role === "taker" ? "one who asked for the swap" : "one who made the offer"}`),
@@ -1099,7 +1099,7 @@ function networkTrades(box) {
     }
     list.replaceChildren(h("ul", { class: "swaplist" }, v.trades.map((t) => h("li", { class: "card" },
       h("span", { class: "swaphead" },
-        h("span", { class: "swappair" }, h("span", { class: "amt" }, `${t.base_amount} `, coinLabel(t.base)), h("span", { class: "arrows", "aria-label": "for" }, "⇄"), h("span", { class: "amt" }, `${t.quote_amount} `, coinLabel(t.quote))),
+        h("span", { class: "swappair" }, h("span", { class: "amt" }, h("span", { class: "num" }, t.base_amount), coinLabel(t.base)), h("span", { class: "arrows", "aria-label": "for" }, "⇄"), h("span", { class: "amt" }, h("span", { class: "num" }, t.quote_amount), coinLabel(t.quote))),
         h("span", { class: "muted", title: new Date(t.time * 1000).toLocaleString() }, agoText(t.time))),
       h("span", { class: "muted" }, "Checked on both blockchains"),
       worthEl(toScaled(t.base_amount) ?? 0n, t.base)))));
