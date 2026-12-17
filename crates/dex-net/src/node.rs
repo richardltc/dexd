@@ -9,6 +9,7 @@ use libp2p::kad::{self, store::MemoryStore};
 use libp2p::gossipsub::{self, IdentTopic, MessageAcceptance, MessageId};
 use libp2p::multiaddr::Protocol;
 use libp2p::request_response::{self, OutboundRequestId, ProtocolSupport, ResponseChannel};
+use crate::dialstats::DialStats;
 use crate::relayload::{self, RelayLoad};
 use crate::reputation::Reputation;
 use libp2p::swarm::{ConnectionId, SwarmEvent, dial_opts::DialOpts};
@@ -529,6 +530,8 @@ struct State {
     protected: HashSet<PeerId>,
     /// What our relay carries (only used when we act as one).
     relay_load: RelayLoad,
+    /// Who makes our outgoing dials (see `dialstats`).
+    dials: DialStats,
     /// The bans as last written to disk (peer and times banned), to see when the file needs rewriting.
     saved_bans: Vec<(PeerId, u32)>,
     anon_seeds: Vec<AnonSeed>,
@@ -769,7 +772,11 @@ fn maintain(swarm: &mut Swarm<Behaviour>, st: &mut State) {
         if seed.next <= now && !connected.contains(&seed.addr) {
             seed.fails = seed.fails.saturating_add(1);
             seed.next = now + Duration::from_secs((15u64 << seed.fails.min(6)).min(900));
-            let _ = swarm.dial(seed.addr.clone());
+            let opts = DialOpts::unknown_peer_id().address(seed.addr.clone()).build();
+            let id = opts.connection_id();
+            if swarm.dial(opts).is_ok() {
+                st.dials.ours(id, "seed addresses");
+            }
         }
     }
     let me = *swarm.local_peer_id();
@@ -785,8 +792,11 @@ fn maintain(swarm: &mut Swarm<Behaviour>, st: &mut State) {
         if let Some(addr) = st.known.get(&peer).cloned() {
             // not tried again until this attempt has had time to finish
             st.backoff.insert(peer, (fails, now + Duration::from_secs(15)));
-            let _ = dial_counted(swarm, st, addr);
+            let _ = dial_counted(swarm, st, addr, "saved peers (every 3 s, 3 at a time)");
         }
+    }
+    if let Some(line) = st.dials.take_summary(Instant::now()) {
+        tracing::info!("p2p: {line}");
     }
 }
 
@@ -821,6 +831,7 @@ async fn run(mut swarm: Swarm<Behaviour>, mut cmd: mpsc::Receiver<Cmd>, out: Out
         clock: Instant::now(),
         protected: HashSet::new(),
         relay_load: RelayLoad::default(),
+        dials: DialStats::new(Instant::now()),
         saved_bans: vec![],
         anon_seeds: disc_seeds.into_iter().map(|addr| AnonSeed { addr, fails: 0, next: Instant::now() }).collect(),
     };
@@ -888,9 +899,12 @@ fn start_send(swarm: &mut Swarm<Behaviour>, st: &mut State, peer: PeerId, q: Que
 }
 
 /// Dials `addr` and counts the dial against its peer (if the address names one).
-fn dial_counted(swarm: &mut Swarm<Behaviour>, st: &mut State, addr: Multiaddr) -> Result<(), libp2p::swarm::DialError> {
+fn dial_counted(swarm: &mut Swarm<Behaviour>, st: &mut State, addr: Multiaddr, source: &'static str) -> Result<(), libp2p::swarm::DialError> {
     let peer = peer_of(&addr);
-    swarm.dial(addr)?;
+    let opts = DialOpts::unknown_peer_id().address(addr).build();
+    let id = opts.connection_id();
+    swarm.dial(opts)?;
+    st.dials.ours(id, source);
     if let Some(p) = peer {
         *st.dialing.entry(p).or_insert(0) += 1;
     }
@@ -912,7 +926,7 @@ fn queue_or_send(swarm: &mut Swarm<Behaviour>, st: &mut State, peer: PeerId, q: 
         start_send(swarm, st, peer, q);
     } else if let Some(addr) = st.known.get(&peer).cloned() {
         st.send_waiters.entry(peer).or_default().push(q);
-        let _ = dial_counted(swarm, st, addr);
+        let _ = dial_counted(swarm, st, addr, "a message waiting for a peer");
     } else {
         let e = NetError::Unreachable("this peer is not connected and its address is not known".into());
         match q {
@@ -952,6 +966,7 @@ fn on_command(swarm: &mut Swarm<Behaviour>, st: &mut State, c: Cmd) {
                 let id = opts.connection_id();
                 match swarm.dial(opts) {
                     Ok(()) => {
+                        st.dials.ours(id, "a request to connect (net.connect)");
                         st.anon_dials.insert(id, reply);
                     }
                     Err(e) => {
@@ -975,7 +990,7 @@ fn on_command(swarm: &mut Swarm<Behaviour>, st: &mut State, c: Cmd) {
                 return;
             }
             st.dial_waiters.entry(peer).or_default().push(reply);
-            if let Err(e) = dial_counted(swarm, st, addr) {
+            if let Err(e) = dial_counted(swarm, st, addr, "a request to connect (net.connect)") {
                 // "already dialing" is fine: the waiter is answered when that dial ends
                 tracing::debug!("dial: {e}");
             }
@@ -994,8 +1009,13 @@ fn on_command(swarm: &mut Swarm<Behaviour>, st: &mut State, c: Cmd) {
                 };
                 let _ = reply.send(r);
             });
-            match swarm.dial(peer) {
-                Ok(()) => *st.dialing.entry(peer).or_insert(0) += 1,
+            let opts = DialOpts::peer_id(peer).build();
+            let dial_id = opts.connection_id();
+            match swarm.dial(opts) {
+                Ok(()) => {
+                    st.dials.ours(dial_id, "a request to reach a peer (swap or order book)");
+                    *st.dialing.entry(peer).or_insert(0) += 1
+                }
                 // Already connected, or another dial to this peer is running (dexd's own background dialing, or an earlier
                 // request): not a failure. The waiter just registered is answered when that connection is up, or with
                 // the error if it fails.
@@ -1079,7 +1099,28 @@ fn on_command(swarm: &mut Swarm<Behaviour>, st: &mut State, c: Cmd) {
     }
 }
 
+/// Counts outgoing dials under whoever made them, and says so in the debug log when one fails (see `dialstats`).
+fn note_dial(st: &mut State, ev: &SwarmEvent<BehaviourEvent>) {
+    match ev {
+        SwarmEvent::Dialing { connection_id, .. } => {
+            st.dials.started(*connection_id);
+        }
+        SwarmEvent::ConnectionEstablished { connection_id, endpoint: ConnectedPoint::Dialer { .. }, .. } => st.dials.connected(connection_id),
+        SwarmEvent::OutgoingConnectionError { connection_id, peer_id, error, .. } => {
+            let relayed = match error {
+                libp2p::swarm::DialError::Transport(list) => list.iter().any(|(a, _)| a.iter().any(|p| matches!(p, Protocol::P2pCircuit))),
+                _ => false,
+            };
+            let source = st.dials.failed(connection_id, relayed);
+            let who = peer_id.map_or("an unknown peer".to_string(), |p| p.to_string());
+            tracing::debug!("p2p: dial to {who} by {source} failed{}: {error}", if relayed { " (through a relay)" } else { "" });
+        }
+        _ => {}
+    }
+}
+
 fn on_event(swarm: &mut Swarm<Behaviour>, st: &mut State, out: &Out, id_proto: &str, ev: SwarmEvent<BehaviourEvent>) {
+    note_dial(st, &ev);
     match ev {
         SwarmEvent::NewListenAddr { address, .. } => {
             tracing::info!("p2p: listening on {address}");

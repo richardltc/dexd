@@ -10,6 +10,7 @@
 
 mod codec;
 mod identity;
+mod dialstats;
 mod node;
 mod relayload;
 pub mod book;
