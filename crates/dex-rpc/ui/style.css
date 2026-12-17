@@ -301,3 +301,9 @@ details.why { display: inline; }
 details.why summary { display: inline; font-size: .9rem; cursor: pointer; color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
 details.why[open] { display: block; margin-top: .25rem; }
 details.why p { margin: .35rem 0 0; }
+
+/* the swap bar: under the header on every page while a swap is running */
+.swapbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .4rem 1rem; padding: .6rem 1.25rem; background: var(--info-bg); color: var(--text); border-bottom: 1px solid var(--line); font-size: .95rem; }
+.swapbar.warn { background: var(--warn-bg); color: var(--warn); }
+.swapbar a { font-weight: 600; white-space: nowrap; }
+.swapbar[hidden] { display: none; }

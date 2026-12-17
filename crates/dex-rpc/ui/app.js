@@ -498,7 +498,8 @@ function clockBanner() {
 }
 
 function page(title, ...content) {
-  document.title = `${title} · dexd`;
+  S.title = title;
+  setTitle();
   app.replaceChildren(clockBanner(), updateBanner(), ...content.flat(Infinity).filter((c) => c != null && c !== false));
   app.focus({ preventScroll: true });
   window.scrollTo(0, 0);
@@ -1902,6 +1903,51 @@ async function viewMyOffers() {
   });
 }
 
+// ---------------------------------------------------------------- the swap bar: on every page while a swap is running
+
+/** The tab's title, with how many swaps are running in front, so even a tab in the background says so. */
+function setTitle() {
+  const n = S.running?.length ?? 0;
+  document.title = `${n ? `(${n} ${n === 1 ? "swap" : "swaps"}) ` : ""}${S.title ?? "dexd"} · dexd`;
+}
+
+/** A strip under the header while any swap is unfinished: whoever started it, dexd must stay running until it is done.
+ * It turns into a warning in the last 2 hours before a deadline, and asks for the wallet when a swap needs it. */
+async function drawSwapBar() {
+  const bar = document.getElementById("swapbar");
+  if (!bar || !token || !S.wallet?.exists) return;
+  let running;
+  try {
+    running = (await rpc("swaps.list")).filter((x) => !x.finished);
+  } catch {
+    return; // keep what is shown: a failed look is not news
+  }
+  S.running = running;
+  setTitle();
+  const [, name, arg] = location.hash.split("/");
+  // the swap's own page already says all of this
+  if (!running.length || (running.length === 1 && name === "swap" && arg === running[0].swap_id)) {
+    bar.hidden = true;
+    bar.replaceChildren();
+    return;
+  }
+  const now = Date.now() / 1000;
+  const soon = running.filter((x) => x.deadline && x.deadline - now < 2 * 3600).sort((x, y) => x.deadline - y.deadline)[0];
+  const needsWallet = !S.wallet.unlocked && running.some((x) => /wallet unlocked/.test(x.user_action ?? ""));
+  const one = running.length === 1 ? running[0] : null;
+  const what = one
+    ? ["A swap is in progress: ", h("strong", {}, `${fmtUnits(one.amount_a_units, one.coin_a)} ${one.coin_a} ⇄ ${fmtUnits(one.amount_b_units, one.coin_b)} ${one.coin_b}`), ". "]
+    : [h("strong", {}, `${running.length} swaps are in progress. `)];
+  const keep = soon
+    ? `Keep dexd running: a swap needs it online until ${when(soon.deadline)} to finish or give your coins back.`
+    : "Keep dexd running until it finishes; closing this page is fine.";
+  bar.className = `swapbar ${soon || needsWallet ? "warn" : ""}`;
+  bar.replaceChildren(
+    h("span", {}, ...what, keep, needsWallet ? " Unlock your wallet so it can carry on." : ""),
+    h("a", { href: one ? `#/swap/${one.swap_id}` : "#/offers" }, one ? "Open it" : "See them"));
+  bar.hidden = false;
+}
+
 // ---------------------------------------------------------------- routing
 
 async function route() {
@@ -1928,13 +1974,20 @@ async function route() {
   if (name === "swap" && arg) return viewProgress(arg);
   return viewMarkets();
 }
+/** route(), then the swap bar for the page now showing. */
+async function go() {
+  await route();
+  drawSwapBar().catch(() => {});
+}
 
-addEventListener("hashchange", route);
+addEventListener("hashchange", go);
 // the words exist only in this page: warn before leaving while they are showing
 addEventListener("beforeunload", (e) => {
   if (S.showingWords) e.preventDefault();
 });
 // keep the header (lock state) current without redrawing the page the user is typing in
 setInterval(() => token && refresh().catch(() => {}), 15000);
-onChange(["wallet"], () => token && refresh().catch(() => {}), true);
-route();
+onChange(["wallet"], () => token && refresh().then(drawSwapBar).catch(() => {}), true);
+onChange(["swaps"], () => drawSwapBar().catch(() => {}), true);
+setInterval(() => drawSwapBar().catch(() => {}), 30000);
+go();
