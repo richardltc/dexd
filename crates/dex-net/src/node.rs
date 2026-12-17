@@ -1224,10 +1224,17 @@ fn on_event(swarm: &mut Swarm<Behaviour>, st: &mut State, out: &Out, id_proto: &
                 start_send(swarm, st, peer_id, q);
             }
         }
-        SwarmEvent::ConnectionClosed { peer_id, num_established, connection_id, .. } => {
-            st.relayed_conns.remove(&connection_id);
+        SwarmEvent::ConnectionClosed { peer_id, num_established, connection_id, endpoint, cause } => {
+            let was_relayed = st.relayed_conns.remove(&connection_id);
+            // why it ended: no cause means we closed it on purpose (a limit, or nothing needed it any more)
+            let how = format!(
+                "{}{}, {}",
+                if endpoint.is_dialer() { "we dialled" } else { "they dialled" },
+                if was_relayed { " through a relay" } else { "" },
+                cause.map_or("closed by us".to_string(), |c| c.to_string())
+            );
             if num_established == 0 && st.peers.remove(&peer_id).is_some() {
-                tracing::info!("p2p: disconnected from {peer_id}");
+                tracing::info!("p2p: disconnected from {peer_id} ({how})");
                 st.pex_asked.remove(&peer_id);
                 st.relay_capable.remove(&peer_id);
                 st.relayed.remove(&peer_id);

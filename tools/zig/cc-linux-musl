@@ -4,6 +4,8 @@ args=()
 for a in "$@"; do
   case "$a" in
     --target=*) ;;
+    # rustc asks the linker to optimise (-O1); zig's linker no longer has that setting and warns about it on every build
+    -Wl,-O1) ;;
     # zig brings its own musl start files; rustc's bundled copies would define _start twice
     */self-contained/*crt*.o|-nostartfiles) ;;
     *) args+=("$a") ;;
