@@ -1499,8 +1499,8 @@ async function viewMarkets() {
   const minimum = h("input", { id: "of-min", inputmode: "decimal", autocomplete: "off", placeholder: "no minimum" });
   const amountLabel = h("label", { for: "of-amount" });
   const priceLabel = h("label", { for: "of-price" });
-  const sellBtn = h("button", { type: "button", class: "seg", onclick: () => { side = "sell"; offerWords(); } });
-  const buyBtn = h("button", { type: "button", class: "seg", onclick: () => { side = "buy"; offerWords(); } });
+  const sellBtn = h("button", { type: "button", class: "seg sell", onclick: () => { side = "sell"; offerWords(); } });
+  const buyBtn = h("button", { type: "button", class: "seg buy", onclick: () => { side = "buy"; offerWords(); } });
   const publish = h("button", { type: "submit" }, "Publish offer");
   try { const last = JSON.parse(localStorage.getItem("dexd.lastoffer") || "null"); if (last && (last.side === "sell" || last.side === "buy")) side = last.side; } catch {}
 

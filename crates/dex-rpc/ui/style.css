@@ -243,8 +243,9 @@ output.total { display: block; padding: .55rem .7rem; border: 1px solid var(--li
 .mk-books { display: grid; gap: 1rem; min-width: 0; }
 .mk-books .card, .mk-offer { margin: 0; }
 .mk-book h3 { margin: -1.1rem -1.25rem .6rem; padding: .6rem 1.25rem; font-size: 1rem; border-radius: var(--radius) var(--radius) 0 0; }
-/* both tables are named from the person's side and look alike: red and green are kept for what is good or bad, not for the side */
-.mk-book.sells h3, .mk-book.buys h3 { background: var(--info-bg); color: var(--accent); }
+/* green is buying, red is selling, everywhere on this page (the words say it too, so colour is never the only signal) */
+.mk-book.sells h3 { background: var(--buy-bg); color: var(--buy); }
+.mk-book.buys h3 { background: var(--sell-bg); color: var(--sell); }
 .mk-book th.num, .mk-book td.num, #app table th.num, #app table td.num { text-align: right; }
 td.act { text-align: right; }
 .cancelwrap { display: flex; flex-direction: column; align-items: flex-end; gap: .3rem; }
@@ -257,11 +258,13 @@ button.small { padding: .2rem .8rem; font-size: .9rem; }
 .mk-book td.act { white-space: nowrap; width: 1%; }
 .mk-book td.act .tag, .mk-book td.act button { box-sizing: border-box; min-width: 4.6rem; text-align: center; }
 .mk-book td.act .tag { display: inline-block; }
-button.buy, button.sell { background: transparent; color: var(--accent); border-color: var(--accent); }
-button.buy:hover, button.sell:hover { background: var(--info-bg); }
+button.buy, button.sell { background: transparent; }
+button.buy { color: var(--buy); border-color: var(--buy); } button.sell { color: var(--sell); border-color: var(--sell); }
+button.buy:hover { background: var(--buy-bg); } button.sell:hover { background: var(--sell-bg); }
 .segs { display: flex; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; margin-bottom: .5rem; }
 .seg { flex: 1; border: 0; border-radius: 0; background: var(--card); color: var(--text); }
 .seg.on { background: var(--accent); color: var(--accent-text); }
+.segs .seg.buy.on { background: var(--buy); color: var(--card); } .segs .seg.sell.on { background: var(--sell); color: var(--card); }
 .mk-offer .actions.publish button { width: 100%; }
 tr.on td { background: var(--info-bg); }
 dialog.modal { border: 1px solid var(--line); border-radius: 14px; background: var(--card); color: var(--text); padding: 1.25rem 1.4rem; width: min(30rem, calc(100vw - 2rem)); }
