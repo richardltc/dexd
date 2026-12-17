@@ -985,7 +985,6 @@ impl Node {
         // while the wallet is still being read the balance is incomplete: a payment would be built from part of the coins
         self.require_wallet_read(coin)?;
         let p = h.params;
-        let net = self.settings.network;
         let amount = Amount::parse(amount.trim(), coin.decimals()).map_err(|e| DexError::new(ErrorCode::InvalidAmount, e.to_string()))?;
         if amount.is_zero() {
             return Err(DexError::new(ErrorCode::InvalidAmount, "the amount must be more than zero"));
@@ -1029,9 +1028,7 @@ impl Node {
         self.save_pending(coin, pending)?;
         if change.0 > 0 {
             self.store.set_meta(&format!("change.next.{}", coin.ticker()), &(change_index + 1).to_le_bytes())?;
-            if let Ok(a) = wallet.change_address(coin, net, change_index + GAP).and_then(|a| Address::parse(&a, p).map_err(DexError::from)) {
-                h.watch(&[a.script_pubkey()], 0, false);
-            }
+            self.watch_change_gap(&wallet, coin, &h, change_index);
         }
         match h.broadcast(&tx).await {
             Ok(n) => {
@@ -1088,8 +1085,19 @@ impl Node {
         self.save_pending(coin, pending)?;
         if change {
             self.store.set_meta(&format!("change.next.{}", coin.ticker()), &(change_index + 1).to_le_bytes())?;
+            // as in `wallet_send`: keep the gap watched. The address at its end was never given out, so it cannot have been
+            // paid and needs no rescan; without this the next start finds an address the saved scan does not cover and
+            // reads the whole chain again
+            self.watch_change_gap(&wallet, coin, &h, change_index);
         }
         Ok(tx)
+    }
+
+    /// After change address `used` was taken: watches the change address that now ends the gap (no rescan, see `fund_script`).
+    fn watch_change_gap(&self, wallet: &Wallet, coin: CoinId, h: &SyncHandle, used: u32) {
+        if let Ok(a) = wallet.change_address(coin, self.settings.network, used + GAP).and_then(|a| Address::parse(&a, h.params).map_err(DexError::from)) {
+            h.watch(&[a.script_pubkey()], 0, false);
+        }
     }
 
     fn next_change_index(&self, coin: CoinId) -> Result<u32, DexError> {
