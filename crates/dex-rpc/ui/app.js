@@ -1870,11 +1870,38 @@ async function viewMyOffers() {
       h("p", { class: "muted" }, "Open one to follow it step by step. dexd keeps going if you close this page."),
       h("ul", { class: "swaplist" }, running.map((x) => swapItem(x)))));
   }
-  function showMine(list) {
-    const paused = list.filter((o) => o.until_cancelled && !o.live).length;
+  /** Why paused offers are not back yet, in the order dexd checks (orders.rs, renew_due): the wallet must be unlocked, each coin
+   * the offers give must have been read, and the wallet must hold what all the offers on that coin promise. */
+  function pausedWhy(paused, all, balances) {
+    if (!S.wallet?.unlocked) return "Unlock your wallet and they come back by themselves.";
+    const gives = [...new Set(paused.map((o) => { const [a, b] = o.pair.split("-"); return o.side === "sell" ? a : b; }))];
+    const bal = (c) => (balances || []).find((x) => x.coin === c);
+    const reading = gives.filter((c) => bal(c)?.scanning);
+    if (reading.length) {
+      const parts = reading.map((c) => `${c} (${scanProgress(bal(c)).percent}%)`);
+      return `dexd is still reading ${parts.join(" and ")} blocks for your wallet, so it cannot yet check that you hold what they promise. They come back by themselves when that is done.`;
+    }
+    for (const c of gives) {
+      const have = toScaled(bal(c)?.confirmed ?? "");
+      if (have === null) continue;
+      let promised = 0n;
+      for (const o of all) {
+        const [a, b] = o.pair.split("-");
+        const amt = toScaled(fmtUnits(o.base_amount_units, a));
+        if (amt === null) continue;
+        if (o.side === "sell" && a === c) promised += amt;
+        else if (o.side === "buy" && b === c) { const y = toScaled(String(o.price)); if (y !== null) promised += (amt * y + 99999999n) / 100000000n; }
+      }
+      if (have < promised) return `Your offers on ${c} promise ${groupText(fmtScaled(promised))} ${c}, but the wallet holds ${groupText(fmtScaled(have))} ${c} that can be spent. Cancel some of them, or wait for coins on their way to confirm.`;
+    }
+    return "dexd is signing them again. They should be back within a minute.";
+  }
+  function showMine(list, balances) {
+    const pausedList = list.filter((o) => o.until_cancelled && !o.live);
+    const paused = pausedList.length;
     pausedNote.replaceChildren(paused === 0 ? "" : h("div", { class: "alert warn" },
       paused === 1 ? "One of your offers is paused: other people cannot see it right now." : `${paused} of your offers are paused: other people cannot see them right now.`,
-      h("span", { class: "fix" }, S.wallet?.unlocked ? "dexd is signing them again. They should be back within a minute." : "Unlock your wallet and they come back by themselves.")));
+      h("span", { class: "fix" }, pausedWhy(pausedList, list, balances))));
     if (!list.length) {
       mine.replaceChildren(h("div", { class: "card muted" }, "You have no offers right now. ", h("a", { href: "#/markets" }, "Make one on Markets"), "."));
       return;
@@ -1891,7 +1918,10 @@ async function viewMyOffers() {
         }
       }))))));
   }
-  async function drawMine() { showMine(await rpc("orders.list")); }
+  async function drawMine() {
+    const [list, balances] = await Promise.all([rpc("orders.list"), rpc("wallet.balance").catch(() => null)]);
+    showMine(list, balances);
+  }
   page("My Offers", h("h1", {}, "My Offers"), h("p", { class: "lead" }, "What you have offered to other people. To make a new offer or take someone else's, go to ", h("a", { href: "#/markets" }, "Markets"), "."), backupBanner(), err, pausedNote, swapsBox, mine);
   await Promise.all([drawMine().catch((e) => mine.replaceChildren(errorBox(e))), drawSwaps().catch(() => {})]);
   every(15000, () => { drawMine().catch(() => {}); drawSwaps().catch(() => {}); });
