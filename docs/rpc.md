@@ -36,7 +36,7 @@ curl -s -H "Authorization: Bearer $(cat ~/.dexd/rpc.cookie)" \
 |---|---|---|
 | `wallet.status` | – | `WalletStatus` |
 | `wallet.create` | `password`, `word_count?` (12 or 24, default 24) | `{words, warning, next_step}`. The only time the words are shown. Leaves the wallet unlocked. |
-| `wallet.restore` | `password`, `words` | `WalletStatus` (backup counts as confirmed) |
+| `wallet.restore` | `password`, `words`, `since`? | `WalletStatus` (backup counts as confirmed). `since` is the day the wallet was first used (`YYYY-MM-DD`, `YYYY-MM`, or `all`); see `wallet.rescan` |
 | `wallet.unlock` | `password`, `timeout_secs?` | `WalletStatus` |
 | `wallet.lock` | – | `WalletStatus` |
 | `wallet.backup_challenge` | – | `{positions, instructions}`: three 1-based word positions, smallest first |
@@ -218,7 +218,7 @@ Peer settings in `dexd.toml` `[p2p]`: `bootstrap` (addresses to connect to first
 
 `net.ban peer_id [seconds]` and `net.unban peer_id` ban and unban a peer by hand. Peers that send invalid data are banned automatically (for an hour, doubling with each repeat, at most a day); `net.info` lists current bans in `bans`. Bans are saved in `bans.txt`, so restarting dexd does not lift them.
 
-`wallet.rescan [coin]` reads the chain again from the start for the wallet's addresses and looks further into the addresses for coins (needs the wallet unlocked). It returns at once; follow progress with `coins.status` or `wallet.balance` (`scanning`). The same address search runs by itself after every unlock and restore, so a restored wallet finds its coins without a manual rescan, as far as the usual gap of 20 unused addresses allows.
+`wallet.rescan [coin] [since]` reads the chain again for the wallet's addresses and looks further into the addresses for coins (needs the wallet unlocked). It returns at once; follow progress with `coins.status` or `wallet.balance` (`scanning`). The same address search runs by itself after every unlock and restore, so a restored wallet finds its coins without a manual rescan, as far as the usual gap of 20 unused addresses allows. **`since`** (`YYYY-MM-DD`, `YYYY-MM` or `all`) moves where the chain is read from back to the day the wallet was first used: dexd keeps a list of checkpoints about every three months for each coin and starts at the newest one at or before that day (a little earlier, because block times wander), downloads the headers from there and reads the blocks from there. `all` starts at the first block. Without `since`, dexd reads from the newest checkpoint, which is quick but does not count coins received before it; a wallet restored that way says so in `wallet.balance` (`history_complete: false`, plus a warning naming the month it starts from). The same `since` can be given to `wallet.restore`. The answer says where each coin starts and roughly how long reading takes (measured speeds: Reddcoin about 33 blocks a second, Litecoin about 12, Divi about 7, Bitcoin well under 1, so `all` can take many hours or days). The choice is saved and kept across restarts. Refused with error 1000 for a date that is malformed, before 2009 or in the future, and with error 1300 while a swap is running (the start is not moved under a swap).
 
 
 ## The easy way to trade: `swap.*`

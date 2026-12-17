@@ -15,14 +15,17 @@ pub trait WalletRpc {
     #[method(name = "create")]
     async fn create(&self, password: String, word_count: Option<usize>) -> RpcResult<CreatedWallet>;
 
-    /// Reads the chain again from the start for the wallet's addresses (all coins, or just `coin`) and looks further
-    /// into the addresses for coins. Use after restoring a wallet, or if a balance looks wrong. Needs the wallet unlocked.
+    /// Reads the chain again for the wallet's addresses (all coins, or just `coin`) and looks further into the addresses
+    /// for coins. Use after restoring a wallet, or if a balance looks wrong. With `since` (`YYYY-MM-DD`, `YYYY-MM` or
+    /// `all`) it reads from the date the wallet was first used, so older coins are counted too. Needs the wallet unlocked.
     #[method(name = "rescan")]
-    async fn rescan(&self, coin: Option<String>) -> RpcResult<String>;
+    async fn rescan(&self, coin: Option<String>, since: Option<String>) -> RpcResult<String>;
 
-    /// Restores a wallet from its 12 or 24 recovery words.
+    /// Restores a wallet from its 12 or 24 recovery words. `since` is when the wallet was first used (`YYYY-MM-DD`,
+    /// `YYYY-MM` or `all`): the chains are read from there, so older coins are counted. Without it dexd reads from the
+    /// newest checkpoint, which is quick, and says that older coins are not counted.
     #[method(name = "restore")]
-    async fn restore(&self, password: String, words: String) -> RpcResult<WalletStatus>;
+    async fn restore(&self, password: String, words: String, since: Option<String>) -> RpcResult<WalletStatus>;
 
     /// Unlocks the wallet. It stays unlocked until `wallet.lock`, dexd stops, or
     /// `timeout_secs` pass (if given).

@@ -67,7 +67,7 @@ async fn run(coin: CoinId, env: &str, port: u16, extra: &[&str], blocks: u32) {
         node.rpc("generatetoaddress", json!([1, my_addr]));
     }
 
-    let handle = sync::spawn(p, SyncConfig { target_peers: 1, quorum: 1, connect: vec![addr], cache_path: None });
+    let handle = sync::spawn(p, SyncConfig { target_peers: 1, quorum: 1, connect: vec![addr], cache_path: None, start_height: None });
     handle.watch(&scripts, 0, true);
 
     if divi {

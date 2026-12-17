@@ -65,13 +65,13 @@ impl WalletRpcServer for Arc<RpcApi> {
         self.node.wallet_create(password, word_count).await.map_err(rpc_err)
     }
 
-    async fn rescan(&self, coin: Option<String>) -> RpcResult<String> {
+    async fn rescan(&self, coin: Option<String>, since: Option<String>) -> RpcResult<String> {
         let coin = coin.map(|c| parse_coin(&c)).transpose()?;
-        self.node.wallet_rescan(coin).await.map_err(rpc_err)
+        self.node.wallet_rescan_since(coin, since).await.map_err(rpc_err)
     }
 
-    async fn restore(&self, password: String, words: String) -> RpcResult<WalletStatus> {
-        self.node.wallet_restore(password, words).await.map_err(rpc_err)
+    async fn restore(&self, password: String, words: String, since: Option<String>) -> RpcResult<WalletStatus> {
+        self.node.wallet_restore_since(password, words, since).await.map_err(rpc_err)
     }
 
     async fn unlock(&self, password: String, timeout_secs: Option<u64>) -> RpcResult<WalletStatus> {

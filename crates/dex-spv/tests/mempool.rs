@@ -42,7 +42,7 @@ async fn a_claim_is_seen_before_it_is_mined() {
     let script = |a: &str| Address::parse(a, p).unwrap().script_pubkey();
     let node = Node::start(&binary, "MEMP", 28650, &["-listen=1", "-bind=127.0.0.1", "-disablewallet", "-vbparams=mweb:-2:-2"]);
     let addr = ([127, 0, 0, 1], node.p2p_port).into();
-    let handle = sync::spawn(p, SyncConfig { target_peers: 1, quorum: 1, connect: vec![addr], cache_path: None });
+    let handle = sync::spawn(p, SyncConfig { target_peers: 1, quorum: 1, connect: vec![addr], cache_path: None, start_height: None });
     let mut scripts: Vec<_> = (0..20).map(|i| script(&w.receive_address(CoinId::Ltc, net, i).unwrap())).collect();
     scripts.extend((0..20).map(|i| script(&w.change_address(CoinId::Ltc, net, i).unwrap())));
     handle.watch(&scripts, 0, true);

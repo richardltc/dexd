@@ -38,14 +38,17 @@ pub struct SyncConfig {
     pub connect: Vec<SocketAddr>,
     /// Where to keep the header chain between runs (`None`: start from the checkpoint every time).
     pub cache_path: Option<std::path::PathBuf>,
+    /// Read from the newest checkpoint at or below this block height (the newest checkpoint when `None`). Going further
+    /// back downloads more headers and reads more blocks, so it is only for a wallet whose coins may be older.
+    pub start_height: Option<u32>,
 }
 
 impl SyncConfig {
     /// Mainnet and testnet: 8 peers, quorum 3. Regtest has one local node, so quorum 1.
     pub fn for_network(network: dex_types::Network) -> SyncConfig {
         match network {
-            dex_types::Network::Regtest => SyncConfig { target_peers: 2, quorum: 1, connect: vec![], cache_path: None },
-            _ => SyncConfig { target_peers: 8, quorum: 3, connect: vec![], cache_path: None },
+            dex_types::Network::Regtest => SyncConfig { target_peers: 2, quorum: 1, connect: vec![], cache_path: None, start_height: None },
+            _ => SyncConfig { target_peers: 8, quorum: 3, connect: vec![], cache_path: None, start_height: None },
         }
     }
 }
@@ -140,6 +143,20 @@ impl SyncHandle {
     /// Reads the chain again from the start for the watched scripts.
     pub fn rescan(&self) {
         lock(&self.shared.scan).reset();
+    }
+
+    /// Follows the chain from the newest checkpoint at or below `start` (the newest of all for `None`) and reads it
+    /// again for the watched scripts. A different checkpoint means the headers from it are downloaded and every header
+    /// is checked again, which takes a while on a long chain. Returns the block it now starts from.
+    pub fn restart_from(&self, start: Option<u32>) -> u32 {
+        let (height, hash) = start_checkpoint(self.params, start);
+        let mut chain = lock(&self.shared.chain);
+        if chain.base_height() != height {
+            *chain = chain_from(self.params, height, hash, self.shared.cfg.cache_path.as_deref());
+        }
+        // same order as `track`: the chain, then the scan
+        lock(&self.shared.scan).reset();
+        height
     }
 
     /// Watched scripts that blocks read so far have paid.
@@ -320,11 +337,15 @@ fn now_secs() -> u32 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as u32).unwrap_or(0)
 }
 
-/// Starts following `params`' chain in the background. Must be called inside a tokio runtime.
-pub fn spawn(params: &'static ChainParams, cfg: SyncConfig) -> SyncHandle {
-    let (base_height, base_hash) = params.checkpoints.last().copied().unwrap_or((0, params.genesis_hash));
+/// Where the chain is followed from: the newest checkpoint at or below `start`, or the newest checkpoint of all.
+fn start_checkpoint(params: &ChainParams, start: Option<u32>) -> (u32, Hash32) {
+    start.map_or_else(|| params.newest_checkpoint(), |h| params.checkpoint_at_or_below(h))
+}
+
+/// A header chain rooted at the checkpoint, with the headers saved for that checkpoint (if any) added back.
+fn chain_from(params: &'static ChainParams, base_height: u32, base_hash: Hash32, cache: Option<&std::path::Path>) -> HeaderChain {
     let mut chain = HeaderChain::new(params, base_height, base_hash);
-    if let Some(path) = &cfg.cache_path {
+    if let Some(path) = cache {
         let saved = crate::cache::load(path, params, &base_hash);
         let n = saved.len();
         // every saved header is checked again as if a peer had sent it
@@ -338,6 +359,13 @@ pub fn spawn(params: &'static ChainParams, cfg: SyncConfig) -> SyncHandle {
             tracing::info!("{}: {} saved headers loaded, tip {}", params.coin.ticker(), dex_types::thousands(chain.len() as u64 - 1), dex_types::thousands(chain.tip_height().into()));
         }
     }
+    chain
+}
+
+/// Starts following `params`' chain in the background. Must be called inside a tokio runtime.
+pub fn spawn(params: &'static ChainParams, cfg: SyncConfig) -> SyncHandle {
+    let (base_height, base_hash) = start_checkpoint(params, cfg.start_height);
+    let chain = chain_from(params, base_height, base_hash, cfg.cache_path.as_deref());
     let start_tip = chain.tip_height();
     let shared = Arc::new(Shared {
         params,
@@ -994,7 +1022,7 @@ mod tests {
         chain.add_headers(&hs, 2_000_000_000).unwrap();
         let shared = Shared {
             params,
-            cfg: SyncConfig { target_peers: 8, quorum: 3, connect: vec![], cache_path: None },
+            cfg: SyncConfig { target_peers: 8, quorum: 3, connect: vec![], cache_path: None, start_height: None },
             chain: Mutex::new(chain),
             peers: Mutex::new(HashMap::new()),
             busy_groups: Mutex::new(HashSet::new()),
@@ -1011,6 +1039,33 @@ mod tests {
 
     fn peer(s: &Shared, n: u8, group: u64, tip: Option<Hash32>) {
         lock(&s.peers).insert(format!("10.0.0.{n}:1").parse().unwrap(), PeerView { group, height: 0, served_tip: tip, time_offset: 0 });
+    }
+
+    #[test]
+    fn the_start_can_move_back_to_an_older_checkpoint_and_forward_again() {
+        let base = dex_chain::params(CoinId::Rdd, Network::Regtest).unwrap();
+        let cps: &'static [(u32, Hash32)] = Box::leak(Box::new([(100, [1; 32]), (200, [2; 32]), (300, [3; 32])]));
+        let params: &'static ChainParams = Box::leak(Box::new(ChainParams { checkpoints: cps, ..*base }));
+        assert_eq!(start_checkpoint(params, None), (300, [3; 32]), "the newest by default");
+        assert_eq!(start_checkpoint(params, Some(250)), (200, [2; 32]), "the newest at or below the height asked for");
+        assert_eq!(start_checkpoint(params, Some(200)), (200, [2; 32]));
+        assert_eq!(start_checkpoint(params, Some(99)), (0, params.genesis_hash), "below every checkpoint: the genesis block");
+
+        let (s, _) = shared_with_chain(5);
+        let s = Shared { params, ..s };
+        *lock(&s.chain) = HeaderChain::new(params, 300, [3; 32]);
+        lock(&s.scan).watch(&[bitcoin::ScriptBuf::from_bytes(vec![0x51])], 0, true);
+        let generation = lock(&s.scan).generation();
+        let h = SyncHandle { params, shared: Arc::new(s) };
+        assert_eq!(h.restart_from(Some(250)), 200);
+        assert_eq!(h.scan_floor(), 200);
+        assert_eq!(lock(&h.shared.chain).base_hash(), [2; 32]);
+        assert!(lock(&h.shared.scan).generation() > generation, "the scan starts again from the new floor");
+        assert_eq!(lock(&h.shared.scan).watched_count(), 1, "the wallet's scripts are still watched");
+        assert_eq!(h.restart_from(None), 300);
+        assert_eq!(h.scan_floor(), 300);
+        assert_eq!(h.restart_from(Some(0)), 0);
+        assert_eq!(lock(&h.shared.chain).base_hash(), params.genesis_hash);
     }
 
     #[test]
@@ -1066,7 +1121,7 @@ mod tests {
         let params = dex_chain::params(CoinId::Ltc, Network::Regtest).unwrap();
         let s = Shared {
             params,
-            cfg: SyncConfig { target_peers: 8, quorum: 3, connect: vec![], cache_path: None },
+            cfg: SyncConfig { target_peers: 8, quorum: 3, connect: vec![], cache_path: None, start_height: None },
             chain: Mutex::new(HeaderChain::from_genesis(params)),
             peers: Mutex::new(HashMap::new()),
             busy_groups: Mutex::new(HashSet::new()),
@@ -1087,7 +1142,7 @@ mod tests {
         let params: &'static ChainParams = Box::leak(Box::new(ChainParams { min_peer_software: Some(dex_chain::params::PeerSoftware { name: "Reddoshi", min: [4, 22, 9, 6] }), ..*base }));
         let s = Shared {
             params,
-            cfg: SyncConfig { target_peers: 8, quorum: 3, connect: vec![], cache_path: None },
+            cfg: SyncConfig { target_peers: 8, quorum: 3, connect: vec![], cache_path: None, start_height: None },
             chain: Mutex::new(HeaderChain::new(params, 100, [9; 32])),
             peers: Mutex::new(HashMap::new()),
             busy_groups: Mutex::new(HashSet::new()),
@@ -1156,7 +1211,7 @@ mod tests {
         let s = Shared {
             params: dex_chain::params(dex_types::CoinId::Ltc, dex_types::Network::Regtest).unwrap(),
             clock_skew: Default::default(),
-            cfg: SyncConfig { target_peers: 8, quorum: 3, connect: vec![], cache_path: None },
+            cfg: SyncConfig { target_peers: 8, quorum: 3, connect: vec![], cache_path: None, start_height: None },
             chain: Mutex::new(HeaderChain::new(dex_chain::params(dex_types::CoinId::Ltc, dex_types::Network::Regtest).unwrap(), 100, [9; 32])),
             peers: Mutex::new(HashMap::new()),
             busy_groups: Mutex::new(HashSet::new()),

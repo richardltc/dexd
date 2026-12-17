@@ -608,13 +608,15 @@ function viewSetup() {
     h("label", { for: "restore-words" }, "Recovery words ", h("span", { class: "hint" }, "(separated by spaces)")),
     h("textarea", { id: "restore-words", spellcheck: "false", autocomplete: "off", autocapitalize: "none", required: true }),
     field("restore-pw", "New password for this computer", { type: "password", required: true, minlength: 8, autocomplete: "new-password" }),
+    field("restore-since", "The day you first used this wallet", { type: "text", placeholder: "2024-05-01", autocomplete: "off", spellcheck: "false", inputmode: "numeric", maxlength: 10 }, "(optional, YYYY-MM-DD)"),
+    h("p", { class: "muted" }, "dexd counts coins received since that day. Leave it empty for a quick start that only counts recent coins; you can rescan from an earlier day later. Type all to read the whole chain, which can take many hours."),
     restoreError,
     h("div", { class: "actions" }, h("button", { type: "submit", class: "secondary" }, "Restore wallet")),
   );
   restore.addEventListener("submit", async (ev) => {
     ev.preventDefault();
-    const words = restore.querySelector("#restore-words"), pw = restore.querySelector("#restore-pw");
-    const ok = await guarded(restoreError, restore.querySelector("button"), () => rpc("wallet.restore", { words: words.value.trim().toLowerCase().replace(/\s+/g, " "), password: pw.value }));
+    const words = restore.querySelector("#restore-words"), pw = restore.querySelector("#restore-pw"), since = restore.querySelector("#restore-since");
+    const ok = await guarded(restoreError, restore.querySelector("button"), () => rpc("wallet.restore", { words: words.value.trim().toLowerCase().replace(/\s+/g, " "), password: pw.value, ...(since.value.trim() ? { since: since.value.trim() } : {}) }));
     words.value = pw.value = "";
     if (ok) {
       await refresh();
@@ -885,7 +887,10 @@ function coinCard(coin, redraw, panel) {
     const form = sendForm(coin, redraw);
     panel.open(coin, `Send ${coin}`, form, send, "input");
   });
-  const el = h("section", { class: "card", "aria-label": coin }, head, numbers, h("div", { class: "actions" }, receive, send));
+  // the way out of "older coins are not counted": built once and only shown or hidden, so typing in it survives a redraw
+  const rescan = rescanBox(coin);
+  rescan.hidden = true;
+  const el = h("section", { class: "card", "aria-label": coin }, head, numbers, rescan, h("div", { class: "actions" }, receive, send));
   function mark(active) {
     el.classList.toggle("active", Boolean(active));
     receive.setAttribute("aria-expanded", String(active === receive));
@@ -898,6 +903,7 @@ function coinCard(coin, redraw, panel) {
     if (b.unconfirmed_units > 0) extra.push(`${b.unconfirmed} waiting for confirmations`);
     if (b.immature_units > 0) extra.push(`${b.immature} not spendable yet`);
     if (b.locked_in_swaps && !/^0(\.0+)?$/.test(b.locked_in_swaps)) extra.push(`${b.locked_in_swaps} locked in swaps`);
+    rescan.hidden = b.history_complete !== false;
     const state = coinState(status, b);
     // no payments until the coin is up to date and the wallet has been read: the balance is incomplete before that
     // (dexd refuses them while it reads the wallet too)
@@ -924,6 +930,31 @@ function coinCard(coin, redraw, panel) {
     );
   }
   return { el, update, mark };
+}
+
+/** Reads one coin's chain again from the day the wallet was first used, so coins received before dexd's usual starting
+ *  point are counted. Shown under the "older coins are not counted" warning. */
+function rescanBox(coin) {
+  const out = h("div", { "aria-live": "polite" });
+  const input = h("input", { id: `rescan-since-${coin}`, type: "text", placeholder: "2024-05-01", autocomplete: "off", spellcheck: "false", inputmode: "numeric", maxlength: 10 });
+  const go = h("button", { type: "submit", class: "secondary" }, "Rescan");
+  const form = h("form", { class: "rescan" },
+    h("label", { for: input.id }, "The day you first used this wallet ", h("span", { class: "hint" }, "(YYYY-MM-DD, or type all)")),
+    h("div", { class: "row" }, input, go),
+    h("p", { class: "muted" }, "Not sure? Pick a day a little before you think. Reading further back is slower, and `all` reads the whole chain, which can take many hours. Your coins are safe meanwhile."),
+    out,
+  );
+  form.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const since = input.value.trim();
+    if (!since) {
+      out.replaceChildren(h("div", { class: "alert warn" }, "Type the day first, for example 2024-05-01, or all."));
+      return;
+    }
+    const msg = await guarded(out, go, () => rpc("wallet.rescan", { coin, since }));
+    if (msg) out.replaceChildren(h("div", { class: "notice" }, msg));
+  });
+  return form;
 }
 
 /** How far the wallet scan (whole blocks, looking for the wallet's coins) has come. Separate from the header sync. */

@@ -1,0 +1,270 @@
+{
+ "coin": "rdd",
+ "tip_height_walked": 6742467,
+ "spacing": 129600,
+ "date": "2026-12-17",
+ "netgroups": 12,
+ "checkpoints": {
+  "129600": {
+   "hash": "264cb246d54d4ae2053d86bcee36bab351a51b4f51633cb80d015892e7c0f3c8",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "259200": {
+   "hash": "f69982a16fdd6e7047e1b185199f3b0b4d2ee3f387b2890c77f81661b25e97ba",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "388800": {
+   "hash": "62332eab258f4b7ca676b2587326c96cb1fab0f6d5d5d076ceb9fc1fa2a7ce75",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "518400": {
+   "hash": "814ef015357e246ae05c70bd782133874e2308215e07d5bb05019cdb31f2f73f",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "648000": {
+   "hash": "28d470567dd844e40fbd1f85e1ca1e0a3282ba562d8c5a030148b2ccb3b5af68",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "777600": {
+   "hash": "0ae7fa0cb65d5537bad8a09ecf6bb490386ba4c1525dd50949e7ea57ce3e7b3b",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "907200": {
+   "hash": "7e701dd853f5abc24b5826d61447ea5f1b8dbd87a6b12c79121911d43d013686",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "1036800": {
+   "hash": "352857749b372c00721527bf612a99191ca96d4c5cf788764324a962af2acb1e",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "1166400": {
+   "hash": "7f771574e5f9ef3573b0321627c968d91318c24a06e9a13597aad285a902f685",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "1296000": {
+   "hash": "5d5f391ca38039c9fab05776ac369521bbad119df48cfc22d55306602d99ab43",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "1425600": {
+   "hash": "d770becfe8261ba93547426bc3baac316d6afc9598c3f6357bbc40f8f1de9fce",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "1555200": {
+   "hash": "eb84c38a30cd03db7a9bb9249ab6b60a6f0c40d402ee1119bae730f7feb1363f",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "1684800": {
+   "hash": "6adc5bb0f73421ff35b3f4938ef0ac9c5f8b36e67940d13539f8a67134d78e5d",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "1814400": {
+   "hash": "1104d780af7f8db7fb5567eeb09704a4ce687ffe09cb03014f4280b13f9765d8",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "1944000": {
+   "hash": "cac8e976171f7a57fb551080e0a40937d90d0301467d2705036ba6af4579e48e",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "2073600": {
+   "hash": "1e868c0a7f35ec3544302e6f147f0405ed1dd2f4b2553a5ce772c9ffa98668f4",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "2203200": {
+   "hash": "5794733133f6cc5fab03f1331ee2c0c9382dd28f1af66cf3cf3bfeec7c0fca07",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "2332800": {
+   "hash": "1ee847d435676b4966737a3de501c3bbef183c32e2c1d1f8f52c9b0044a9ebe9",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "2462400": {
+   "hash": "c0b62650d895c061d0c73e5564bec9128afda6e4030e8763f04d08f9ddfafa9a",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "2592000": {
+   "hash": "9dc6600caabf4b3c795f8de43feb2ef1d170eb63136f27656efeccaced3e8cae",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "2721600": {
+   "hash": "6b0f7f13971a08c9380a740c41bd617ffa3e44a021e60caae14614832eaa311e",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "2851200": {
+   "hash": "6022343ff500352b54ed3bf2407029976041916051fed0625a1f17ae1be19e83",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "2980800": {
+   "hash": "eec4b4a71ac963b899d60a60978110aa6925bff50e6d507c964f0b6329d5b90b",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "3110400": {
+   "hash": "97c0ba4864c0bffd64dd664c09a7de1b6134fc1501ee517c4229a5bbce73b564",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "3240000": {
+   "hash": "9cc62dd3c790a81ada89e4a3cddef0efc632192b1638212c78bc46205b4d6c00",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "3369600": {
+   "hash": "29d42d518bcca15baeed363d533808c6918150e18fc2cc45e20c78f29e283c21",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "3499200": {
+   "hash": "ba140ae73ec41c00ff0edeaa81fae698123a3a1cce1332ccf9b5e979172708e0",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "3628800": {
+   "hash": "19f64d0de0f88d33ca51ae92cc81940ca5ba846488730a6abe5ae3b3bbaea575",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "3758400": {
+   "hash": "0d33fa12627674c7d364e623606423725f4c543f5d47a58064c99428f9b0c990",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "3888000": {
+   "hash": "863ed37dfa16ec8090f4518d894cd60bf5fa67743ab642299a2f72eb25c40959",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "4017600": {
+   "hash": "657fd6f0046f6ce7af667414b3df9cb8b8510b9dbaf9dc2d6fba53b448c892bd",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "4147200": {
+   "hash": "6cd78272b91abeb808c4e0f44561a0fcd2ecd9195bdbada2039eb5373d56a3e0",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "4276800": {
+   "hash": "dd53327de1671c16145ccdae54b20775ec5f25983e0bf433b294920610d46940",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "4406400": {
+   "hash": "c67020acca234a858a585cb35c68484469a43fac199e3c2aa56d6d62bdd09f04",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "4536000": {
+   "hash": "df28a9658ba2f18009dc0c0527ca312b1796fb031d831405fe4813f8b8382648",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "4665600": {
+   "hash": "77eaba4ae4ad67857d7433df36873e1b696ef49a47fbfd204f38f5b0e5404140",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "4795200": {
+   "hash": "f6db313d47839cae99698fb633cbab564e5b9ad5100304f59afea0ba817c02f7",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "4924800": {
+   "hash": "0c4417c521646459c7971e2d72c8e72d970785d73bce578760075e4491833673",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "5054400": {
+   "hash": "219a1937d62ecb38891e1bfecd827cbd81e69e82f125daab252f08348970f1fe",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "5184000": {
+   "hash": "92882cfbb3b4f01753a22da9c83a5ec0e6b3d1788a06116110750f7f08b35f83",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "5313600": {
+   "hash": "60322dbbc5a7d6cb948a77cf868ab006d4a3a94ac58feefb22b87abe3a8cc140",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "5443200": {
+   "hash": "a0a4250a3057a18854ea84037662cf5e37bb68a25b82006832a3787c419665ff",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "5572800": {
+   "hash": "17b12728fb6e6f0cce5de3861fb65e9053465e03084c4048124e1e9a28030544",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "5702400": {
+   "hash": "7eefbdfc781b936b8974f4c577cca1a486a18de9e7b88cd04a89d45ece132110",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "5832000": {
+   "hash": "7497043123ac8050562da6ad57c9b0c26f7368d4fe84150a74fe570e0f1a5680",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "5961600": {
+   "hash": "7066a4139a4c92b3a400733e07f1d988ba7b4e5a92b8d63ecc45f2461e3101a0",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "6091200": {
+   "hash": "b29907ceaab43ca43f6c34704cc7d7e2dc1b1fa3dace4b770bb2134ad0a46cdf",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "6220800": {
+   "hash": "f3116319b0d0095857291a23b9cd6294e42dbf05161a8f90bf1f0db564578857",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "6350400": {
+   "hash": "33038de10f113597d78ddfa85da608046d57f43567efaef84ba345772cc72bc7",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "6480000": {
+   "hash": "48c5536b293e0e8f6ab1e9cb6e5eed80ac9dadaa1ee3bf54b358ea6e0d75e166",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "6609600": {
+   "hash": "bdf5f1c5ed91a6c21ece4f11b22d122bb91dc6e8e36b977ff67c6b88f043a039",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  },
+  "6739200": {
+   "hash": "77c4f0598f017f9f5725551f64c77a3299d3655cf514891f74977701caf79cb6",
+   "peers_confirming": 11,
+   "peers_asked": 12
+  }
+ },
+ "rejected": {}
+}

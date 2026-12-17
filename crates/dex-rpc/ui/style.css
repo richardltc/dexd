@@ -285,3 +285,9 @@ svg.chart { width: 100%; height: auto; display: block; }
 .ch-dot { fill: var(--card); stroke: var(--accent); stroke-width: 2; }
 .alert.update { background: var(--info-bg); border-color: var(--accent); color: var(--text); display: flex; flex-wrap: wrap; gap: .4rem .6rem; align-items: center; }
 .alert.update button { padding: .25rem .9rem; }
+
+/* the rescan box under a coin's "older coins are not counted" warning */
+.rescan { margin: .25rem 0 .75rem; }
+.rescan .row { display: flex; gap: .5rem; align-items: stretch; }
+.rescan input { flex: 1; min-width: 0; }
+.rescan p { margin: .4rem 0 0; font-size: .85rem; }

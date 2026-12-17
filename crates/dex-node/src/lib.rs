@@ -21,6 +21,9 @@ use zeroize::Zeroize;
 
 const BACKUP_CONFIRMED: &str = "wallet.backup_confirmed";
 const RESTORED: &str = "wallet.restored";
+/// `scan.want.<COIN>`: the block height (little-endian u32) the wallet's history is to be read from, as asked for with a
+/// date; the light client starts at the newest checkpoint at or below it. Absent: the newest checkpoint.
+const SCAN_WANT: &str = "scan.want.";
 /// How many addresses past the last one handed out are watched (the BIP44 gap limit).
 const GAP: u32 = 20;
 const CHALLENGE_WORDS: usize = 3;
@@ -47,6 +50,7 @@ pub struct PricesView {
 }
 
 pub mod clock;
+mod history;
 mod live;
 mod pairing;
 pub use pairing::{DeviceInfo, PairOffer, PendingPair};
@@ -199,6 +203,7 @@ impl Node {
                 Some(p) => {
                     let mut cfg = dex_spv::SyncConfig::for_network(self.settings.network);
                     cfg.connect = connect.get(&c).cloned().unwrap_or_default();
+                    cfg.start_height = self.scan_want(c);
                     cfg.cache_path = Some(self.settings.data_dir.join(format!("headers-{}-{}.bin", c.ticker(), self.settings.network.name())));
                     Some(dex_spv::sync::spawn(p, cfg))
                 }
@@ -462,8 +467,21 @@ impl Node {
         })
     }
 
-    pub async fn wallet_restore(self: &Arc<Self>, password: String, mut words: String) -> Result<WalletStatus, DexError> {
+    pub async fn wallet_restore(self: &Arc<Self>, password: String, words: String) -> Result<WalletStatus, DexError> {
+        self.wallet_restore_since(password, words, None).await
+    }
+
+    /// Restores a wallet from its recovery words. `since` (see `history::parse_since`) is when the wallet was first used:
+    /// the chains are read from there, so older coins are counted. Without it the chains are read from the newest
+    /// checkpoint, which is quick, and the wallet says that older coins are not counted.
+    pub async fn wallet_restore_since(self: &Arc<Self>, password: String, mut words: String, since: Option<String>) -> Result<WalletStatus, DexError> {
+        // refuse a date we cannot use before anything is written
+        let since = match since.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(t) => Some(history::parse_since(t, unix_now()).inspect_err(|_| words.zeroize())?),
+            None => None,
+        };
         if self.keystore.exists() {
+            words.zeroize();
             return Err(DexError::new(ErrorCode::WalletExists, "a wallet already exists"));
         }
         let wallet = Wallet::from_words(&words);
@@ -472,6 +490,14 @@ impl Node {
         // The user just typed every word in, so the backup is known to be good.
         self.store.set_flag(BACKUP_CONFIRMED, true)?;
         self.store.set_flag(RESTORED, true)?;
+        if let Some(since) = since {
+            for h in self.chains.get().map(|v| v.as_slice()).unwrap_or_default() {
+                match self.start_from(h, since) {
+                    Ok(msg) => tracing::info!("{msg}"),
+                    Err(e) => tracing::warn!("{}: cannot start from that date: {}", h.params.coin, e.message),
+                }
+            }
+        }
         self.open(wallet, None).await;
         tracing::info!("wallet restored from recovery words");
         self.wallet_status().await
@@ -697,13 +723,30 @@ impl Node {
     /// Reads the chain again from the start for this wallet's addresses (one coin, or all), then looks further into the
     /// addresses for coins. For a restored wallet, or after something looked wrong. The wallet must be unlocked.
     pub async fn wallet_rescan(self: &Arc<Self>, coin: Option<CoinId>) -> Result<String, DexError> {
+        self.wallet_rescan_since(coin, None).await
+    }
+
+    /// Like `wallet_rescan`, and with `since` (`YYYY-MM-DD`, `YYYY-MM` or `all`) it also moves where the chain is read
+    /// from back to the date the wallet was first used, so coins older than the default start are counted.
+    pub async fn wallet_rescan_since(self: &Arc<Self>, coin: Option<CoinId>, since: Option<String>) -> Result<String, DexError> {
+        let since = match since.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(t) => Some(history::parse_since(t, unix_now())?),
+            None => None,
+        };
         let wallet = self.wallet.lock().await.wallet.clone().ok_or_else(locked)?;
+        if since.is_some() && self.swaps_needing_wallet() > 0 {
+            return Err(DexError::new(ErrorCode::SwapsActive, "a swap is still running: change where the chain is read from after it has finished"));
+        }
         let mut n = 0;
+        let mut notes = Vec::new();
         for h in self.chains.get().map(|v| v.as_slice()).unwrap_or_default() {
             if coin.is_none_or(|c| c == h.params.coin) {
                 let scripts: Vec<_> = self.wallet_scripts(&wallet, h).into_iter().map(|(s, _, _)| s).collect();
                 h.watch(&scripts, 0, false);
-                h.rescan();
+                match since {
+                    Some(since) => notes.push(self.start_from(h, since)?),
+                    None => h.rescan(),
+                }
                 n += 1;
             }
         }
@@ -711,7 +754,37 @@ impl Node {
             return Err(DexError::new(ErrorCode::CoinNotSupported, "that coin is not enabled in this dexd"));
         }
         self.start_gap_extension(coin);
-        Ok(format!("Reading the chains again for {n} coin(s). Balances may be incomplete until `coins.status` shows each one as synced."))
+        let mut msg = format!("Reading the chains again for {n} coin(s). Balances may be incomplete until `coins.status` shows each one as synced.");
+        for note in notes {
+            msg.push(' ');
+            msg.push_str(&note);
+        }
+        Ok(msg)
+    }
+
+    /// The block height asked for with a date (see `SCAN_WANT`), if any.
+    fn scan_want(&self, coin: CoinId) -> Option<u32> {
+        let v = self.store.get_meta(&format!("{SCAN_WANT}{}", coin.ticker())).ok()??;
+        v.try_into().ok().map(u32::from_le_bytes)
+    }
+
+    /// Makes one coin's light client read from the checkpoint that covers `since`, remembers it for the next start, and
+    /// returns a sentence telling the user where it starts and roughly how long reading takes.
+    fn start_from(&self, h: &SyncHandle, since: history::Since) -> Result<String, DexError> {
+        let coin = h.params.coin;
+        let st = h.status();
+        // the newest height known; before the first peers have answered it is only the checkpoint, which errs towards an
+        // earlier start (more to read), never a later one
+        let tip = st.tip_height.max(st.peer_height);
+        let want = match since {
+            history::Since::All => 0,
+            history::Since::Date(d) => h.params.height_before_date(tip, unix_now(), d),
+        };
+        self.store.set_meta(&format!("{SCAN_WANT}{}", coin.ticker()), &want.to_le_bytes())?;
+        let from = h.restart_from(Some(want));
+        let blocks = u64::from(tip.saturating_sub(from));
+        let when = if from == 0 { "the first block".to_string() } else { format!("about {}, block {}", history::month_year(h.params.date_of_height(tip, unix_now(), from)), dex_types::thousands(from.into())) };
+        Ok(format!("{coin}: reading from {when}; that is about {} blocks and takes {}.", dex_types::thousands(blocks), history::how_long(blocks, coin)))
     }
 
     fn handle(&self, coin: CoinId) -> Result<&SyncHandle, DexError> {
@@ -788,10 +861,13 @@ impl Node {
                 let unconfirmed: u64 = self.pending_txs(c).iter().flat_map(|t| t.outputs.iter()).filter(|o| h.is_watched(&o.script_pubkey)).map(|o| o.value.0).sum();
                 let floor = h.scan_floor();
                 let scanning = st.scanned_height.is_none_or(|s| s < st.verified_height);
-                let history_complete = floor == 0 || !restored;
+                // a restored wallet is complete once it is read from a date it was asked to cover (or from the first block)
+                let history_complete = floor == 0 || !restored || self.scan_want(c).is_some_and(|w| floor <= w);
                 let mut warnings = Vec::new();
                 if !history_complete {
-                    warnings.push(format!("Your balance only counts coins received since block {floor}, because the wallet was restored without a creation date. Older coins will not appear until you rescan from an earlier date."));
+                    let tip = st.tip_height.max(st.peer_height);
+                    let since = history::month_year(h.params.date_of_height(tip, unix_now(), floor));
+                    warnings.push(format!("Your balance only counts {c} received since about {since} (block {}), because the wallet was restored without saying when it was first used. Coins received earlier do not appear. To count them, rescan from the date you first used this wallet (use the Rescan button on the Wallet page, or wallet.rescan with since=YYYY-MM-DD).", dex_types::thousands(floor.into())));
                 }
                 if scanning {
                     warnings.push("Still reading blocks: the balance may be incomplete.".into());
