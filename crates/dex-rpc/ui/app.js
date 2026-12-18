@@ -1485,9 +1485,15 @@ async function viewMarkets() {
     const m = JSON.parse(localStorage.getItem(MARKET_KEY) || "null");
     if (m && names.includes(m.coin) && pairsFor(m.coin).includes(m.pair)) { sel = { coin: m.coin, pair: m.pair }; chosen = true; }
   } catch {}
-  const choose = (coin, pair) => {
+  // `get` is the coin the person is after ("Get X"): the other coin of the pair is then the one they give.
+  const choose = (coin, pair, get) => {
     chosen = true;
-    sel = { coin, pair: pair && pairsFor(coin).includes(pair) ? pair : pairsFor(coin)[0] };
+    const mine = pairsFor(coin);
+    // with no pair asked for, prefer the one that holds the coin being given (Sell RDD, then LTC: LTC / RDD)
+    const wanted = pair && mine.includes(pair) ? pair : (give && give !== coin && mine.find((p) => p.split("-").includes(give))) || mine[0];
+    sel = { coin, pair: wanted };
+    if (get) { const [a, b] = wanted.split("-"); give = get === a ? b : a; }
+    applyGive();
     try { localStorage.setItem(MARKET_KEY, JSON.stringify(sel)); } catch {}
     typedPrice = false; price.value = ""; suggested = null;
     offerError.replaceChildren();
@@ -1503,6 +1509,14 @@ async function viewMarkets() {
   let least = null; // { pair, base, quote }: the least a trade of each coin may be, in smallest units (0: no limit)
   let typedPrice = false;
   let side = "sell";
+  let give = null; // the coin the person gives: kept when the pair changes, so the side follows it (not the other way round)
+  // Puts the side on whichever side of the pair gives `give` (when the pair has it).
+  function applyGive() {
+    if (!give) return;
+    const [a, b] = sel.pair.split("-");
+    if (give === a) side = "sell";
+    else if (give === b) side = "buy";
+  }
 
   // ---- the make-an-offer panel
   const offerError = h("div");
@@ -1515,14 +1529,23 @@ async function viewMarkets() {
   const minimum = h("input", { id: "of-min", inputmode: "decimal", autocomplete: "off", placeholder: "no minimum" });
   const amountLabel = h("label", { for: "of-amount" });
   const priceLabel = h("label", { for: "of-price" });
-  const sellBtn = h("button", { type: "button", class: "seg sell", onclick: () => { side = "sell"; offerError.replaceChildren(); offerWords(); } });
-  const buyBtn = h("button", { type: "button", class: "seg buy", onclick: () => { side = "buy"; offerError.replaceChildren(); offerWords(); } });
+  const sellBtn = h("button", { type: "button", class: "seg sell", onclick: () => { side = "sell"; give = sel.pair.split("-")[0]; offerError.replaceChildren(); offerWords(); } });
+  const buyBtn = h("button", { type: "button", class: "seg buy", onclick: () => { side = "buy"; give = sel.pair.split("-")[1]; offerError.replaceChildren(); offerWords(); } });
   const publish = h("button", { type: "submit" }, "Publish offer");
-  try { const last = JSON.parse(localStorage.getItem("dexd.lastoffer") || "null"); if (last && (last.side === "sell" || last.side === "buy")) side = last.side; } catch {}
+  try {
+    const last = JSON.parse(localStorage.getItem("dexd.lastoffer") || "null");
+    if (last && (last.side === "sell" || last.side === "buy")) {
+      side = last.side;
+      const lp = typeof last.pair === "string" ? last.pair.split("-") : [];
+      give = lp.length === 2 ? lp[last.side === "sell" ? 0 : 1] : null;
+    }
+  } catch {}
+  applyGive(); // the pair on screen may not be the one the last offer was on
 
-  // Offers do not lock coins, but dexd refuses offers that together give more than the wallet holds: say what is free.
+  // What the person holds of the coin they give (whichever side they are on). Offers do not lock coins, but dexd refuses
+  // offers that together give more than the wallet holds: say what is free.
   function haveNote(a) {
-    if (side !== "sell" || held[a] === undefined) return null;
+    if (held[a] === undefined) return null;
     const total = toScaled(held[a]);
     if (total === null) return null;
     let promised = 0n;
@@ -1537,18 +1560,19 @@ async function viewMarkets() {
       }
     }
     const free = total > promised ? total - promised : 0n;
-    return h("span", { class: "hint" }, promised > 0n ? ` (you have ${groupText(held[a])}; ${groupText(fmtScaled(promised))} already offered, ${groupText(fmtScaled(free))} free)` : ` (you have ${groupText(held[a])})`);
+    return ` You have ${groupText(held[a])} ${a}` + (promised > 0n ? ` (${groupText(fmtScaled(promised))} already offered, ${groupText(fmtScaled(free))} free).` : ".");
   }
   function offerWords() {
     const [a, b] = sel.pair.split("-");
     sellBtn.textContent = `Sell ${a}`;
     buyBtn.textContent = `Buy ${a}`;
-    sideNote.replaceChildren("You give ", h("strong", {}, side === "sell" ? a : b), " and get ", h("strong", {}, side === "sell" ? b : a), ".");
+    const give = side === "sell" ? a : b;
+    sideNote.replaceChildren("You give ", h("strong", {}, give), " and get ", h("strong", {}, side === "sell" ? b : a), ".", haveNote(give));
     sellBtn.setAttribute("aria-pressed", String(side === "sell"));
     buyBtn.setAttribute("aria-pressed", String(side === "buy"));
     sellBtn.classList.toggle("on", side === "sell");
     buyBtn.classList.toggle("on", side === "buy");
-    amountLabel.replaceChildren("Amount (", coinLabel(a), ")", haveNote(a));
+    amountLabel.replaceChildren("Amount (", coinLabel(a), ")");
     priceLabel.replaceChildren("Price (", coinLabel(b), " per ", coinLabel(a), ")");
     const x = toScaled(amount.value), y = toScaled(price.value);
     if (x && y) {
@@ -1862,7 +1886,7 @@ async function viewMarkets() {
             h("td", {}, coinLabel(c)),
             h("td", { class: `num${t > 0n ? "" : " muted"}` }, t > 0n ? `${groupText(fmtUnits(t, c))} ${c}` : "none"),
             showWorth ? h("td", { class: "num muted" }, w ? w.text : "") : null,
-            h("td", { class: "act" }, best.p ? h("button", { type: "button", class: "secondary small", "aria-label": `Get ${c} on ${pairLabel(best.p)}`, onclick: () => { choose(c, best.p); window.scrollTo(0, 0); } }, `Get ${c}`) : null));
+            h("td", { class: "act" }, best.p ? h("button", { type: "button", class: "secondary small", "aria-label": `Get ${c} on ${pairLabel(best.p)}`, onclick: () => { choose(c, best.p, c); window.scrollTo(0, 0); } }, `Get ${c}`) : null));
         }))));
   }
   function drawAll() { drawPicker(); drawHead(); drawChart(); drawBook(); drawCoins(); drawOverview(); offerWords(); }
@@ -1958,7 +1982,8 @@ async function viewHome() {
     if (!pair) { location.hash = "#/markets"; return; }
     try {
       localStorage.setItem(MARKET_KEY, JSON.stringify({ coin: c, pair }));
-      if (give) localStorage.setItem("dexd.lastoffer", JSON.stringify({ pair, side: pair.split("-")[0] === c ? "sell" : "buy" }));
+      // Sell c gives c; Buy c gives the other coin of the pair
+      localStorage.setItem("dexd.lastoffer", JSON.stringify({ pair, side: (pair.split("-")[0] === c) === !!give ? "sell" : "buy" }));
     } catch {}
     location.hash = "#/markets";
   }
