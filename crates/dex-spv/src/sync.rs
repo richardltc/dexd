@@ -7,7 +7,8 @@
 //! * Proof-of-stake coins (RDD, DIVI) cannot verify stake. A block counts as **verified** only when at least
 //!   `quorum` peers in distinct network groups have delivered a chain that contains it. If a peer shows a
 //!   different chain at least as long as ours that forks deeper than the confirmation depth, swaps on the coin are
-//!   paused until it resolves.
+//!   paused until it resolves. Length means nothing without proof of work, so the best chain is the branch the most
+//!   network groups serve, and a peer that serves a deep fork no one else backs, while our chain has a quorum, is dropped.
 
 use crate::backend::{ChainEvent, ChainUtxo};
 use crate::chain::HeaderChain;
@@ -505,8 +506,12 @@ impl Shared {
 
     /// Recomputes the status from the chain and the peers. Returns the old and new status for logging.
     fn refresh(&self) -> (SyncStatus, SyncStatus) {
-        let chain = lock(&self.chain);
+        let mut chain = lock(&self.chain);
         let peers = lock(&self.peers);
+        // peers come and go: the branch most of them serve may have changed
+        let old_tip = chain.tip_hash();
+        self.follow_support(&mut chain, &peers);
+        self.announce(&chain, &old_tip);
         let tip = chain.tip_height();
         let base = chain.base_height();
         let mut warnings = Vec::new();
@@ -575,6 +580,62 @@ impl Shared {
         let mut st = lock(&self.status);
         let old = std::mem::replace(&mut *st, new.clone());
         (old, new)
+    }
+
+    /// Proof-of-stake chains: points the best chain at the branch most network groups serve (see
+    /// `HeaderChain::select_by_support`). Proof-of-work chains keep the most work.
+    fn follow_support(&self, chain: &mut HeaderChain, peers: &HashMap<SocketAddr, PeerView>) {
+        if self.params.pow.is_none() {
+            chain.select_by_support(&served(peers));
+        }
+    }
+
+    /// Reports how the best tip moved since `old_tip` (new tip, reorg) and returns it.
+    fn announce(&self, chain: &HeaderChain, old_tip: &Hash32) -> (bool, Option<crate::chain::Reorg>) {
+        let (new_tip, reorg) = chain.changes_since(old_tip);
+        if new_tip {
+            let _ = self.events.send(ChainEvent::NewTip { height: chain.tip_height(), hash: chain.tip_hash() });
+        }
+        if let Some(r) = &reorg {
+            let _ = self.events.send(ChainEvent::Reorg { fork_height: r.fork_height, old_tip: r.old_tip, new_tip: r.new_tip });
+            tracing::warn!("{}: chain reorganised: blocks above {} replaced, tip now {}", self.params.coin.ticker(), r.fork_height, chain.tip_height());
+        }
+        (new_tip, reorg)
+    }
+
+    /// Adds a batch of headers from the peer at `addr` and records it as what that peer serves, then (proof of stake)
+    /// lets the peers' agreement pick the best chain, all under one lock: the scan never sees a branch only length chose.
+    /// An error means the peer is dropped: its headers were invalid, or it serves a fork deeper than the confirmation
+    /// depth that no other group backs while our chain has a quorum.
+    fn take_headers(&self, addr: SocketAddr, batch: &[crate::BlockHeader]) -> Result<(), SpvError> {
+        let mut chain = lock(&self.chain);
+        let old_tip = chain.tip_hash();
+        let added = chain.add_headers(batch, self.now());
+        let mut peers = lock(&self.peers);
+        if added.is_ok()
+            && let (Some(last), Some(v)) = (batch.last(), peers.get_mut(&addr))
+        {
+            v.served_tip = Some(last.hash());
+        }
+        self.follow_support(&mut chain, &peers);
+        self.announce(&chain, &old_tip);
+        let added = added?;
+        if let Some(v) = peers.get_mut(&addr)
+            && added.added > 0
+        {
+            v.height = v.height.max(chain.tip_height());
+        }
+        if self.params.pow.is_none()
+            && let Some(st) = peers.get(&addr).and_then(|v| v.served_tip)
+        {
+            let tip = chain.tip_hash();
+            let deep = chain.support_height(&st).is_some_and(|sup| sup + self.params.min_confirmations < chain.tip_height());
+            let all = served(&peers);
+            if deep && !chain.same_line(&st, &tip) && chain.groups_agreeing(&all, &st) < 2 && chain.groups_agreeing(&all, &tip) >= self.cfg.quorum {
+                return Err(SpvError::Invalid("the peer serves a deep fork that no other peer backs".into()));
+            }
+        }
+        Ok(())
     }
 
     fn log_changes(&self, old: &SyncStatus, new: &SyncStatus) {
@@ -911,29 +972,15 @@ async fn follow_peer(s: &Shared, addr: SocketAddr, group: u64) -> Result<(), Spv
             tokio::time::sleep(POLL).await;
             continue;
         }
-        let last = batch.last().expect("not empty").hash();
-        let (update, tip) = {
-            let mut chain = lock(&s.chain);
-            let update = chain.add_headers(&batch, s.now())?;
-            (update, chain.tip_height())
-        };
-        if update.new_tip {
-            let hash = lock(&s.chain).tip_hash();
-            let _ = s.events.send(ChainEvent::NewTip { height: tip, hash });
-        }
-        if let Some(r) = &update.reorg {
-            let _ = s.events.send(ChainEvent::Reorg { fork_height: r.fork_height, old_tip: r.old_tip, new_tip: r.new_tip });
-            tracing::warn!("{}: chain reorganised: blocks above {} replaced, tip now {tip}", s.params.coin.ticker(), r.fork_height);
-        }
-        if let Some(v) = lock(&s.peers).get_mut(&addr) {
-            v.served_tip = Some(last);
-            if update.added > 0 {
-                v.height = v.height.max(tip);
-            }
-        }
+        s.take_headers(addr, &batch)?;
         let (old, new) = s.refresh();
         s.log_changes(&old, &new);
     }
+}
+
+/// Each peer's network group and the newest block it has delivered.
+fn served(peers: &HashMap<SocketAddr, PeerView>) -> Vec<(u64, Hash32)> {
+    peers.values().filter_map(|v| v.served_tip.map(|t| (v.group, t))).collect()
 }
 
 /// Peer addresses to try, from the coin's DNS seeds (IP addresses are accepted as they are), in random order.
@@ -1114,6 +1161,91 @@ mod tests {
         lock(&s.chain).add_headers(&shallow, 2_000_000_000).unwrap();
         peer(&s, 9, 9, Some(shallow.last().unwrap().hash()));
         assert!(!s.refresh().1.swaps_paused);
+    }
+
+    fn addr(n: u8) -> SocketAddr {
+        format!("10.0.0.{n}:1").parse().unwrap()
+    }
+
+    /// `len` headers after `prev`, with distinct contents (`salt`) and rising times.
+    fn branch(prev: Hash32, len: u32, salt: u32) -> Vec<BlockHeader> {
+        let mut prev = prev;
+        (0..len).map(|i| { let x = hdr(&prev, salt + i); prev = x.hash(); x }).collect()
+    }
+
+    fn reorgs(rx: &mut tokio::sync::broadcast::Receiver<ChainEvent>) -> usize {
+        std::iter::from_fn(|| rx.try_recv().ok()).filter(|e| matches!(e, ChainEvent::Reorg { .. })).count()
+    }
+
+    #[test]
+    fn one_peer_with_a_longer_invented_chain_cannot_take_over() {
+        let (s, hs) = shared_with_chain(50); // heights 101..=150, served by three groups
+        let h = |height: u32| hs[(height - 101) as usize].hash();
+        for g in 1..=3u8 {
+            peer(&s, g, g as u64, Some(h(150)));
+        }
+        assert_eq!(s.refresh().1.verified_height, 150);
+        let saved = lock(&s.chain).best_headers();
+        let mut rx = s.events.subscribe();
+        // without proof of work, headers cost nothing: 2,000 of them forking right at the checkpoint
+        peer(&s, 9, 9, None);
+        let fake = branch([9; 32], 2_000, 100_000);
+        let r = s.take_headers(addr(9), &fake);
+        assert!(r.is_err(), "the peer is dropped: its deep fork has no backing while ours has a quorum");
+        let chain = lock(&s.chain);
+        assert_eq!((chain.tip_height(), chain.tip_hash()), (150, h(150)), "the real chain stays best");
+        assert_eq!(chain.best_headers(), saved, "nothing the scan read is undone, and the header cache saves the real chain");
+        drop(chain);
+        assert_eq!(reorgs(&mut rx), 0);
+        lock(&s.peers).remove(&addr(9));
+        let st = s.refresh().1;
+        assert_eq!((st.verified_height, st.swaps_paused), (150, false), "{st:?}");
+    }
+
+    #[test]
+    fn invented_blocks_on_top_of_the_real_tip_give_way_to_the_real_next_block() {
+        let (s, hs) = shared_with_chain(50);
+        let h = |height: u32| hs[(height - 101) as usize].hash();
+        for g in 1..=3u8 {
+            peer(&s, g, g as u64, Some(h(150)));
+        }
+        peer(&s, 9, 9, None);
+        s.take_headers(addr(9), &branch(h(150), 100, 100_000)).unwrap();
+        assert_eq!(lock(&s.chain).tip_height(), 250, "extending the agreed tip is not a disagreement (and is not verified)");
+        assert_eq!(s.refresh().1.verified_height, 150);
+        // the real block 151 arrives from the three honest groups
+        let real = branch(h(150), 1, 5_000);
+        for g in 1..=3u8 {
+            s.take_headers(addr(g), &real).unwrap();
+        }
+        let chain = lock(&s.chain);
+        assert_eq!((chain.tip_height(), chain.tip_hash()), (151, real[0].hash()), "the branch three groups serve wins over the longer one");
+        drop(chain);
+        assert_eq!(s.refresh().1.verified_height, 151);
+    }
+
+    #[test]
+    fn a_deep_reorg_is_followed_once_most_groups_serve_it() {
+        let (s, hs) = shared_with_chain(50);
+        let h = |height: u32| hs[(height - 101) as usize].hash();
+        peer(&s, 1, 1, Some(h(150)));
+        peer(&s, 2, 2, Some(h(150)));
+        let mut rx = s.events.subscribe();
+        // a longer chain forking 40 blocks back, first from one group only
+        let rival = branch(h(110), 60, 100_000);
+        let rival_tip = rival.last().unwrap().hash();
+        peer(&s, 3, 3, None);
+        s.take_headers(addr(3), &rival).expect("our chain has no quorum yet: the peer is kept");
+        assert_eq!(lock(&s.chain).tip_hash(), h(150), "one group against two: we stay");
+        peer(&s, 4, 4, Some(rival_tip));
+        s.refresh();
+        assert_eq!(lock(&s.chain).tip_hash(), h(150), "two against two: we stay on our branch");
+        assert_eq!(reorgs(&mut rx), 0);
+        peer(&s, 5, 5, Some(rival_tip));
+        let st = s.refresh().1;
+        assert_eq!(lock(&s.chain).tip_hash(), rival_tip, "three groups against two: the rival is now the chain");
+        assert_eq!(reorgs(&mut rx), 1);
+        assert_eq!(st.verified_height, 170, "{st:?}");
     }
 
     #[test]

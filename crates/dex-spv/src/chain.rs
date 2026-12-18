@@ -5,8 +5,10 @@
 //!   more than 2 hours ahead of our clock.
 //! * Proof-of-work coins (LTC): the scrypt hash meets the claimed target, the target obeys the retarget rule,
 //!   and the best chain is the one with the most work.
-//! * Proof-of-stake coins (RDD, DIVI): stake cannot be checked without the UTXO set, so the best chain is the
-//!   longest one that links back to the checkpoint. The peer-agreement rules sit above this type.
+//! * Proof-of-stake coins (RDD, DIVI): stake cannot be checked without the UTXO set, so length means nothing (one
+//!   peer can invent a longer branch in moments). `add_headers` still picks the longest, but the sync then points the
+//!   best chain at the branch most peer groups serve (`select_by_support`), under the same lock, so the longest-branch
+//!   choice is never seen. The peer-agreement rules for "verified" sit above this type.
 //!
 //! The first window after a checkpoint lacks the older headers a retarget needs: there the claimed bits are
 //! accepted (still bounded by the proof-of-work limit and the work check) and the checkpoint vouches for them.
@@ -262,19 +264,67 @@ impl HeaderChain {
                 self.set_best(hash);
             }
         }
-        let new_tip = self.tip_hash();
-        if new_tip != old_tip {
-            update.new_tip = true;
-            if !self.on_best_chain(&old_tip) {
-                // the old tip is no longer on the best chain: find where the branches split
-                let fork_height = self.fork_height(&old_tip);
-                update.reorg = Some(Reorg { fork_height, old_tip, new_tip });
-            }
-        }
+        (update.new_tip, update.reorg) = self.changes_since(&old_tip);
         match failure {
             Some(e) => Err(e),
             None => Ok(update),
         }
+    }
+
+    /// How the best tip moved since it was `old_tip`: whether it changed at all, and the reorg if the old tip left the
+    /// best chain.
+    pub fn changes_since(&self, old_tip: &Hash32) -> (bool, Option<Reorg>) {
+        let new_tip = self.tip_hash();
+        if new_tip == *old_tip {
+            return (false, None);
+        }
+        // the old tip is no longer on the best chain: find where the branches split
+        let reorg = (self.contains(old_tip) && !self.on_best_chain(old_tip)).then(|| Reorg { fork_height: self.fork_height(old_tip), old_tip: *old_tip, new_tip });
+        (true, reorg)
+    }
+
+    /// The block `steps` blocks before `hash` (`None` if we do not have it).
+    fn ancestor_hash(&self, hash: &Hash32, steps: u32) -> Option<Hash32> {
+        let mut cur = *hash;
+        for _ in 0..steps {
+            cur = self.nodes.get(&cur)?.prev;
+        }
+        self.nodes.contains_key(&cur).then_some(cur)
+    }
+
+    /// Are `a` and `b` on one line, one an ancestor of the other (or the same block)? False if either is unknown.
+    pub fn same_line(&self, a: &Hash32, b: &Hash32) -> bool {
+        let (Some(ha), Some(hb)) = (self.height_of(a), self.height_of(b)) else { return false };
+        if ha >= hb { self.ancestor_hash(a, ha - hb) == Some(*b) } else { self.ancestor_hash(b, hb - ha) == Some(*a) }
+    }
+
+    /// How many distinct network groups agree with the branch ending at `hash`: `served` holds each peer's group and the
+    /// newest block it delivered, and a group agrees when one of its blocks is on the same line as `hash`.
+    pub fn groups_agreeing(&self, served: &[(u64, Hash32)], hash: &Hash32) -> usize {
+        let mut groups: Vec<u64> = served.iter().filter(|(_, s)| self.same_line(s, hash)).map(|(g, _)| *g).collect();
+        groups.sort_unstable();
+        groups.dedup();
+        groups.len()
+    }
+
+    /// Proof-of-stake chains: makes the best chain the branch the most network groups agree with (see
+    /// `groups_agreeing`), not the longest, so one peer that invents a longer branch cannot take over. Ties go to a branch
+    /// on the line of our tip, then to the higher block. The tip never moves back along its own line (a group still a block
+    /// behind does not undo the newest block). Returns whether the best tip changed.
+    pub fn select_by_support(&mut self, served: &[(u64, Hash32)]) -> bool {
+        let tip = self.tip_hash();
+        let mut tips: Vec<Hash32> = served.iter().map(|(_, h)| *h).filter(|h| self.nodes.contains_key(h)).collect();
+        tips.sort_unstable();
+        tips.dedup();
+        let Some(chosen) = tips.into_iter().map(|t| (self.groups_agreeing(served, &t), self.same_line(&t, &tip), self.nodes[&t].height, t)).max_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)).then(b.3.cmp(&a.3))).map(|c| c.3) else {
+            return false;
+        };
+        let behind_on_our_line = self.height_of(&chosen) <= Some(self.tip_height()) && self.same_line(&chosen, &tip);
+        if chosen == tip || behind_on_our_line {
+            return false;
+        }
+        self.set_best(chosen);
+        true
     }
 
     /// How much of the best chain the branch ending at `hash` supports: its own height if it is on the best chain,
