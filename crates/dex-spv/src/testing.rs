@@ -157,6 +157,12 @@ impl MockBackend {
         self.st().peers = n;
     }
 
+    /// Puts a transaction at the front of the mempool without any checks, as a peer announcing a conflicting copy
+    /// could (`spend_of` then finds it first).
+    pub fn put_first_in_mempool(&self, tx: Tx) {
+        self.st().mempool.insert(0, tx);
+    }
+
     pub fn mempool(&self) -> Vec<Txid> {
         self.st().mempool.iter().map(|t| t.txid(self.params)).collect()
     }
@@ -228,6 +234,10 @@ impl ChainBackend for MockBackend {
             }
         }
         Ok(s.mempool.iter().find(|t| t.inputs.iter().any(|i| i.prev == *outpoint)).map(|t| SeenTx { tx: t.clone(), height: None, confirmations: 0 }))
+    }
+
+    async fn mempool_spends_of(&self, outpoint: &OutPoint) -> Result<Vec<Tx>, SpvError> {
+        Ok(self.st().mempool.iter().filter(|t| t.inputs.iter().any(|i| i.prev == *outpoint)).cloned().collect())
     }
 
     async fn broadcast(&self, tx: &Tx) -> Result<Txid, SpvError> {

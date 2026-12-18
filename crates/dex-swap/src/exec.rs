@@ -391,7 +391,12 @@ impl Swap {
         if let Some(f) = known {
             let op = OutPoint { txid: Txid(f.txid), vout: f.vout };
             if let Some(seen) = be.spend_of(&op).await.map_err(chain_err)? {
-                let secret = extract_secret(p, &seen.tx, &op, &h);
+                let mut secret = extract_secret(p, &seen.tx, &op, &h);
+                // Unconfirmed spends are not checked by anyone: a peer can announce junk spending the same output. If
+                // the one we were shown reveals nothing, look at the others for the real claim.
+                if secret.is_none() && seen.height.is_none() {
+                    secret = be.mempool_spends_of(&op).await.map_err(chain_err)?.iter().find_map(|tx| extract_secret(p, tx, &op, &h));
+                }
                 // An unconfirmed spend can still be replaced or dropped. Only one kind is acted on at once: a claim of B
                 // that shows the secret (the taker can then claim A without waiting for a block). Everything else
                 // waits until it is mined.

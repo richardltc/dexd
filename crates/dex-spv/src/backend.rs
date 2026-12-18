@@ -75,6 +75,11 @@ pub trait ChainBackend: Send + Sync {
     async fn utxos(&self, scripts: &[ScriptBuf]) -> Result<Vec<ChainUtxo>, SpvError>;
     /// The confirmed or mempool transaction spending `outpoint`, if seen (used to read a swap secret).
     async fn spend_of(&self, outpoint: &OutPoint) -> Result<Option<SeenTx>, SpvError>;
+    /// Every unconfirmed transaction seen spending `outpoint`. Nobody checks them, so there may be several (a peer can
+    /// announce junk that spends the same output); a swap uses the one that reveals the right secret.
+    async fn mempool_spends_of(&self, _outpoint: &OutPoint) -> Result<Vec<Tx>, SpvError> {
+        Ok(Vec::new())
+    }
     /// Relay to several peers; returns once at least two have asked for it.
     async fn broadcast(&self, tx: &Tx) -> Result<Txid, SpvError>;
     fn subscribe(&self) -> broadcast::Receiver<ChainEvent>;
@@ -122,6 +127,10 @@ impl ChainBackend for SpvBackend {
         }
         // not mined yet: a spend announced to us (never final)
         Ok(self.handle.mempool_spend_of(outpoint).map(|tx| SeenTx { tx, height: None, confirmations: 0 }))
+    }
+
+    async fn mempool_spends_of(&self, outpoint: &OutPoint) -> Result<Vec<Tx>, SpvError> {
+        Ok(self.handle.mempool_spends_of(outpoint))
     }
 
     async fn broadcast(&self, tx: &Tx) -> Result<Txid, SpvError> {

@@ -28,6 +28,9 @@ const REQUEST_WAIT: Duration = Duration::from_secs(20);
 const SCAN_PEERS: usize = 4;
 const SCAN_CHUNK: usize = 8;
 const POLL: Duration = Duration::from_secs(15);
+/// Peers watched for unconfirmed spends at the same time, each in a different network group, so one that relays nothing
+/// (or only junk) cannot blind us.
+const MEMPOOL_PEERS: usize = 2;
 /// The most a broadcast waits for any one peer (connecting, greeting, sending and the pong after it).
 const BROADCAST_WAIT: Duration = if cfg!(test) { Duration::from_secs(2) } else { Duration::from_secs(30) };
 
@@ -262,6 +265,11 @@ impl SyncHandle {
         lock(&self.shared.mempool).spend_of(outpoint).cloned()
     }
 
+    /// Every unconfirmed transaction seen spending a watched output (more than one when peers announced different ones).
+    pub fn mempool_spends_of(&self, outpoint: &dex_chain::OutPoint) -> Vec<dex_chain::Tx> {
+        lock(&self.shared.mempool).spends_of(outpoint).into_iter().cloned().collect()
+    }
+
     /// The confirmed transaction that spent a watched output, with its height.
     pub fn spend_of(&self, outpoint: &dex_chain::OutPoint) -> Option<(dex_chain::Tx, u32)> {
         lock(&self.shared.scan).spend_of(outpoint).cloned()
@@ -407,39 +415,55 @@ pub fn spawn(params: &'static ChainParams, cfg: SyncConfig) -> SyncHandle {
 /// Watches the transactions peers announce for spends of outputs we watch (swap contracts above all), on a connection of
 /// its own that asks the peer to relay. Best effort: if no peer relays, spends are still found when they are mined.
 async fn mempool_task(s: Arc<Shared>) {
+    let in_use: Arc<Mutex<HashSet<u64>>> = Arc::default();
+    let mut set = tokio::task::JoinSet::new();
+    for slot in 0..MEMPOOL_PEERS {
+        set.spawn(mempool_worker(s.clone(), in_use.clone(), slot));
+    }
+    while set.join_next().await.is_some() {}
+}
+
+/// One mempool connection at a time, to a peer in a network group no other worker is using.
+async fn mempool_worker(s: Arc<Shared>, in_use: Arc<Mutex<HashSet<u64>>>, slot: usize) {
     let coin = s.params.coin.ticker();
-    let mut next = 0usize;
+    let mut next = slot;
     loop {
         if lock(&s.scan).is_idle() {
             tokio::time::sleep(Duration::from_secs(5)).await;
             continue;
         }
-        let addrs: Vec<SocketAddr> = {
-            let mut v: Vec<SocketAddr> = lock(&s.peers).keys().copied().collect();
-            v.sort();
-            v
+        let pick = {
+            let peers = lock(&s.peers);
+            let mut used = lock(&in_use);
+            let mut free: Vec<(SocketAddr, u64)> = peers.iter().map(|(a, v)| (*a, v.group)).filter(|(_, g)| !used.contains(g)).collect();
+            free.sort();
+            let pick = (!free.is_empty()).then(|| free[next % free.len()]);
+            if let Some((_, g)) = pick {
+                used.insert(g);
+            }
+            pick
         };
-        if addrs.is_empty() {
+        let Some((addr, group)) = pick else {
             tokio::time::sleep(Duration::from_secs(2)).await;
             continue;
-        }
-        let addr = addrs[next % addrs.len()];
+        };
         next += 1;
         match Peer::connect_with(addr, s.params, Duration::from_secs(600), true).await {
             Ok(mut peer) => {
                 tracing::debug!("{coin}: watching the mempool through {addr}");
-                if let Err(e) = mempool_session(&s, &mut peer).await {
+                if let Err(e) = mempool_session(&s, &mut peer, group).await {
                     tracing::debug!("{coin}: mempool watch on {addr} ended: {e}");
                 }
             }
             Err(e) => tracing::debug!("{coin}: mempool watch cannot connect to {addr}: {e}"),
         }
+        lock(&in_use).remove(&group);
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
 }
 
 /// Reads announcements from one peer until the connection fails.
-async fn mempool_session(s: &Arc<Shared>, peer: &mut Peer) -> Result<(), SpvError> {
+async fn mempool_session(s: &Arc<Shared>, peer: &mut Peer, group: u64) -> Result<(), SpvError> {
     use crate::wire::{MSG_TX, parse_inv};
     let mut seen: HashSet<Hash32> = HashSet::new();
     let mut order: std::collections::VecDeque<Hash32> = std::collections::VecDeque::new();
@@ -479,7 +503,7 @@ async fn mempool_session(s: &Arc<Shared>, peer: &mut Peer) -> Result<(), SpvErro
                 let Ok(tx) = dex_chain::Tx::deserialize(&m.payload, s.params) else { continue };
                 let txid = tx.txid(s.params);
                 let scan = lock(&s.scan);
-                let kept = lock(&s.mempool).consider(&tx, txid, |script| scan.is_watched(script), |op| scan.utxos.get(op).is_some_and(|u| u.spent.is_none()), u64::from(s.now()));
+                let kept = lock(&s.mempool).consider(&tx, txid, group, |script| scan.is_watched(script), |op| scan.utxos.get(op).is_some_and(|u| u.spent.is_none()), u64::from(s.now()));
                 if kept {
                     tracing::debug!("{}: unconfirmed spend of a watched output: {txid}", s.params.coin.ticker());
                 }

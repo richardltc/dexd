@@ -456,6 +456,41 @@ async fn swap_records_saved_before_payout_addresses_still_load() {
     let _ = std::fs::remove_dir_all(&w.dir);
 }
 
+#[tokio::test]
+async fn junk_ahead_of_the_makers_claim_does_not_hide_the_secret() {
+    let w = world("mempool-junk");
+    let n = (w.a.params().min_confirmations, w.b.params().min_confirmations);
+    let mut taker = Swap::propose(w.taker.clone(), new_swap_id().unwrap(), [5; 32], CoinId::Ltc, CoinId::Rdd, AMOUNT_A, AMOUNT_B).await.unwrap();
+    let SwapMessage::Propose(p) = drain(&w.maker_inbox)[0].clone() else { panic!("expected a proposal") };
+    let mut maker = Swap::accept(w.maker.clone(), p, n.0, n.1).await.unwrap();
+    for _ in 0..2000 {
+        for m in drain(&w.maker_inbox) {
+            maker.on_message(m).await.unwrap();
+        }
+        for m in drain(&w.taker_inbox) {
+            taker.on_message(m).await.unwrap();
+        }
+        maker.tick().await.unwrap();
+        // the maker's claim of B has just gone out, unmined
+        if let Some(f) = maker.rec.fund_b.clone() {
+            let op = OutPoint { txid: Txid(f.txid), vout: f.vout };
+            if w.b.spend_of(&op).await.unwrap().is_some_and(|s| s.height.is_none()) {
+                // a peer announces a conflicting copy with no secret in it, and it is the one found first
+                let junk = Tx { version: 1, time: None, inputs: vec![TxIn { prev: op, script_sig: bitcoin::script::Builder::new().push_slice([0u8; 32]).into_script(), sequence: 0, witness: vec![] }], outputs: vec![TxOut { value: Amount(1_000), script_pubkey: p2pkh_script(&[66; 20]) }], lock_time: 0 };
+                w.b.put_first_in_mempool(junk);
+                assert!(w.b.spend_of(&op).await.unwrap().unwrap().tx.inputs[0].script_sig.len() < 40, "the junk is what is found first");
+                taker.tick().await.unwrap();
+                assert!(matches!(taker.rec.state.phase, Phase::ClaimingA { .. }), "the taker learned the secret from the real claim, before any block: {:?}", taker.rec.state.phase);
+                let _ = std::fs::remove_dir_all(&w.dir);
+                return;
+            }
+        }
+        taker.tick().await.unwrap();
+        w.pass(300);
+    }
+    panic!("the maker never claimed");
+}
+
 fn hex_to_bytes(s: &str) -> Vec<u8> {
     (0..s.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap()).collect()
 }
