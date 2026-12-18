@@ -516,6 +516,8 @@ struct State {
     backoff: HashMap<PeerId, (u32, Instant)>,
     /// Peers we have asked for addresses on this connection.
     pex_asked: HashSet<PeerId>,
+    /// The program each connected peer says it is (`dexd/0.1.27`), for the log.
+    versions: HashMap<PeerId, String>,
     dirty: bool,
     finding: HashMap<kad::QueryId, (HashSet<PeerId>, Reply<Vec<PeerId>>)>,
     nat: autonat::NatStatus,
@@ -840,6 +842,7 @@ async fn run(mut swarm: Swarm<Behaviour>, mut cmd: mpsc::Receiver<Cmd>, out: Out
         disc,
         backoff: HashMap::new(),
         pex_asked: HashSet::new(),
+        versions: HashMap::new(),
         dirty: true,
         finding: HashMap::new(),
         nat: autonat::NatStatus::Unknown,
@@ -1234,7 +1237,8 @@ fn on_event(swarm: &mut Swarm<Behaviour>, st: &mut State, out: &Out, id_proto: &
                 cause.map_or("closed by us".to_string(), |c| c.to_string())
             );
             if num_established == 0 && st.peers.remove(&peer_id).is_some() {
-                tracing::info!("p2p: disconnected from {peer_id} ({how})");
+                let version = st.versions.remove(&peer_id).map_or(String::new(), |v| format!(" [{v}]"));
+                tracing::info!("p2p: disconnected from {peer_id}{version} ({how})");
                 st.pex_asked.remove(&peer_id);
                 st.relay_capable.remove(&peer_id);
                 st.relayed.remove(&peer_id);
@@ -1281,6 +1285,11 @@ fn on_event(swarm: &mut Swarm<Behaviour>, st: &mut State, out: &Out, id_proto: &
                 tracing::warn!("p2p: {peer_id} is on another network ({}); disconnecting", info.protocol_version);
                 let _ = swarm.disconnect_peer_id(peer_id);
             } else {
+                // the version is only known now, not when the connection opened; say it once per connection
+                if st.versions.get(&peer_id) != Some(&info.agent_version) {
+                    tracing::info!("p2p: {peer_id} is {}", info.agent_version);
+                    st.versions.insert(peer_id, info.agent_version.clone());
+                }
                 if info.protocols.contains(&relay::HOP_PROTOCOL_NAME) {
                     st.relay_capable.insert(peer_id);
                     try_reserve(swarm, st);
