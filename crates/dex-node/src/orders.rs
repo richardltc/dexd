@@ -152,6 +152,17 @@ pub struct BookView {
     /// (`least_quote_units`); an offer must meet both, at its price.
     pub least_base_units: u64,
     pub least_quote_units: u64,
+    /// How many live offers sell and buy the first coin, yours included. Not limited by `depth`.
+    pub ask_count: usize,
+    pub bid_count: usize,
+    /// What other people (never you) offer in all their live offers on this pair, in smallest units, not limited by
+    /// `depth`: the first coin on selling offers (what you could buy), and the second coin on buying offers (what you
+    /// could receive for selling the first coin, rounded down as a swap would be).
+    pub offered_base_units: u64,
+    pub offered_quote_units: u64,
+    /// The same two amounts for your own live offers on this pair, so `offered_* + yours_*` is everything on offer.
+    pub yours_base_units: u64,
+    pub yours_quote_units: u64,
 }
 
 /// A starting price from the best other-people's selling and buying prices (both times 10^8): halfway between them when
@@ -774,7 +785,27 @@ impl Node {
         };
         let least = |c: CoinId| if self.settings.network == dex_types::Network::Regtest { 0 } else { dex_chain::params(c, self.settings.network).map_or(0, |p| p.minimum_trade().0) };
         let (least_base_units, least_quote_units) = parse_pair(&pair).map_or((0, 0), |(b, q)| (least(b), least(q)));
-        Ok(BookView { pair, asks, bids, suggested_price, suggested_basis, suggested_source, least_base_units, least_quote_units })
+        let now = unix_now();
+        let alive: Vec<&SignedOrder> = all.iter().filter(|o| o.body.expires_at > now).collect();
+        let ask_count = alive.iter().filter(|o| o.body.side == Side::Sell).count();
+        let bid_count = alive.len() - ask_count;
+        let offered_base_units = alive.iter().copied().filter(theirs).filter(|o| o.body.side == Side::Sell).fold(0u64, |t, o| t.saturating_add(o.body.base_amount));
+        let offered_quote_units = alive
+            .iter()
+            .copied()
+            .filter(theirs)
+            .filter(|o| o.body.side == Side::Buy)
+            .filter_map(|o| price_of(o)?.quote_for_base(Amount(o.body.base_amount), Rounding::Down))
+            .fold(0u64, |t, a| t.saturating_add(a.0));
+        let mine = |o: &&&SignedOrder| !theirs(&&**o);
+        let yours_base_units = alive.iter().filter(mine).filter(|o| o.body.side == Side::Sell).fold(0u64, |t, o| t.saturating_add(o.body.base_amount));
+        let yours_quote_units = alive
+            .iter()
+            .filter(mine)
+            .filter(|o| o.body.side == Side::Buy)
+            .filter_map(|o| price_of(o)?.quote_for_base(Amount(o.body.base_amount), Rounding::Down))
+            .fold(0u64, |t, a| t.saturating_add(a.0));
+        Ok(BookView { pair, asks, bids, suggested_price, suggested_basis, suggested_source, least_base_units, least_quote_units, ask_count, bid_count, offered_base_units, offered_quote_units, yours_base_units, yours_quote_units })
     }
 
     pub fn orders_list(&self) -> Vec<OrderInfo> {
@@ -1174,6 +1205,25 @@ mod tests {
         // an old snapshot is not used
         node.prices.lock().unwrap().as_mut().unwrap().fetched_at = unix_now() - 3600;
         assert!(node.book_get("LTC-RDD".into(), None).unwrap().suggested_price.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_book_totals_what_other_people_offer_past_the_rows_it_lists() {
+        let ((other, _d1), (node, _d2)) = (node(), node());
+        let now = unix_now();
+        // 25 selling offers of 1 LTC from somebody else: more than the 20 rows a book lists
+        for n in 0..25 {
+            lock(&node.orders.book).insert(order(&other, 100_000_000, n, 3600), now).unwrap();
+        }
+        // one buying offer of 2 LTC at 5 RDD each (10 RDD offered), and an offer of your own, which is not counted
+        let body = OrderBody { maker: vec![], pair: "LTC-RDD".into(), side: Side::Buy, base_amount: 200_000_000, min_base_amount: 1, price_num: 5, price_den: 1, created_at: now, expires_at: now + 3600, nonce: 99 };
+        lock(&node.orders.book).insert(SignedOrder::sign(other.p2p().unwrap().identity(), body).unwrap(), now).unwrap();
+        lock(&node.orders.book).insert(order(&node, 700_000_000, 100, 3600), now).unwrap();
+        let v = node.book_get("LTC-RDD".into(), None).unwrap();
+        assert_eq!((v.asks.len(), v.ask_count, v.bid_count), (20, 26, 1), "the counts are not cut at the listed rows, and include yours");
+        assert_eq!(v.offered_base_units, 2_500_000_000, "25 LTC from the other person, not your 7");
+        assert_eq!(v.offered_quote_units, 1_000_000_000, "10 RDD for selling 2 LTC");
+        assert_eq!((v.yours_base_units, v.yours_quote_units), (700_000_000, 0), "your 7 LTC is counted on its own, so the two add up to everything on offer");
     }
 
     fn mainnet_node() -> (Arc<Node>, tempfile::TempDir) {

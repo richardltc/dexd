@@ -222,6 +222,10 @@ output.total { display: block; padding: .55rem .7rem; border: 1px solid var(--li
 .mk-row { display: flex; gap: .6rem; flex-wrap: wrap; margin: 0 0 .6rem; }
 .mk-btn { display: inline-flex; align-items: center; gap: .45rem; background: var(--card); color: var(--text); border: 1px solid var(--line); padding: .5rem 1.1rem; border-radius: 12px; font-weight: 700; box-shadow: 0 1px 2px rgb(0 0 0 / .06); }
 .mk-row.small .mk-btn { padding: .35rem .85rem; font-size: .92rem; border-radius: 10px; }
+.mk-amt { color: var(--muted); font-size: .8rem; font-weight: 500; }
+.mk-btn[aria-pressed="true"] .mk-amt { color: inherit; }
+.mk-coins td, .mk-coins th { white-space: nowrap; }
+.mk-coins p { margin-top: 0; }
 .mk-btn.quiet { color: var(--muted); font-weight: 500; background: transparent; box-shadow: none; border-style: dashed; }
 .mk-btn.quiet .coinicon { opacity: .5; filter: grayscale(1); }
 .mk-count { background: var(--info-bg); color: var(--accent); border-radius: 999px; padding: 0 .45rem; font-size: .8rem; line-height: 1.3rem; font-weight: 700; }
@@ -238,9 +242,9 @@ output.total { display: block; padding: .55rem .7rem; border: 1px solid var(--li
 .stat { display: flex; flex-direction: column; font-size: .85rem; }
 .stat strong { font-size: 1.15rem; }
 .buyc { color: var(--buy); } .sellc { color: var(--sell); }
-.mk-layout { display: grid; gap: 1rem; grid-template-columns: minmax(0, 1fr) 25rem 19rem; grid-template-areas: "chart books form" "overview overview form"; grid-template-rows: auto 1fr; align-items: start; margin-bottom: 1rem; }
+.mk-layout { display: grid; gap: 1rem; grid-template-columns: minmax(0, 1fr) 25rem 19rem; grid-template-areas: "chart books form" "coins coins form" "overview overview form"; grid-template-rows: auto auto 1fr; align-items: start; margin-bottom: 1rem; }
 /* the overview sits under the chart and books, so a tall offer form on the right leaves no empty gap */
-.mk-chart { grid-area: chart; } .mk-books { grid-area: books; } .mk-offer { grid-area: form; } .mk-overview { grid-area: overview; margin: 0; }
+.mk-chart { grid-area: chart; } .mk-books { grid-area: books; } .mk-offer { grid-area: form; } .mk-overview { grid-area: overview; margin: 0; } .mk-coins { grid-area: coins; margin: 0; overflow-x: auto; }
 .mk-books { display: grid; gap: 1rem; min-width: 0; }
 .mk-books .card, .mk-offer { margin: 0; }
 .mk-book h3 { margin: -1.1rem -1.25rem .6rem; padding: .6rem 1.25rem; font-size: 1rem; border-radius: var(--radius) var(--radius) 0 0; }
@@ -271,8 +275,8 @@ tr.on td { background: var(--info-bg); }
 dialog.modal { border: 1px solid var(--line); border-radius: 14px; background: var(--card); color: var(--text); padding: 1.25rem 1.4rem; width: min(30rem, calc(100vw - 2rem)); }
 dialog.modal::backdrop { background: rgb(0 0 0 / .5); }
 dialog.modal h2 { display: flex; align-items: center; gap: .5rem; }
-@media (max-width: 1180px) { .mk-layout { grid-template-columns: minmax(0, 1fr) 19rem; grid-template-areas: "chart chart" "books form" "overview overview"; grid-template-rows: none; } }
-@media (max-width: 860px) { .mk-layout { grid-template-columns: minmax(0, 1fr); grid-template-areas: "books" "form" "chart" "overview"; } }
+@media (max-width: 1180px) { .mk-layout { grid-template-columns: minmax(0, 1fr) 19rem; grid-template-areas: "chart chart" "books form" "coins coins" "overview overview"; grid-template-rows: none; } }
+@media (max-width: 860px) { .mk-layout { grid-template-columns: minmax(0, 1fr); grid-template-areas: "books" "form" "coins" "chart" "overview"; } }
 .mk-overview { overflow-x: auto; }
 .mk-overview td, .mk-overview th { white-space: nowrap; }
 @media (max-width: 640px) { .mk-overview .hide-s { display: none; } .stats { gap: .8rem 1.4rem; } .mk-pair { font-size: 1.4rem; } }
