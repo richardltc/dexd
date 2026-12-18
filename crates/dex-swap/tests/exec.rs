@@ -331,6 +331,69 @@ async fn the_second_copy_and_export_hold_no_secret_and_the_refund_can_be_broadca
     let _ = std::fs::remove_dir_all(&w.dir);
 }
 
+#[tokio::test]
+async fn a_refund_signed_ahead_follows_a_funding_whose_txid_changed() {
+    let w = world("malleated");
+    let pa = w.a.params();
+    let n = (pa.min_confirmations, w.b.params().min_confirmations);
+    // the maker's funding as sent never arrives: a changed copy of it (same outputs, another txid) is mined instead
+    w.a.drop_broadcasts(true);
+    let mut taker = Swap::propose(w.taker.clone(), new_swap_id().unwrap(), [5; 32], CoinId::Ltc, CoinId::Rdd, AMOUNT_A, AMOUNT_B).await.unwrap();
+    let SwapMessage::Propose(p) = drain(&w.maker_inbox)[0].clone() else { panic!("expected a proposal") };
+    let mut maker = Swap::accept(w.maker.clone(), p, n.0, n.1).await.unwrap();
+    let refund_input = |m: &Swap| Tx::deserialize(&m.rec.presigned["refund_a"].skeleton, pa).unwrap().inputs[0].prev;
+    let mut real: Option<OutPoint> = None;
+    for step in 0..3000 {
+        // restarted from disk every step, as after a crash
+        maker = Swap::load(&w.maker, &maker.id()).unwrap().expect("saved");
+        for m in drain(&w.maker_inbox) {
+            maker.on_message(m).await.unwrap();
+        }
+        // the taker answers, then vanishes before locking anything
+        if step < 3 {
+            for m in drain(&w.taker_inbox) {
+                taker.on_message(m).await.unwrap();
+            }
+            taker.tick().await.unwrap();
+        }
+        maker.tick().await.unwrap();
+        if maker.rec.state.phase.is_final() {
+            break;
+        }
+        if real.is_none()
+            && let Phase::FundingA { tx: Some(raw) } = &maker.rec.state.phase
+        {
+            let sent = Tx::deserialize(raw, pa).unwrap();
+            assert_eq!(refund_input(&maker).txid, sent.txid(pa), "the refund is signed for the funding as built");
+            let mut changed = sent.clone();
+            changed.inputs[0].script_sig = bitcoin::script::Builder::new().push_slice([7u8; 3]).into_script();
+            let txid = changed.txid(pa);
+            assert_ne!(txid, sent.txid(pa));
+            let vout = changed.outputs.iter().position(|o| o.value.0 == AMOUNT_A).unwrap() as u32;
+            real = Some(OutPoint { txid, vout });
+            w.a.drop_broadcasts(false);
+            w.a.mine_with(1, vec![changed]);
+        }
+        // once the refund signed ahead spends the real funding, nobody unlocks the wallet again
+        if let Some(op) = real
+            && maker.rec.presigned.contains_key("refund_a")
+            && refund_input(&maker) == op
+        {
+            w.wallets[0].locked.store(true, Ordering::SeqCst);
+        }
+        w.pass(300);
+    }
+    let real = real.expect("the funding was built");
+    assert!(w.wallets[0].locked.load(Ordering::SeqCst), "the refund was signed again for the real funding, and the wallet then locked");
+    assert_eq!(maker.rec.state.phase, Phase::Refunded, "{:?}", maker.rec.state.reason);
+    let spend = w.a.spend_of(&real).await.unwrap().expect("the real funding was refunded");
+    assert!(spend.height.is_some(), "the refund was mined");
+    w.a.watch(&[p2pkh_script(&[1; 20])], 0).await.unwrap();
+    let back: u64 = w.a.utxos(&[p2pkh_script(&[1; 20])]).await.unwrap().iter().map(|u| u.value.0).sum();
+    assert!(back > AMOUNT_A - 10_000, "the coins came back without the wallet being unlocked");
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
+
 fn hex_to_bytes(s: &str) -> Vec<u8> {
     (0..s.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap()).collect()
 }

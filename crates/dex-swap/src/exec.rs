@@ -383,13 +383,26 @@ impl Swap {
 
     /// Signs one spend ahead of time and keeps it in the record (the caller saves). Quietly does nothing if the wallet
     /// is locked or the spend cannot be built; the normal path then applies. Returns whether something was stored.
+    ///
+    /// A spend already stored is kept only while it spends `utxo`. Our own refund is signed before the funding is sent,
+    /// from the funding's txid; a legacy funding can be malleated before it is mined, and the one that confirms then has
+    /// another txid. The stored refund would spend an output that never existed, so it is signed again for the real one.
+    /// (If the wallet is locked just then, the old one stays and the next round tries again.)
     fn presign(&mut self, purpose: BuildPurpose, utxo: (OutPoint, Amount)) -> bool {
         let name = purpose_key(purpose);
-        if self.rec.presigned.contains_key(name) {
-            return false;
-        }
         let side = purpose.side();
         let coin = self.coin(side);
+        let stale = match self.rec.presigned.get(name) {
+            Some(saved) => {
+                let spends = params(coin, self.rec.network).ok().and_then(|p| Tx::deserialize(&saved.skeleton, p).ok()).and_then(|t| t.inputs.first().map(|i| i.prev));
+                // records saved before PEC hold no amount (0)
+                if spends == Some(utxo.0) && (saved.value == utxo.1.0 || saved.value == 0) {
+                    return false;
+                }
+                true
+            }
+            None => false,
+        };
         let claim = matches!(purpose, BuildPurpose::ClaimA | BuildPurpose::ClaimB);
         let (Ok(p), Some(h)) = (params(coin, self.rec.network), self.htlc(side)) else { return false };
         let Ok(key) = self.env.wallet.swap_key(coin, self.rec.swap_index) else { return false };
@@ -412,6 +425,9 @@ impl Swap {
         } else {
             None
         };
+        if stale {
+            tracing::warn!("swap {}: the {name} signed ahead spent an output the chain does not have (the funding's txid changed before it was mined): signed it again for the real one", hex_short(&self.id()));
+        }
         self.rec.presigned.insert(name.to_string(), Presigned { skeleton: skeleton.serialize(p), sig, secret, value: utxo.1.0 });
         true
     }
