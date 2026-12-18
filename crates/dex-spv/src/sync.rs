@@ -165,8 +165,11 @@ impl SyncHandle {
         lock(&self.shared.scan).paid_scripts().clone()
     }
 
+    /// Confirmations are counted from the verified tip, never from blocks peers have not agreed on (on proof-of-stake
+    /// coins one peer could otherwise inflate them with invented blocks). The scan reads only verified blocks, so every
+    /// output is at or below it.
     pub fn utxos(&self) -> Vec<ChainUtxo> {
-        let tip = lock(&self.shared.chain).tip_height();
+        let tip = self.verified_tip().0;
         lock(&self.shared.scan)
             .unspent()
             .map(|(op, u)| ChainUtxo { outpoint: *op, value: u.value, script_pubkey: u.script.clone(), height: Some(u.height), confirmations: tip.saturating_sub(u.height) + 1, coinbase: u.coinbase })
@@ -192,8 +195,14 @@ impl SyncHandle {
         lock(&self.shared.scan).is_watched(script)
     }
 
+    /// The best tip's height, verified or not: for progress, never for confirmations (see `confirmations_at`).
     pub fn tip_height(&self) -> u32 {
         lock(&self.shared.chain).tip_height()
+    }
+
+    /// Confirmations of a block at `height`, counted from the verified tip (0 if it is above it).
+    pub fn confirmations_at(&self, height: u32) -> u32 {
+        (self.verified_tip().0 + 1).saturating_sub(height)
     }
 
     /// The best-chain header at `height`, if this client holds it.
@@ -1222,6 +1231,27 @@ mod tests {
         assert_eq!((chain.tip_height(), chain.tip_hash()), (151, real[0].hash()), "the branch three groups serve wins over the longer one");
         drop(chain);
         assert_eq!(s.refresh().1.verified_height, 151);
+    }
+
+    #[test]
+    fn confirmations_count_from_the_verified_tip_not_from_invented_blocks() {
+        let (s, hs) = shared_with_chain(50);
+        let h = |height: u32| hs[(height - 101) as usize].hash();
+        for g in 1..=3u8 {
+            peer(&s, g, g as u64, Some(h(150)));
+        }
+        let script = bitcoin::ScriptBuf::from_bytes(vec![0x51]);
+        let op = dex_chain::OutPoint { txid: dex_chain::Txid([7; 32]), vout: 0 };
+        lock(&s.scan).utxos.insert(op, crate::scan::Utxo { value: dex_types::Amount(5_000), script, height: 140, coinbase: false, spent: None });
+        // one peer stacks 100 invented blocks on the agreed tip: the best tip moves to 250, the verified one stays at 150
+        peer(&s, 9, 9, None);
+        s.take_headers(addr(9), &branch(h(150), 100, 100_000)).unwrap();
+        assert_eq!(s.refresh().1.verified_height, 150);
+        let handle = SyncHandle { params: s.params, shared: Arc::new(s) };
+        assert_eq!(handle.tip_height(), 250);
+        let u = handle.utxos();
+        assert_eq!((u.len(), u[0].confirmations), (1, 11), "blocks 140..=150, not 111");
+        assert_eq!((handle.confirmations_at(150), handle.confirmations_at(151)), (1, 0));
     }
 
     #[test]

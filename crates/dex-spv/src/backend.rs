@@ -117,9 +117,8 @@ impl ChainBackend for SpvBackend {
     }
 
     async fn spend_of(&self, outpoint: &OutPoint) -> Result<Option<SeenTx>, SpvError> {
-        let tip = self.handle.tip_height();
         if let Some((tx, height)) = self.handle.spend_of(outpoint) {
-            return Ok(Some(SeenTx { tx, height: Some(height), confirmations: tip.saturating_sub(height) + 1 }));
+            return Ok(Some(SeenTx { tx, height: Some(height), confirmations: self.handle.confirmations_at(height) }));
         }
         // not mined yet: a spend announced to us (never final)
         Ok(self.handle.mempool_spend_of(outpoint).map(|tx| SeenTx { tx, height: None, confirmations: 0 }))

@@ -1111,7 +1111,6 @@ impl Node {
             return Err(locked());
         }
         let h = self.handle(coin)?;
-        let tip = h.tip_height();
         let d = coin.decimals();
         let signed = |received: u64, sent: u64| {
             let (neg, v) = if sent > received { (true, sent - received) } else { (false, received - sent) };
@@ -1131,7 +1130,7 @@ impl Node {
                 txid: r.txid.to_string(),
                 status: "confirmed".into(),
                 height: Some(r.height),
-                confirmations: tip.saturating_sub(r.height) + 1,
+                confirmations: h.confirmations_at(r.height),
                 direction: dir(r.received, r.sent).into(),
                 net: signed(r.received, r.sent),
                 received: Amount(r.received).format(d),
