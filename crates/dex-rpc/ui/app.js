@@ -433,7 +433,7 @@ function drawHeader() {
   nav.hidden = !S.wallet?.exists || S.showingWords;
   const here = location.hash.split("/")[1] || "";
   for (const a of nav.querySelectorAll("a")) {
-    const on = a.dataset.route === here || ((here === "" || here === "swap") && a.dataset.route === "markets");
+    const on = a.dataset.route === (here || "home") || (here === "swap" && a.dataset.route === "markets");
     if (on) a.setAttribute("aria-current", "page");
     else a.removeAttribute("aria-current");
   }
@@ -1909,6 +1909,196 @@ async function viewMarkets() {
   });
 }
 
+// ---------------------------------------------------------------- home (what is happening, and what is on offer)
+
+const COIN_NAME = { BTC: "Bitcoin", LTC: "Litecoin", RDD: "ReddCoin", DIVI: "Divi", PEC: "Pectara" };
+
+/** What a finished swap meant for the person, as {got, gave}: [coin, units] each, or null when the sides are not known. */
+function swapGist(s) {
+  const a = s.sides?.find((x) => x.coin === s.coin_a);
+  if (!a) return null;
+  return a.locked_by === "them" ? { got: [s.coin_a, s.amount_a_units], gave: [s.coin_b, s.amount_b_units] } : { got: [s.coin_b, s.amount_b_units], gave: [s.coin_a, s.amount_a_units] };
+}
+
+async function viewHome() {
+  const names = coinNames();
+  const pairs = pairsOf(names);
+  const books = new Map(); // pair -> its book, as last read
+  let mineList = [], swaps = [], balances = [], peerCount = null, trades = null; // trades: finished swaps seen on the network (null: not read yet)
+  const head = h("div", { class: "hm-head" });
+  const tiles = h("section", { class: "hm-tiles", "aria-label": "What is on offer, coin by coin" });
+  const swapBox = h("section", { class: "card hm-swap" });
+  const doneBox = h("section", { class: "card hm-done" });
+  const offersBox = h("section", { class: "card hm-offers" });
+  const netBox = h("section", { class: "card hm-net", "aria-label": "The network" });
+
+  /** Everything on offer of a coin on every pair, yours and other people's, from the books as last read. */
+  function statsOf(c) {
+    let others = 0n, yours = 0n, offers = 0, loaded = true;
+    for (const p of pairs) {
+      const [a] = p.split("-");
+      if (!p.split("-").includes(c)) continue;
+      const v = books.get(p);
+      if (!v) { loaded = false; continue; }
+      const isBase = a === c;
+      others += BigInt((isBase ? v.offered_base_units : v.offered_quote_units) ?? 0);
+      yours += BigInt((isBase ? v.yours_base_units : v.yours_quote_units) ?? 0);
+      offers += isBase ? (v.ask_count ?? v.asks.length) : (v.bid_count ?? v.bids.length);
+    }
+    return { total: others + yours, yours, offers, loaded };
+  }
+  /** The pair of a coin with the most offers on it: where trading it is easiest. */
+  function busiestPair(c) {
+    const mine = pairs.filter((p) => p.split("-").includes(c));
+    return mine.reduce((best, p) => ((books.get(p) ? countOf(books.get(p)) : 0) > (books.get(best) ? countOf(books.get(best)) : 0) ? p : best), mine[0]);
+  }
+  /** Opens Markets on this coin. "give" opens the offer form on the side that gives it. */
+  function openMarkets(c, give) {
+    const pair = busiestPair(c);
+    if (!pair) { location.hash = "#/markets"; return; }
+    try {
+      localStorage.setItem(MARKET_KEY, JSON.stringify({ coin: c, pair }));
+      if (give) localStorage.setItem("dexd.lastoffer", JSON.stringify({ pair, side: pair.split("-")[0] === c ? "sell" : "buy" }));
+    } catch {}
+    location.hash = "#/markets";
+  }
+
+  function drawHead() {
+    const running = swaps.filter((x) => !x.finished);
+    const hour = new Date().getHours();
+    const hello = hour < 5 ? "Hello" : hour < 12 ? "Good morning" : hour < 18 ? "Good afternoon" : "Good evening";
+    const state = running.length === 1 ? "One swap is running." : running.length ? `${running.length} swaps are running.` : "All quiet.";
+    const paused = mineList.filter((o) => o.until_cancelled && !o.live).length;
+    const sub = running.length ? "Keep dexd running until it finishes. If anything stops, your coins come back to you."
+      : paused ? `${paused === 1 ? "One of your offers is paused" : `${paused} of your offers are paused`}: other people cannot see ${paused === 1 ? "it" : "them"} right now.`
+      : peerCount === 0 ? "dexd is not connected to any other dexd yet. Offers appear once it finds peers."
+      : "Nothing needs your attention.";
+    // a rough total, only when outside prices are switched on in Settings
+    let usd = 0n;
+    for (const b of balances) { const pr = S.prices?.by?.[b.coin]; if (pr) usd += (BigInt(b.confirmed_units ?? 0) * pr.usd) / 10n ** BigInt(DECIMALS[b.coin] ?? 8); }
+    head.replaceChildren(
+      h("div", {}, h("h1", {}, `${hello}. ${state}`), h("p", { class: "lead" }, sub)),
+      usd > 0n ? h("div", { class: "hm-total" }, h("span", { class: "muted" }, "In your wallet, about"), h("strong", { class: "num" }, fmtUsd(usd)), h("a", { href: "#/wallet" }, "Wallet")) : h("div", { class: "hm-total" }, h("a", { href: "#/wallet" }, "Your wallet")));
+  }
+
+  function drawTiles() {
+    tiles.replaceChildren(...names.map((c) => {
+      const st = statsOf(c);
+      const bal = balances.find((b) => b.coin === c);
+      const full = fmtUnits(st.total, c);
+      return h("article", { class: `hm-tile c-${c.toLowerCase()}` },
+        h("div", { class: "hm-th" }, coinIcon(c, 32), h("strong", {}, COIN_NAME[c] ?? c), h("span", {}, c)),
+        h("div", { class: "hm-cap" }, "On offer now"),
+        h("div", { class: "hm-big num", title: st.loaded && st.total > 0n ? `${groupText(full)} ${c}` : null }, !st.loaded ? "…" : st.total > 0n ? roughUnits(st.total, c) : "none"),
+        h("div", { class: "hm-sub" }, !st.loaded ? "Loading offers…" : st.offers ? `${st.offers} ${st.offers === 1 ? "offer" : "offers"}` : "No offers yet"),
+        h("dl", { class: "hm-rows" },
+          h("div", {}, h("dt", {}, "Of it yours"), h("dd", { class: "num" }, st.loaded && st.yours > 0n ? roughUnits(st.yours, c) : "none")),
+          h("div", {}, h("dt", {}, "You hold"), h("dd", { class: "num" }, bal ? roughUnits(bal.confirmed_units, c) : "–"))),
+        h("div", { class: "hm-go" },
+          h("button", { type: "button", class: "hm-buy", "aria-label": `Buy ${c}`, onclick: () => openMarkets(c, false) }, `Buy ${c}`),
+          h("button", { type: "button", class: "hm-sell", "aria-label": `Sell ${c}`, onclick: () => openMarkets(c, true) }, `Sell ${c}`)));
+    }));
+  }
+
+  function swapCard(s) {
+    const pct = Math.max(0, Math.min(100, s.progress_percent ?? 0));
+    const segs = Array.from({ length: 5 }, (_, i) => { const e = h("i"); e.style.setProperty("--f", `${Math.round(Math.max(0, Math.min(1, pct / 20 - i)) * 100)}%`); return e; });
+    const amt = (u, c) => [h("strong", { class: "num" }, groupText(fmtUnits(u, c))), " ", coinLabel(c)];
+    return h("div", { class: "hm-swapitem" },
+      h("div", { class: "hm-pair" }, amt(s.amount_a_units, s.coin_a), h("span", { class: "arrows", "aria-label": "for" }, "⇄"), amt(s.amount_b_units, s.coin_b)),
+      h("div", { class: "hm-prog", role: "progressbar", "aria-label": "Swap progress", "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(pct) }, segs),
+      h("div", { class: "hm-wait" }, h("span", {}, s.status), h("a", { href: `#/swap/${s.swap_id}` }, "Open swap")));
+  }
+  function drawSwaps() {
+    const running = swaps.filter((x) => !x.finished);
+    if (!running.length) {
+      swapBox.replaceChildren(h("h2", {}, "Swaps"), h("p", { class: "muted" }, "No swap is running. One starts when you take an offer on Markets, or when someone takes one of yours."), h("a", { class: "button secondary small", href: "#/markets" }, "Go to Markets"));
+      return;
+    }
+    swapBox.replaceChildren(h("h2", {}, running.length === 1 ? "Swap in progress" : "Swaps in progress"), h("p", { class: "muted" }, "Open one to follow it step by step."), running.map(swapCard));
+  }
+  function drawDone() {
+    const done = swaps.filter((x) => x.finished).slice(0, 3);
+    if (!done.length) {
+      doneBox.replaceChildren(h("h2", {}, "Finished swaps"), h("p", { class: "muted" }, "None yet. Your finished swaps will be listed here."));
+      return;
+    }
+    doneBox.replaceChildren(h("h2", {}, "Finished swaps"),
+      h("ul", { class: "hm-list" }, done.map((s) => {
+        const g = swapGist(s);
+        const ok = s.state === "completed";
+        return h("li", {}, h("a", { class: "hm-row", href: `#/swap/${s.swap_id}` },
+          g && ok ? coinIcon(g.got[0], 22) : coinIcon(s.coin_a, 22),
+          h("span", {}, h("strong", {}, g && ok ? `Got ${groupText(fmtUnits(g.got[1], g.got[0]))} ${g.got[0]}` : `${groupText(fmtUnits(s.amount_a_units, s.coin_a))} ${s.coin_a} ⇄ ${groupText(fmtUnits(s.amount_b_units, s.coin_b))} ${s.coin_b}`),
+            h("small", { class: "muted" }, g && ok ? `for ${groupText(fmtUnits(g.gave[1], g.gave[0]))} ${g.gave[0]}` : s.status)),
+          stateTag(s)));
+      })),
+      h("p", { class: "hm-more" }, h("a", { href: "#/history" }, "All history")));
+  }
+  function drawOffers() {
+    const live = mineList.filter((o) => o.live).length;
+    if (!mineList.length) {
+      offersBox.replaceChildren(h("h2", {}, "Your offers"), h("p", { class: "muted" }, "You have no offers right now. An offer lets other people swap with you while dexd runs. Your coins stay in your wallet until someone takes it."), h("a", { class: "button secondary small", href: "#/markets" }, "Make an offer"));
+      return;
+    }
+    offersBox.replaceChildren(
+      h("h2", {}, "Your offers ", h("span", { class: "tag ok" }, `${live} open`)),
+      h("p", { class: "muted" }, "Open while dexd runs and your wallet is unlocked."),
+      h("ul", { class: "hm-list" }, mineList.slice(0, 4).map((o) => {
+        const [base, quote] = o.pair.split("-");
+        const total = quoteTotal(fmtUnits(o.base_amount_units, base), o.price);
+        const paused = o.until_cancelled && !o.live;
+        return h("li", {}, h("a", { class: "hm-row", href: "#/offers" },
+          coinIcon(base, 22),
+          h("span", {}, h("strong", { class: o.side === "sell" ? "sellc" : "buyc" }, o.side === "sell" ? "Selling " : "Buying "), h("span", { class: "num" }, groupText(fmtUnits(o.base_amount_units, base))), ` ${base}`,
+            h("small", { class: "muted" }, `at ${groupText(plainPrice(o.price))} ${quote} each`)),
+          paused ? h("span", { class: "tag warn" }, "Paused") : h("span", { class: "num" }, total === null ? "" : `${groupText(total)} ${quote}`)));
+      })),
+      h("p", { class: "hm-more" }, h("a", { href: "#/offers" }, mineList.length > 4 ? `All ${mineList.length} offers` : "My Offers"), " · ", h("a", { href: "#/markets" }, "Make an offer")));
+  }
+  /** How the network looks from here. Finished swaps are the only swaps dexd can know of (it checks each on both chains),
+   * and only those whose people chose to share them, so the figures say "seen". */
+  function drawNet() {
+    const now = Date.now() / 1000;
+    const since = (secs) => (trades ? trades.filter((t) => t.time >= now - secs).length : null);
+    const offersOpen = pairs.every((p) => books.has(p)) ? pairs.reduce((n, p) => n + countOf(books.get(p)), 0) : null;
+    const fig = (label, value) => h("div", { class: "hm-fig" }, h("strong", { class: "num" }, value === null ? "…" : String(value)), h("span", { class: "muted" }, label));
+    netBox.replaceChildren(h("h2", {}, "The network"),
+      h("div", { class: "hm-figs" }, fig(peerCount === 1 ? "other dexd connected" : "other dexds connected", peerCount), fig(offersOpen === 1 ? "offer open" : "offers open", offersOpen), fig("swaps finished in the last 24 hours", since(86400)), fig("swaps finished in the last 7 days", since(7 * 86400))),
+      h("p", { class: "muted hm-note" }, "As seen by this dexd. Swaps in progress are private between the two people in them, so only finished swaps are counted, and only those their people chose to share. Each one is checked on both blockchains."));
+  }
+  function drawAll() { drawHead(); drawTiles(); drawSwaps(); drawDone(); drawOffers(); drawNet(); }
+
+  async function load() {
+    const [bs, ml, sw, peers, tr] = await Promise.all([
+      rpc("wallet.balance").catch(() => balances),
+      rpc("orders.list").catch(() => mineList),
+      rpc("swaps.list").catch(() => swaps),
+      rpc("net.info").then((n) => (n.peers || []).length).catch(() => null),
+      rpc("trades.recent", { limit: 1000 }).then((r) => r.trades || []).catch(() => trades),
+    ]);
+    balances = bs; mineList = ml; swaps = sw; peerCount = peers; trades = tr;
+    drawAll();
+    await Promise.all(pairs.map(async (p) => {
+      await rpc("book.watch", { pair: p }).catch(() => {}); // starts listening for this pair's offers
+      try { books.set(p, await rpc("book.get", { pair: p, depth: 1 })); } catch {}
+    }));
+    drawAll();
+  }
+
+  page("Home", backupBanner(), head, tiles, h("div", { class: "hm-grid" }, swapBox, doneBox), offersBox, netBox);
+  drawAll();
+  await load().catch(() => {});
+  every(15000, () => { load().catch(() => {}); });
+  const redraw = serial(async () => load());
+  onChange(["swaps", "wallet"], () => redraw().catch(() => {}));
+  listen("book.subscribe", {}, (n) => {
+    if (n.kind === "own") { mineList = n.own; drawAll(); load().catch(() => {}); }
+    else if (n.kind === "book") { books.set(n.pair, n.book); drawAll(); }
+    else if (n.kind === "missed") load().catch(() => {});
+  });
+}
+
 // ---------------------------------------------------------------- my offers
 
 async function viewMyOffers() {
@@ -2009,7 +2199,8 @@ async function drawSwapBar() {
   setTitle();
   const [, name, arg] = location.hash.split("/");
   // the swap's own page already says all of this
-  if (!running.length || (running.length === 1 && name === "swap" && arg === running[0].swap_id)) {
+  // Home has a swap card of its own, so the strip would only say it twice
+  if (!running.length || !name || name === "home" || (running.length === 1 && name === "swap" && arg === running[0].swap_id)) {
     bar.hidden = true;
     bar.replaceChildren();
     return;
@@ -2055,6 +2246,7 @@ async function route() {
   if (name === "history") return viewHistory();
   if (name === "offers") return viewMyOffers();
   if (name === "swap" && arg) return viewProgress(arg);
+  if (name === "" || name === "home") return viewHome();
   return viewMarkets();
 }
 /** route(), then the swap bar for the page now showing. */
