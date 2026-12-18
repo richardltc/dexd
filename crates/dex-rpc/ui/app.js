@@ -1595,11 +1595,21 @@ async function viewMarkets() {
     let pct = null;
     if (usable && cost !== null) pct = cost >= max ? 100 : Number((cost * 200n + max) / (2n * max));
     if (!fromSlider) slider.value = String(pct ?? 0);
-    pctButtons.forEach((el, i) => el.setAttribute("aria-pressed", String(pct === [25, 50, 75, 100][i])));
+    const within = cost !== null && max !== null && cost <= max; // an amount over the most is not "100%"
+    pctButtons.forEach((el, i) => el.setAttribute("aria-pressed", String(within && pct === [25, 50, 75, 100][i])));
     if (max === null) shareNote.replaceChildren("Unlock your wallet to choose a share of your coins.");
     else if (max === 0n) shareNote.replaceChildren(`No ${give} is free to offer: your other offers and the network fee take what the wallet holds.`);
     else if (!usable) shareNote.replaceChildren("Fill in a price first: the amount is worked out from it.");
-    else shareNote.replaceChildren(`100% is ${groupText(fmtScaled(max))} ${give}: all of your free ${give} except the network fee of locking it.`);
+    else {
+      const whole = `${groupText(fmtScaled(max))} ${give}`;
+      if (cost === null || cost === 0n) shareNote.replaceChildren(`100% is ${whole}: all of your free ${give} except the network fee of locking it.`);
+      else {
+        const shown = pct === 0 ? "less than 1%" : `${pct}%`;
+        const about = side === "sell" ? "" : "about ";
+        if (cost > max) shareNote.replaceChildren(h("strong", {}, `${about}${groupText(fmtScaled(cost))} ${give}`), ` is more than the ${whole} you can offer.`);
+        else shareNote.replaceChildren(h("strong", {}, `${about}${groupText(fmtScaled(cost))} ${give}`), ` is ${shown} of the ${whole} you can offer (your free ${give}, less the network fee of locking it).`);
+      }
+    }
   }
   async function loadOfferable() {
     const pair = sel.pair;
