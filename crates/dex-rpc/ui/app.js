@@ -1542,6 +1542,79 @@ async function viewMarkets() {
   } catch {}
   applyGive(); // the pair on screen may not be the one the last offer was on
 
+  // ---- how much to offer: 25 / 50 / 75 / 100 % of what can be given, and a slider
+  let offerable = null; // { pair, base, quote }: the most of each coin a new offer may give, scaled by 10^8 (null: not known)
+  let fromSlider = false;
+  const pctButtons = [25, 50, 75, 100].map((p) => h("button", { type: "button", class: "secondary small", onclick: () => setShare(p, false) }, `${p}%`));
+  const slider = h("input", { type: "range", min: "0", max: "100", step: "1", value: "0", "aria-label": "How much of your coins to offer, in percent" });
+  const shareNote = h("div", { class: "muted shares-note", "aria-live": "polite" });
+  const shares = h("div", { class: "shares" }, h("div", { class: "pcts", role: "group", "aria-label": "Offer a share of your coins" }, pctButtons), slider, shareNote);
+  const scaleUnits = (units, coin) => units * 10n ** BigInt(8 - (DECIMALS[coin] ?? 8));
+  /** The most of the coin being given that a new offer may give, scaled by 10^8 (null: not known). */
+  function giveMax() {
+    if (!offerable || offerable.pair !== sel.pair) return null;
+    return side === "sell" ? offerable.base : offerable.quote;
+  }
+  /** What the base-coin amount costs of the coin given, scaled (null without a price when buying). */
+  function costOf(x) {
+    if (side === "sell") return x;
+    const y = toScaled(price.value);
+    return y ? (x * y + 99999999n) / 100000000n : null;
+  }
+  /** Puts `p` percent of the most that can be given into the amount field. */
+  function setShare(p, viaSlider) {
+    const max = giveMax();
+    if (max === null) return;
+    const [a] = sel.pair.split("-");
+    let x;
+    if (side === "sell") x = (max * BigInt(p)) / 100n;
+    else {
+      const y = toScaled(price.value);
+      if (!y) return;
+      x = (((max * BigInt(p)) / 100n) * 100000000n) / y;
+    }
+    const step = 10n ** BigInt(8 - (DECIMALS[a] ?? 8)); // not finer than the coin has
+    x -= x % step;
+    amount.value = x > 0n ? fmtScaled(x) : "";
+    offerError.replaceChildren();
+    fromSlider = viaSlider; // while the slider is being dragged it is left where the hand put it
+    offerWords();
+    fromSlider = false;
+  }
+  slider.addEventListener("input", () => setShare(Number(slider.value), true));
+  /** Brings the buttons, slider and note in line with the amount typed and what can be given. */
+  function showShares() {
+    const [a, b] = sel.pair.split("-");
+    const give = side === "sell" ? a : b;
+    const max = giveMax();
+    shares.dataset.side = side;
+    const x = toScaled(amount.value);
+    const cost = x ? costOf(x) : null;
+    const usable = max !== null && max > 0n && (side === "sell" || toScaled(price.value));
+    for (const el of [...pctButtons, slider]) el.disabled = !usable;
+    let pct = null;
+    if (usable && cost !== null) pct = cost >= max ? 100 : Number((cost * 200n + max) / (2n * max));
+    if (!fromSlider) slider.value = String(pct ?? 0);
+    pctButtons.forEach((el, i) => el.setAttribute("aria-pressed", String(pct === [25, 50, 75, 100][i])));
+    if (max === null) shareNote.replaceChildren("Unlock your wallet to choose a share of your coins.");
+    else if (max === 0n) shareNote.replaceChildren(`No ${give} is free to offer: your other offers and the network fee take what the wallet holds.`);
+    else if (!usable) shareNote.replaceChildren("Fill in a price first: the amount is worked out from it.");
+    else shareNote.replaceChildren(`100% is ${groupText(fmtScaled(max))} ${give}: all of your free ${give} except the network fee of locking it.`);
+  }
+  async function loadOfferable() {
+    const pair = sel.pair;
+    try {
+      const view = await rpc("book.get", { pair, depth: 1 });
+      if (pair !== sel.pair) return;
+      const [a, b] = pair.split("-");
+      const one = (u, c) => (u === null || u === undefined ? null : scaleUnits(BigInt(u), c));
+      offerable = { pair, base: one(view.offerable_base_units, a), quote: one(view.offerable_quote_units, b) };
+    } catch {
+      offerable = null;
+    }
+    offerWords();
+  }
+
   // What the person holds of the coin they give (whichever side they are on). Offers do not lock coins, but dexd refuses
   // offers that together give more than the wallet holds: say what is free.
   function haveNote(a) {
@@ -1584,6 +1657,7 @@ async function viewMarkets() {
       preview.replaceChildren();
     }
     showLeast();
+    showShares();
   }
   /** How little an offer may be, so that network fees (the same whatever the size) stay under a tenth of it. */
   function showLeast() {
@@ -1645,6 +1719,7 @@ async function viewMarkets() {
     if (suggested && !typedPrice) price.value = suggested.price;
     offerWords();
     showSuggestion();
+    loadOfferable();
   }
   price.addEventListener("input", () => { typedPrice = true; showSuggestion(); });
   for (const el of [amount, price, minimum]) el.addEventListener("input", () => { offerError.replaceChildren(); offerWords(); });
@@ -1652,7 +1727,7 @@ async function viewMarkets() {
     h("h2", {}, "Make an offer"),
     h("div", { class: "segs", role: "group", "aria-label": "I want to" }, buyBtn, sellBtn),
     sideNote,
-    amountLabel, amount, priceLabel, price, suggestion,
+    amountLabel, amount, shares, priceLabel, price, suggestion,
     h("label", { for: "of-min" }, "Minimum amount ", h("span", { class: "hint" }, "(optional)")), minimum, leastNote,
     preview,
     offerError,
@@ -1671,6 +1746,7 @@ async function viewMarkets() {
       amount.value = minimum.value = "";
       offerWords();
       rpc("orders.list").then((l) => { mineList = l; offerWords(); }).catch(() => {});
+      loadOfferable();
       drawBooks();
     }
   });

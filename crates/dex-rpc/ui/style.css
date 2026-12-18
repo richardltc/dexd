@@ -363,3 +363,15 @@ details.why p { margin: .35rem 0 0; }
 .hm-note { margin: .8rem 0 0; font-size: .88rem; max-width: 70ch; }
 @media (max-width: 700px) { .hm-figs { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .9rem; } }
 .sidenote { margin: .5rem 0 0; font-size: .92rem; }
+/* how much to offer: quick shares and a slider, coloured like the side (red sell, green buy) */
+.shares { margin: .45rem 0 .9rem; }
+.shares .pcts { display: flex; gap: .4rem; }
+.shares .pcts button { flex: 1; padding: .25rem 0; }
+.shares .pcts button[aria-pressed="true"] { background: var(--accent); color: var(--accent-text); }
+.shares[data-side="sell"] .pcts button[aria-pressed="true"] { background: var(--sell); border-color: var(--sell); color: var(--card); }
+.shares[data-side="buy"] .pcts button[aria-pressed="true"] { background: var(--buy); border-color: var(--buy); color: var(--card); }
+.shares input[type="range"] { display: block; width: 100%; height: 1.9rem; padding: 0; margin: .35rem 0 .1rem; border: 0; background: transparent; accent-color: var(--accent); }
+.shares[data-side="sell"] input[type="range"] { accent-color: var(--sell); }
+.shares[data-side="buy"] input[type="range"] { accent-color: var(--buy); }
+.shares input[type="range"]:disabled, .shares button:disabled { opacity: .45; }
+.shares-note { font-size: .85rem; }

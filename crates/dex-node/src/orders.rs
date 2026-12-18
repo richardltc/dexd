@@ -163,6 +163,17 @@ pub struct BookView {
     /// The same two amounts for your own live offers on this pair, so `offered_* + yours_*` is everything on offer.
     pub yours_base_units: u64,
     pub yours_quote_units: u64,
+    /// The most of each coin you could still put into a new offer, in smallest units: what the wallet can spend, less what
+    /// your other offers already promise, less the network fee of locking the coins for a swap. An offer giving more is
+    /// refused (error 1202). `null` while the wallet is locked or its coins are not known yet.
+    pub offerable_base_units: Option<u64>,
+    pub offerable_quote_units: Option<u64>,
+}
+
+/// The most a new offer may give of a coin: what is spendable, less what other offers promise and the fee of locking the
+/// coins (the same sum `orders_create` checks).
+pub fn offerable_units(spendable: u64, committed: u64, lock_fee: u64) -> u64 {
+    spendable.saturating_sub(committed).saturating_sub(lock_fee)
 }
 
 /// A starting price from the best other-people's selling and buying prices (both times 10^8): halfway between them when
@@ -805,7 +816,13 @@ impl Node {
             .filter(|o| o.body.side == Side::Buy)
             .filter_map(|o| price_of(o)?.quote_for_base(Amount(o.body.base_amount), Rounding::Down))
             .fold(0u64, |t, a| t.saturating_add(a.0));
-        Ok(BookView { pair, asks, bids, suggested_price, suggested_basis, suggested_source, least_base_units, least_quote_units, ask_count, bid_count, offered_base_units, offered_quote_units, yours_base_units, yours_quote_units })
+        let offerable = |c: CoinId| -> Option<u64> {
+            let spendable = self.wallet_balance(Some(c)).ok()?.first()?.confirmed_units;
+            let lock_fee = self.fee_per_kb(c).0.saturating_mul(quote::FUND_SIZE) / 1000;
+            Some(offerable_units(spendable, self.committed(c), lock_fee))
+        };
+        let (offerable_base_units, offerable_quote_units) = parse_pair(&pair).map_or((None, None), |(b, q)| (offerable(b), offerable(q)));
+        Ok(BookView { pair, asks, bids, suggested_price, suggested_basis, suggested_source, least_base_units, least_quote_units, ask_count, bid_count, offered_base_units, offered_quote_units, yours_base_units, yours_quote_units, offerable_base_units, offerable_quote_units })
     }
 
     pub fn orders_list(&self) -> Vec<OrderInfo> {
@@ -889,6 +906,7 @@ impl Node {
         // and the network fee of locking it, or a taker would start a swap that this side then cannot fund
         let lock_fee = self.fee_per_kb(give_coin).0.saturating_mul(quote::FUND_SIZE) / 1000;
         let need = self.committed(give_coin).saturating_add(give.0).saturating_add(lock_fee);
+        debug_assert_eq!(have >= need, give.0 <= offerable_units(have, self.committed(give_coin), lock_fee));
         if have < need {
             return Err(DexError::new(ErrorCode::InsufficientFunds, format!("this order needs {} {give_coin} (with your other orders), plus about {} {give_coin} in network fees, but {} {give_coin} are spendable. Offer a little less, so the fee fits", Amount(need - lock_fee).format(give_coin.decimals()), Amount(lock_fee).format(give_coin.decimals()), Amount(have).format(give_coin.decimals()))));
         }
@@ -1207,6 +1225,20 @@ mod tests {
         assert!(node.book_get("LTC-RDD".into(), None).unwrap().suggested_price.is_none());
     }
 
+    #[test]
+    fn what_can_still_be_offered_is_what_is_spendable_less_other_offers_and_the_lock_fee() {
+        assert_eq!(offerable_units(1_000, 300, 20), 680);
+        assert_eq!(offerable_units(1_000, 0, 0), 1_000);
+        assert_eq!(offerable_units(1_000, 990, 20), 0, "never below zero");
+        assert_eq!(offerable_units(0, 0, 20), 0);
+        // exactly the sum `orders_create` checks: an offer of the most is accepted, one smaller unit more is refused
+        for (have, committed, fee) in [(1_000u64, 300u64, 20u64), (5, 0, 0), (100, 100, 1)] {
+            let most = offerable_units(have, committed, fee);
+            assert!(have >= committed + most + fee || most == 0);
+            assert!(have < committed + most + 1 + fee);
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn the_book_totals_what_other_people_offer_past_the_rows_it_lists() {
         let ((other, _d1), (node, _d2)) = (node(), node());
@@ -1224,6 +1256,8 @@ mod tests {
         assert_eq!(v.offered_base_units, 2_500_000_000, "25 LTC from the other person, not your 7");
         assert_eq!(v.offered_quote_units, 1_000_000_000, "10 RDD for selling 2 LTC");
         assert_eq!((v.yours_base_units, v.yours_quote_units), (700_000_000, 0), "your 7 LTC is counted on its own, so the two add up to everything on offer");
+        // no wallet is unlocked here, so nothing is known about what could be offered
+        assert_eq!((v.offerable_base_units, v.offerable_quote_units), (None, None));
     }
 
     fn mainnet_node() -> (Arc<Node>, tempfile::TempDir) {
