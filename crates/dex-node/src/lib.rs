@@ -87,6 +87,8 @@ pub struct Node {
     scan_saver_started: std::sync::atomic::AtomicBool,
     /// Signed transactions we broadcast that no block has settled yet, per coin. Also saved in the store.
     pending: std::sync::Mutex<HashMap<CoinId, Vec<dex_chain::Tx>>>,
+    /// Coins whose pending list could not be read, so the error is logged once, not on every balance request.
+    pending_unreadable: std::sync::Mutex<std::collections::HashSet<CoinId>>,
     /// Only one send runs at a time, so two sends never pick the same coins.
     send_lock: Mutex<()>,
     swaps: SwapHub,
@@ -138,6 +140,7 @@ impl Node {
             tracked: std::sync::atomic::AtomicBool::new(false),
             scan_saver_started: std::sync::atomic::AtomicBool::new(false),
             pending: std::sync::Mutex::new(HashMap::new()),
+            pending_unreadable: Default::default(),
             send_lock: Mutex::new(()),
             swaps: SwapHub::default(),
             orders: OrdersHub::default(),
@@ -852,18 +855,22 @@ impl Node {
                 let c = h.params.coin;
                 let st = h.status();
                 let maturity = h.params.coinbase_maturity;
-                let reserved = self.reserved_outpoints(c);
+                let pending = self.pending_txs(c);
+                let reserved: std::collections::HashSet<dex_chain::OutPoint> = pending.iter().flatten().flat_map(|t| t.inputs.iter().map(|i| i.prev)).collect();
                 let utxos: Vec<_> = h.utxos().into_iter().filter(|u| !reserved.contains(&u.outpoint)).collect();
                 let mature = |u: &dex_spv::ChainUtxo| u.confirmations >= if u.coinbase { maturity } else { 1 };
                 let confirmed: u64 = utxos.iter().filter(|u| mature(u)).map(|u| u.value.0).sum();
                 let immature: u64 = utxos.iter().filter(|u| !mature(u)).map(|u| u.value.0).sum();
                 // change coming back from our own pending payments
-                let unconfirmed: u64 = self.pending_txs(c).iter().flat_map(|t| t.outputs.iter()).filter(|o| h.is_watched(&o.script_pubkey)).map(|o| o.value.0).sum();
+                let unconfirmed: u64 = pending.iter().flatten().flat_map(|t| t.outputs.iter()).filter(|o| h.is_watched(&o.script_pubkey)).map(|o| o.value.0).sum();
                 let floor = h.scan_floor();
                 let scanning = st.scanned_height.is_none_or(|s| s < st.verified_height);
                 // a restored wallet is complete once it is read from a date it was asked to cover (or from the first block)
                 let history_complete = floor == 0 || !restored || self.scan_want(c).is_some_and(|w| floor <= w);
                 let mut warnings = Vec::new();
+                if let Err(e) = &pending {
+                    warnings.push(format!("{} The balance may count coins already promised to those payments.", e.message));
+                }
                 if !history_complete {
                     let tip = st.tip_height.max(st.peer_height);
                     let since = history::month_year(h.params.date_of_height(tip, unix_now(), floor));
@@ -902,28 +909,33 @@ impl Node {
         format!("pending.{}", coin.ticker())
     }
 
-    /// The pending transactions of `coin`, loading them from the store the first time.
-    fn pending_txs(&self, coin: CoinId) -> Vec<dex_chain::Tx> {
+    /// The pending transactions of `coin`, loading them from the store the first time. A list that cannot be read is an
+    /// error, never an empty list: its coins are promised to payments already signed, and treating them as free would let
+    /// a new payment spend them again (and saving would then overwrite the list). Only a good load is cached, so the
+    /// error repeats until the cause is fixed.
+    fn pending_txs(&self, coin: CoinId) -> Result<Vec<dex_chain::Tx>, DexError> {
         let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(v) = map.get(&coin) {
-            return v.clone();
+            return Ok(v.clone());
         }
-        let loaded = (|| {
-            let params = dex_chain::params(coin, self.settings.network)?;
-            let bytes = self.store.get_meta(&Self::pending_key(coin)).ok()??;
-            let mut out = Vec::new();
-            let mut rest = &bytes[..];
-            while rest.len() >= 4 {
-                let len = u32::from_le_bytes(rest[..4].try_into().ok()?) as usize;
-                let raw = rest.get(4..4 + len)?;
-                out.push(dex_chain::Tx::deserialize(raw, params).ok()?);
-                rest = &rest[4 + len..];
+        let unreadable = |why: String| {
+            if self.pending_unreadable.lock().unwrap_or_else(|e| e.into_inner()).insert(coin) {
+                tracing::error!("{coin}: the saved pending payments cannot be read ({why}); payments and swaps on {coin} are refused until this is fixed");
             }
-            Some(out)
-        })()
-        .unwrap_or_default();
-        map.insert(coin, loaded.clone());
-        loaded
+            DexError::new(ErrorCode::Storage, format!("dexd cannot read the {coin} payments it has signed but not yet seen settle ({why}). To keep from spending their coins twice, new {coin} payments and swaps are refused. Restart dexd; if this stays, report it and keep the data folder as it is."))
+        };
+        let params = dex_chain::params(coin, self.settings.network).ok_or_else(|| DexError::new(ErrorCode::CoinNotSupported, "unsupported coin"))?;
+        let bytes = self.store.get_meta(&Self::pending_key(coin)).map_err(|e| unreadable(e.message))?.unwrap_or_default();
+        let mut out = Vec::new();
+        let mut rest = &bytes[..];
+        while !rest.is_empty() {
+            let len = rest.get(..4).map(|b| u32::from_le_bytes(b.try_into().expect("four bytes")) as usize).ok_or_else(|| unreadable("the list is cut short".into()))?;
+            let raw = rest.get(4..4usize.saturating_add(len)).ok_or_else(|| unreadable("the list is cut short".into()))?;
+            out.push(dex_chain::Tx::deserialize(raw, params).map_err(|e| unreadable(format!("a transaction is unreadable: {e}")))?);
+            rest = &rest[4 + len..];
+        }
+        map.insert(coin, out.clone());
+        Ok(out)
     }
 
     /// Replaces the pending list, saving it (fsynced by the store) before returning.
@@ -941,8 +953,8 @@ impl Node {
     }
 
     /// Coins promised to a pending payment: they are not spendable again.
-    fn reserved_outpoints(&self, coin: CoinId) -> std::collections::HashSet<dex_chain::OutPoint> {
-        self.pending_txs(coin).iter().flat_map(|t| t.inputs.iter().map(|i| i.prev)).collect()
+    fn reserved_outpoints(&self, coin: CoinId) -> Result<std::collections::HashSet<dex_chain::OutPoint>, DexError> {
+        Ok(self.pending_txs(coin)?.iter().flat_map(|t| t.inputs.iter().map(|i| i.prev)).collect())
     }
 
     /// Forgets pending payments whose coins a block has spent (settled or replaced), and sends the rest again.
@@ -953,7 +965,8 @@ impl Node {
             let coin = h.params.coin;
             let st = h.status();
             let caught_up = st.scanned_height.is_some_and(|s| s >= st.verified_height);
-            let pending = self.pending_txs(coin);
+            // unreadable: leave the saved list exactly as it is (the error is logged when loading)
+            let Ok(pending) = self.pending_txs(coin) else { continue };
             if pending.is_empty() {
                 continue;
             }
@@ -982,6 +995,8 @@ impl Node {
         let _one_at_a_time = self.send_lock.lock().await;
         let wallet = self.wallet.lock().await.wallet.clone().ok_or_else(locked)?;
         let h = self.handle(coin)?.clone();
+        // coins promised to earlier payments must be known before anything is chosen
+        self.pending_txs(coin)?;
         // while the wallet is still being read the balance is incomplete: a payment would be built from part of the coins
         self.require_wallet_read(coin)?;
         let p = h.params;
@@ -1023,7 +1038,7 @@ impl Node {
         }
 
         // Save the signed transaction and the used change address BEFORE it leaves this computer.
-        let mut pending = self.pending_txs(coin);
+        let mut pending = self.pending_txs(coin)?;
         pending.push(tx.clone());
         self.save_pending(coin, pending)?;
         if change.0 > 0 {
@@ -1050,7 +1065,7 @@ impl Node {
         let p = h.params;
         let net = self.settings.network;
         // coins that are mature and not promised to a pending payment
-        let reserved = self.reserved_outpoints(coin);
+        let reserved = self.reserved_outpoints(coin)?;
         let utxos: Vec<WalletUtxo> = h
             .utxos()
             .into_iter()
@@ -1080,7 +1095,7 @@ impl Node {
         let fee_rate = self.fee_per_kb(coin);
         let (tx, _utxos, change_script, change_index) = self.build_payment_tx(&wallet, coin, &h, to, amount, fee_rate)?;
         let change = tx.outputs.iter().any(|o| o.script_pubkey == change_script);
-        let mut pending = self.pending_txs(coin);
+        let mut pending = self.pending_txs(coin)?;
         pending.push(tx.clone());
         self.save_pending(coin, pending)?;
         if change {
@@ -1119,7 +1134,8 @@ impl Node {
         let dir = |received: u64, sent: u64| if sent == 0 { "received" } else if received >= sent { "self" } else { "sent" };
         let mut out = Vec::new();
         if before.is_none() {
-            for t in self.pending_txs(coin).iter().rev() {
+            // an unreadable list is reported by the balance; the confirmed history is still shown
+            for t in self.pending_txs(coin).unwrap_or_default().iter().rev() {
                 let sent: u64 = t.inputs.iter().filter_map(|i| h.value_of(&i.prev)).sum();
                 let received: u64 = t.outputs.iter().filter(|o| h.is_watched(&o.script_pubkey)).map(|o| o.value.0).sum();
                 out.push(WalletTx { txid: t.txid(h.params).to_string(), status: "pending".into(), height: None, confirmations: 0, direction: dir(received, sent).into(), net: signed(received, sent), received: Amount(received).format(d), sent: Amount(sent).format(d) });
