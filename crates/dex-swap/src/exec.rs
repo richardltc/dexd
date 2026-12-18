@@ -180,6 +180,28 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
+/// The wallet's rate for `size` bytes, times 1.5 for each of `steps`.
+fn scaled_fee(fee_per_kb: u64, steps: u32, size: u64) -> Amount {
+    let mut fee = fee_per_kb.saturating_mul(size) / 1000;
+    for _ in 0..steps.min(8) {
+        fee = fee.saturating_mul(3) / 2;
+    }
+    Amount(fee.max(1))
+}
+
+/// The fee of a spend of `size` bytes on its `attempt`th build (0 = the first): the wallet's rate, then each rebuild half
+/// as much again, and always at least the minimum relay fee for its size more than the one before. Nodes accept a
+/// replacement only if it pays that much on top of what it replaces (BIP125 rule 4); on a coin whose normal rate *is* the
+/// minimum (RDD, DIVI) half again would fall short.
+pub fn bump_fee(fee_per_kb: u64, min_relay_per_kb: u64, attempt: u32, size: u64) -> Amount {
+    let increment = min_relay_per_kb.saturating_mul(size).div_ceil(1000);
+    let mut fee = fee_per_kb.saturating_mul(size) / 1000;
+    for _ in 0..attempt.min(8) {
+        fee = (fee.saturating_mul(3) / 2).max(fee.saturating_add(increment));
+    }
+    Amount(fee.max(1))
+}
+
 fn purpose_key(p: BuildPurpose) -> &'static str {
     match p {
         BuildPurpose::FundA => "fund_a",
@@ -417,8 +439,9 @@ impl Swap {
         let Ok(key) = self.env.wallet.swap_key(coin, self.rec.swap_index) else { return false };
         let Ok(sk) = SecretKey::from_slice(&key[..]) else { return false };
         let Ok(to) = self.payout_script(purpose) else { return false };
-        // a fixed fee, set well above the normal rate because it cannot be raised later without the key
-        let fee = self.fee_for(coin, if claim { 2 } else { 3 }, SPEND_SIZE_ESTIMATE);
+        // a fixed fee, set well above the normal rate (2.25 times for a claim, 3.375 for a refund) because it cannot be
+        // raised later without the key. Not a rebuild of anything, so the steps between rebuilds (`bump_fee`) do not apply.
+        let fee = scaled_fee(self.env.wallet.fee_per_kb(coin).0, if claim { 2 } else { 3 }, SPEND_SIZE_ESTIMATE);
         let (skeleton, sig) = match presign_spend(p, utxo, &h, &sk, &to, fee, (self.env.clock)(), Self::spend_options(0), claim) {
             Ok(x) => x,
             Err(e) => {
@@ -581,11 +604,8 @@ impl Swap {
     }
 
     fn fee_for(&self, coin: CoinId, attempt: u32, size: u64) -> Amount {
-        let mut fee = self.env.wallet.fee_per_kb(coin).0.saturating_mul(size) / 1000;
-        for _ in 0..attempt.min(8) {
-            fee = fee.saturating_mul(3) / 2;
-        }
-        Amount(fee.max(1))
+        let min_relay = params(coin, self.rec.network).map(|p| p.min_relay_fee_per_kb.0).unwrap_or(0);
+        bump_fee(self.env.wallet.fee_per_kb(coin).0, min_relay, attempt, size)
     }
 
     async fn build(&mut self, purpose: BuildPurpose, attempt: u32, secret: Option<[u8; 32]>) -> Event {

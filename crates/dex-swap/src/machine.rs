@@ -433,8 +433,10 @@ fn advance(st: &mut SwapState, ctx: &StepContext, actions: &mut Vec<Action>) {
     let ct_b = ctx.conf_time(Side::B);
     let lock_deadline = timing::taker_lock_deadline(terms.t1, terms.t2, ct_b);
     let claim_deadline = timing::maker_claim_deadline(terms.t2, ct_b);
-    let a_refundable = ctx.a.chain_time >= terms.t1;
-    let b_refundable = ctx.b.chain_time >= terms.t2;
+    // A refund's lock time is the contract's refund time, and nodes take a time-locked transaction only once the median
+    // time of the last 11 blocks is past it (BIP113: MTP > nLockTime). At exactly the refund time it would be refused.
+    let a_refundable = ctx.a.chain_time > terms.t1;
+    let b_refundable = ctx.b.chain_time > terms.t2;
     let phase = st.phase.clone();
     match phase {
         // ---------------- maker ----------------

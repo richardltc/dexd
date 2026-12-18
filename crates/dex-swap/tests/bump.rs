@@ -155,3 +155,41 @@ fn saved_swaps_from_before_the_change_still_load() {
     let back: SwapState = ciborium::from_reader(&bytes[..]).unwrap();
     assert_eq!((back.attempt, back.broadcast_started, back.tx_first_sent), (3, true, None));
 }
+
+#[test]
+fn every_rebuild_pays_at_least_the_minimum_relay_fee_more_than_the_one_before() {
+    use dex_swap::exec::bump_fee;
+    use dex_types::{CoinId, Network};
+    let size = 400;
+    for coin in [CoinId::Btc, CoinId::Ltc, CoinId::Rdd, CoinId::Divi] {
+        let p = dex_chain::params(coin, Network::Mainnet).unwrap();
+        let (rate, min) = (p.default_fee_per_kb.0, p.min_relay_fee_per_kb.0);
+        let fees: Vec<u64> = (0..6).map(|a| bump_fee(rate, min, a, size).0).collect();
+        // BIP125 rule 4: a replacement pays at least the minimum relay fee for its own size on top of what it replaces
+        for w in fees.windows(2) {
+            assert!(w[1] >= w[0] + min * size / 1000, "{coin}: {fees:?}");
+            assert!(w[1] >= w[0] * 3 / 2, "{coin}: still at least half as much again: {fees:?}");
+        }
+    }
+    // RDD's normal rate is its minimum: half again (60,000) would be refused, so the first rebuild adds a whole minimum
+    assert_eq!(bump_fee(100_000, 100_000, 1, size).0, 80_000);
+    // where the rate is well above the minimum nothing changes: LTC, 10 times its minimum
+    assert_eq!(bump_fee(10_000, 1_000, 1, size).0, 6_000);
+}
+
+#[test]
+fn a_refund_waits_until_the_chain_time_is_past_the_refund_time() {
+    // nodes take a time-locked refund only once the median time is past its lock time (BIP113), not at it
+    let terms = make_terms();
+    let (a, b) = side_ctx_defaults();
+    let (mut st, _) = SwapState::new_maker(proposal(), terms.clone(), T0);
+    st.phase = Phase::WaitingToRefundA;
+    st.a = Some(HtlcObs { txid: [9; 32], vout: 0, value: proposal().amount_a, confirmations: 40, spend: None });
+    let at = |t: u32| StepContext { now: t, a: SideCtx { chain_time: t, ..a }, b: SideCtx { chain_time: t, ..b } };
+    let (st1, _) = step(&st, &Event::Tick, &at(terms.t1));
+    assert_eq!(st1.phase, Phase::WaitingToRefundA, "at exactly the refund time the refund would be refused");
+    let (st2, actions) = step(&st, &Event::Tick, &at(terms.t1 + 1));
+    assert_eq!(st2.phase, Phase::RefundingA { tx: None });
+    let (_, actions) = if actions.is_empty() { step(&st2, &Event::Tick, &at(terms.t1 + 1)) } else { (st2, actions) };
+    assert!(actions.iter().any(|x| matches!(x, Action::Build { purpose: BuildPurpose::RefundA, .. })), "{actions:?}");
+}
