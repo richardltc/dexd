@@ -16,12 +16,17 @@ fn maker_claiming(b: SideCtx) -> (SwapState, StepContext) {
 }
 
 /// Ticks every `dt` seconds for `secs`, answering builds at once (as the executor does) and optionally failing every
-/// broadcast (the executor then clears `last_action_at`). Returns (seconds since the start, what happened).
-fn run(mut st: SwapState, mut ctx: StepContext, secs: u32, dt: u32, broadcasts_fail: bool) -> (SwapState, Vec<(u32, String)>) {
-    let mut log = vec![];
+/// broadcast (the executor then clears `last_action_at`). With `seen_unconfirmed`, once a claim has been sent the chain
+/// shows it in the mempool, secret and all, and it never confirms. Returns (seconds since the start, what happened).
+fn run_seen(mut st: SwapState, mut ctx: StepContext, secs: u32, dt: u32, broadcasts_fail: bool, seen_unconfirmed: bool) -> (SwapState, Vec<(u32, String)>) {
+    let mut log: Vec<(u32, String)> = vec![];
     let start = ctx.now;
     while ctx.now - start <= secs {
         let mut events = vec![Event::Tick];
+        if seen_unconfirmed && log.iter().any(|(_, w)| w.starts_with("send")) {
+            let obs = HtlcObs { txid: [9; 32], vout: 0, value: 5_000, confirmations: 40, spend: Some(SpendObs { secret: Some(SECRET), confirmations: 0 }) };
+            events.push(Event::Observed { a: None, b: Some(obs) }); // popped first, so the tick sees it
+        }
         while let Some(ev) = events.pop() {
             let (next, actions) = step(&st, &ev, &ctx);
             st = next;
@@ -45,6 +50,10 @@ fn run(mut st: SwapState, mut ctx: StepContext, secs: u32, dt: u32, broadcasts_f
         ctx.now += dt;
     }
     (st, log)
+}
+
+fn run(st: SwapState, ctx: StepContext, secs: u32, dt: u32, broadcasts_fail: bool) -> (SwapState, Vec<(u32, String)>) {
+    run_seen(st, ctx, secs, dt, broadcasts_fail, false)
 }
 
 fn builds(log: &[(u32, String)]) -> Vec<(u32, String)> {
@@ -86,6 +95,26 @@ fn fast_chains_are_bumped_as_before() {
     let (_, log) = run(st, ctx, 1200, 15, false);
     let b = builds(&log);
     assert!(b[1].1 == "build 1" && (450..=480).contains(&b[1].0), "{log:?}");
+}
+
+#[test]
+fn a_claim_stuck_in_the_mempool_is_bumped_and_the_bump_is_sent() {
+    // The maker's own claim shows in the mempool with the secret, and stays there unconfirmed. Each rebuilt claim
+    // must still go out (replacing the stuck one), and the bumps must keep coming, or the claim could sit until T2.
+    let (_, d) = side_ctx_defaults();
+    let (st, ctx) = maker_claiming(SideCtx { target_secs: 600, min_conf: 6, ..d });
+    let (st, log) = run_seen(st, ctx, 6000, 30, false, true);
+    assert!(matches!(st.phase, Phase::ClaimingB { .. }), "still claiming: {:?}", st.phase);
+    let b = builds(&log);
+    assert!(b.len() >= 3 && b[1].1 == "build 1" && b[2].1 == "build 2", "{log:?}");
+    let first_send = |v: u8| log.iter().find(|(_, w)| *w == format!("send {v}")).map(|(t, _)| *t);
+    let (s1, s2) = (first_send(1).expect("bump 1 is sent"), first_send(2).expect("bump 2 is sent"));
+    assert!(s1 <= b[1].0 + 30, "bump 1 is sent at once: {log:?}");
+    assert!((s1 + 1800..=s1 + 1860).contains(&b[2].0), "the next bump comes three blocks after bump 1 was sent: {log:?}");
+    assert!(s2 <= b[2].0 + 30, "{log:?}");
+    // the stuck claim is also rebroadcast while it waits
+    let sent_v0 = log.iter().filter(|(_, w)| w == "send 0").count();
+    assert!(sent_v0 >= 3, "{log:?}");
 }
 
 #[test]

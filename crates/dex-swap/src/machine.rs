@@ -469,8 +469,16 @@ fn advance(st: &mut SwapState, ctx: &StepContext, actions: &mut Vec<Action>) {
                 Some(sp) if sp.secret.is_some_and(|s| hash_of(&s) == terms.secret_hash) => {
                     if sp.confirmations >= terms.n_b.max(1) {
                         st.go(Phase::Completed, "our claim is confirmed");
-                    } else if sp.confirmations == 0 && maybe_bump(st, ctx, Side::B, false) {
-                        want_build(st, ctx, BuildPurpose::ClaimB, None, actions);
+                    } else if sp.confirmations == 0 {
+                        // Our claim is seen but unconfirmed. Keep it going: bump the fee when it is stuck, and send
+                        // what we hold (the rebuilt claim, replacing the stuck one, or the same one again), which also
+                        // starts the next bump's clock. Otherwise a stuck claim could reach T2 and let the taker
+                        // refund B after learning the secret.
+                        if maybe_bump(st, ctx, Side::B, false) {
+                            want_build(st, ctx, BuildPurpose::ClaimB, None, actions);
+                        } else if let Some(raw) = tx {
+                            want_broadcast(st, ctx, Side::B, &raw, actions);
+                        }
                     }
                 }
                 Some(_) if !st.broadcast_started => st.go(Phase::WaitingToRefundA, "the taker refunded its coins before we claimed"),
