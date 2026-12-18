@@ -42,8 +42,15 @@ pub struct Peer {
     pub inbox: Vec<Message>,
 }
 
-/// A download of blocks may take this many times the per-message time limit in all.
-const BLOCKS_DEADLINE_FACTOR: u32 = 4;
+/// A whole request (a handshake, headers, a block, a download of blocks) may take this many times the per-message time
+/// limit in all. Each message has its own limit, but a peer that keeps sending other messages (pings, announcements)
+/// would otherwise keep a request waiting for ever.
+const DEADLINE_FACTOR: u32 = 4;
+/// The handshake's per-message limit counts at most this much towards its overall deadline (the mempool watcher waits
+/// 10 minutes for each message, but must not wait 40 for a greeting).
+const HANDSHAKE_STEP_MAX: Duration = Duration::from_secs(20);
+/// Most announcements kept for later while waiting for something else; the oldest go first.
+const MAX_INBOX: usize = 1000;
 
 impl Peer {
     /// Connects and completes the version handshake. Every step has a timeout.
@@ -67,7 +74,16 @@ impl Peer {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
         let our_nonce = u64::from_le_bytes(nonce);
         peer.send("version", &wire::version_payload(params, our_nonce, now, USER_AGENT, relay)).await?;
+        let limit = wait.min(HANDSHAKE_STEP_MAX).saturating_mul(DEADLINE_FACTOR);
+        let v = timeout(limit, peer.handshake(our_nonce)).await.map_err(|_| SpvError::Timeout("handshake (the peer kept the connection busy but did not greet us)"))??;
+        let seen = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        peer.info = PeerInfo { addr, version: v.version, services: v.services, user_agent: v.user_agent, start_height: v.start_height, time_offset: v.timestamp.saturating_sub(seen) };
+        Ok(peer)
+    }
 
+    /// Waits for the peer's `version` and `verack`, answering its `version` and pings.
+    async fn handshake(&mut self, our_nonce: u64) -> Result<RemoteVersion, SpvError> {
+        let peer = self;
         let (mut remote, mut got_verack): (Option<RemoteVersion>, bool) = (None, false);
         while remote.is_none() || !got_verack {
             let m = peer.read("handshake").await?;
@@ -86,10 +102,7 @@ impl Peer {
                 _ => {}
             }
         }
-        let v = remote.expect("set above");
-        let seen = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-        peer.info = PeerInfo { addr, version: v.version, services: v.services, user_agent: v.user_agent, start_height: v.start_height, time_offset: v.timestamp.saturating_sub(seen) };
-        Ok(peer)
+        Ok(remote.expect("set above"))
     }
 
     pub async fn send(&mut self, command: &str, payload: &[u8]) -> Result<(), SpvError> {
@@ -118,6 +131,14 @@ impl Peer {
     }
 
     /// The next message that matters, waiting at most the connection's time limit.
+    /// Keeps a message for `receive` later, dropping the oldest once `MAX_INBOX` are waiting.
+    fn keep(&mut self, m: Message) {
+        if self.inbox.len() >= MAX_INBOX {
+            self.inbox.remove(0);
+        }
+        self.inbox.push(m);
+    }
+
     pub async fn receive(&mut self) -> Result<Message, SpvError> {
         if !self.inbox.is_empty() {
             return Ok(self.inbox.remove(0));
@@ -133,6 +154,11 @@ impl Peer {
 
     /// Headers following the first locator hash the peer knows (at most 2000).
     pub async fn get_headers(&mut self, locator: &[Hash32]) -> Result<Vec<BlockHeader>, SpvError> {
+        let limit = self.wait.saturating_mul(DEADLINE_FACTOR);
+        timeout(limit, self.get_headers_inner(locator)).await.map_err(|_| SpvError::Timeout("headers (the peer kept the connection busy but did not send them)"))?
+    }
+
+    async fn get_headers_inner(&mut self, locator: &[Hash32]) -> Result<Vec<BlockHeader>, SpvError> {
         if self.params.header_format == dex_chain::HeaderFormat::DiviAccumulator {
             return self.get_headers_via_blocks(locator).await;
         }
@@ -143,7 +169,7 @@ impl Peer {
                 return parse_headers(&m.payload, self.params);
             }
             if m.command == "inv" {
-                self.inbox.push(m); // block announcements; handled by the caller later
+                self.keep(m); // block announcements; handled by the caller later
             }
         }
     }
@@ -208,7 +234,7 @@ impl Peer {
                     found.insert(h, block.header);
                 }
                 "notfound" => return Err(SpvError::Invalid("the peer does not have a block it announced".into())),
-                "inv" => self.inbox.push(m),
+                "inv" => self.keep(m),
                 _ => {}
             }
         }
@@ -237,6 +263,11 @@ impl Peer {
 
     /// Downloads one block and checks its merkle root. The block must have the hash asked for.
     pub async fn get_block(&mut self, hash: Hash32) -> Result<Block, SpvError> {
+        let limit = self.wait.saturating_mul(DEADLINE_FACTOR);
+        timeout(limit, self.get_block_inner(hash)).await.map_err(|_| SpvError::Timeout("a block (the peer kept the connection busy but did not send it)"))?
+    }
+
+    async fn get_block_inner(&mut self, hash: Hash32) -> Result<Block, SpvError> {
         self.send("getdata", &wire::inv_payload(&[(MSG_BLOCK, hash)])).await?;
         loop {
             let m = self.next("block").await?;
@@ -249,7 +280,7 @@ impl Peer {
                     return Ok(block);
                 }
                 "notfound" => return Err(SpvError::Invalid("the peer does not have that block".into())),
-                "inv" => self.inbox.push(m),
+                "inv" => self.keep(m),
                 _ => {}
             }
         }
@@ -262,7 +293,7 @@ impl Peer {
     /// transactions), so a peer that takes the request and never sends the blocks could otherwise keep this waiting
     /// for ever. The whole download therefore has its own limit.
     pub async fn get_blocks(&mut self, hashes: &[Hash32]) -> Result<Vec<Block>, SpvError> {
-        let limit = self.wait.saturating_mul(BLOCKS_DEADLINE_FACTOR);
+        let limit = self.wait.saturating_mul(DEADLINE_FACTOR);
         timeout(limit, self.get_blocks_inner(hashes)).await.map_err(|_| SpvError::Timeout("blocks (the peer kept the connection busy but did not send them)"))?
     }
 
@@ -282,7 +313,7 @@ impl Peer {
                     got.insert(hash, block);
                 }
                 "notfound" => return Err(SpvError::Invalid("the peer does not have that block".into())),
-                "inv" => self.inbox.push(m),
+                "inv" => self.keep(m),
                 _ => {}
             }
         }

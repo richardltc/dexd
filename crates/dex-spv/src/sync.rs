@@ -28,6 +28,8 @@ const REQUEST_WAIT: Duration = Duration::from_secs(20);
 const SCAN_PEERS: usize = 4;
 const SCAN_CHUNK: usize = 8;
 const POLL: Duration = Duration::from_secs(15);
+/// The most a broadcast waits for any one peer (connecting, greeting, sending and the pong after it).
+const BROADCAST_WAIT: Duration = if cfg!(test) { Duration::from_secs(2) } else { Duration::from_secs(30) };
 
 #[derive(Clone, Debug)]
 pub struct SyncConfig {
@@ -275,9 +277,13 @@ impl SyncHandle {
         let mut set = tokio::task::JoinSet::new();
         for addr in addrs {
             let (params, tx) = (self.params, tx.clone());
+            // one overall limit per peer: a slow or stalling peer must never hold up a claim or refund
             set.spawn(async move {
-                let mut peer = Peer::connect(addr, params, Duration::from_secs(10)).await?;
-                tokio::time::timeout(Duration::from_secs(10), peer.announce_tx(&tx)).await.map_err(|_| SpvError::Timeout("the transaction request"))?
+                let send = async {
+                    let mut peer = Peer::connect(addr, params, Duration::from_secs(10)).await?;
+                    peer.announce_tx(&tx).await
+                };
+                tokio::time::timeout(BROADCAST_WAIT, send).await.map_err(|_| SpvError::Timeout("the transaction request"))?
             });
         }
         let mut ok = 0;
@@ -1276,6 +1282,61 @@ mod tests {
         assert_eq!(lock(&s.chain).tip_hash(), rival_tip, "three groups against two: the rival is now the chain");
         assert_eq!(reorgs(&mut rx), 1);
         assert_eq!(st.verified_height, 170, "{st:?}");
+    }
+
+    /// A fake peer that greets and takes a transaction properly.
+    async fn honest_peer(p: &'static ChainParams) -> SocketAddr {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            while let Ok(m) = crate::wire::read_message(&mut s, p.magic).await {
+                let reply = match m.command.as_str() {
+                    "version" => {
+                        s.write_all(&crate::wire::frame(p.magic, "version", &crate::wire::version_payload(p, 43, 1_800_000_000, "/honest:1/", false))).await.unwrap();
+                        Some(("verack", vec![]))
+                    }
+                    "inv" => Some(("getdata", m.payload.clone())),
+                    "ping" => Some(("pong", m.payload.clone())),
+                    _ => None,
+                };
+                if let Some((cmd, payload)) = reply {
+                    s.write_all(&crate::wire::frame(p.magic, cmd, &payload)).await.unwrap();
+                }
+            }
+        });
+        addr
+    }
+
+    /// A fake peer that never greets: it pings every 50 ms, so no single message ever times out.
+    async fn stalling_peer(p: &'static ChainParams) -> SocketAddr {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            while s.write_all(&crate::wire::frame(p.magic, "ping", &[1; 8])).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        addr
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stalling_peer_cannot_hold_up_a_broadcast() {
+        let (s, _) = shared_with_chain(1);
+        let p = s.params;
+        let (good, bad) = (honest_peer(p).await, stalling_peer(p).await);
+        for (a, g) in [(good, 1), (bad, 2)] {
+            lock(&s.peers).insert(a, PeerView { group: g, height: 0, served_tip: None, time_offset: 0 });
+        }
+        let handle = SyncHandle { params: p, shared: Arc::new(s) };
+        let tx = dex_chain::Tx { version: 1, time: None, inputs: vec![], outputs: vec![dex_chain::TxOut { value: dex_types::Amount(1), script_pubkey: bitcoin::ScriptBuf::new() }], lock_time: 0 };
+        let t = Instant::now();
+        let r = tokio::time::timeout(Duration::from_secs(20), handle.broadcast(&tx)).await.expect("the broadcast hung on the stalling peer");
+        assert_eq!(r.ok(), Some(1), "sent through the honest peer");
+        assert!(t.elapsed() < BROADCAST_WAIT + Duration::from_secs(2), "took {:?}", t.elapsed());
     }
 
     #[test]
