@@ -9,7 +9,9 @@
 #   ./build.sh --no-upload     build only: do not publish a GitHub release
 #   ./build.sh --yes           publish without asking (the question comes before the build starts)
 #   ./build.sh --dry-run       build, then show what the release would be, but change nothing on GitHub
-#   ./build.sh --no-mac        leave the macOS programs out of the release (they are built by GitHub Actions)
+#   ./build.sh --mac           also have GitHub Actions build the macOS programs and put them in the release
+#                              (TEMPORARILY off by default: GitHub had no macOS runner free on 2026-12-18. To turn
+#                              it back on for good, set MAC=1 below. --no-mac is still accepted.)
 #   ./build.sh --make-key      make the release signing key once (kept outside the repository) and show its public half
 #
 # Releases are signed: SHA256SUMS.sig is a signature of SHA256SUMS made with the key in $DEX_RELEASE_KEY (default
@@ -35,7 +37,7 @@ cd "$(dirname "$0")"
 ROOT=$PWD
 export PATH="$ROOT/tools/zig:$HOME/.cargo/bin:$PATH"
 
-BUMP=1; TESTS=1; ONLY=""; UPLOAD=1; YES=0; DRY=0; MAKEKEY=0; MAC=1; PUSHED=0
+BUMP=1; TESTS=1; ONLY=""; UPLOAD=1; YES=0; DRY=0; MAKEKEY=0; MAC=0; PUSHED=0 # MAC=0: macOS is left out unless --mac is given (see the header)
 KEY="${DEX_RELEASE_KEY:-$HOME/.config/dexd/release-key.pem}"
 KEYS_RS=crates/dex-update/src/key.rs
 GH_USER="${DEX_GH_USER:-richardltc}"; GH_REPO="${DEX_GH_REPO:-richardltc/dexd}"
@@ -48,8 +50,9 @@ while [ $# -gt 0 ]; do
     --yes) YES=1 ;;
     --dry-run) DRY=1 ;;
     --make-key) MAKEKEY=1 ;;
+    --mac) MAC=1 ;;
     --no-mac) MAC=0 ;;
-    -h|--help) sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $1 (try --help)" >&2; exit 2 ;;
   esac
   shift
