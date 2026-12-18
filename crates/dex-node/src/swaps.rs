@@ -367,11 +367,15 @@ impl SwapWallet for NodeWallet {
         self.wallet()?.swap_secret(coin, self.0.settings.network, index, swap_id)
     }
 
-    fn receive_script(&self, coin: CoinId) -> Result<ScriptBuf, DexError> {
+    fn new_receive_script(&self, coin: CoinId) -> Result<ScriptBuf, DexError> {
         let w = self.wallet()?;
         let p = dex_chain::params(coin, self.0.settings.network).ok_or_else(|| DexError::new(ErrorCode::CoinNotSupported, "coin not supported"))?;
-        let addr = w.receive_address(coin, self.0.settings.network, self.0.next_index(coin)?)?;
+        let (addr, _) = self.0.hand_out_address(&w, coin)?;
         Ok(Address::parse(&addr, p)?.script_pubkey())
+    }
+
+    fn owns(&self, coin: CoinId, script: &ScriptBuf) -> bool {
+        self.0.handle(coin).is_ok_and(|h| h.is_watched(script))
     }
 
     fn fee_per_kb(&self, coin: CoinId) -> Amount {
@@ -1149,5 +1153,40 @@ mod steps_tests {
         assert_eq!(v[3].text, "Your DIVI is back with you");
         assert_eq!(states(&steps_of(&st(Role::Taker, Phase::Refunded))), ["done"; 5]);
         assert!(steps_of(&st(Role::Taker, Phase::Aborted)).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod payout_tests {
+    use super::*;
+    use crate::NodeSettings;
+    use dex_store::Store;
+    use dex_types::Network;
+    use dex_wallet::{KdfParams, Keystore};
+    use std::collections::HashMap;
+
+    const WORDS: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_swap_gets_its_own_address_and_the_wallet_page_never_hands_it_out_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("dexd.redb")).unwrap());
+        let keystore = Keystore::new(dir.path().join("wallet.dexw"), KdfParams::insecure_for_tests());
+        let node = Node::new(NodeSettings { data_dir: dir.path().into(), rpc_listen: "127.0.0.1:0".into(), network: Network::Regtest }, keystore, store);
+        node.start_chains(&[CoinId::Ltc], &HashMap::from([(CoinId::Ltc, vec![([127, 0, 0, 1], 9).into()])]));
+        node.wallet_restore("a-test-password".into(), WORDS.into()).await.unwrap();
+        let p = dex_chain::params(CoinId::Ltc, Network::Regtest).unwrap();
+        let w = NodeWallet(node.clone());
+
+        // two swaps running side by side
+        let (one, two) = (w.new_receive_script(CoinId::Ltc).unwrap(), w.new_receive_script(CoinId::Ltc).unwrap());
+        assert_ne!(one, two, "two swaps never pay the same address");
+        assert!(w.owns(CoinId::Ltc, &one) && w.owns(CoinId::Ltc, &two), "both are watched by the wallet");
+        // the Wallet page's next address is a third one
+        let shown = node.wallet_new_address(CoinId::Ltc).await.unwrap();
+        let shown_script = Address::parse(&shown.address, p).unwrap().script_pubkey();
+        assert!(shown_script != one && shown_script != two, "an address a swap uses is never handed out again");
+        assert_eq!(shown.index, 2);
+        assert_eq!(node.next_index(CoinId::Ltc).unwrap(), 3, "the counter was saved past all three");
     }
 }

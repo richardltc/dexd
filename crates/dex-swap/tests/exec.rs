@@ -27,11 +27,18 @@ struct FakeWallet {
     counter: AtomicU32,
     fund_nonce: AtomicU64,
     balance: AtomicU64,
+    /// Fresh addresses handed out to swaps.
+    handed_out: AtomicU32,
+    /// Fundings carry a change output back to `change_script`.
+    with_change: AtomicBool,
 }
 
 impl FakeWallet {
     fn new(who: u8) -> FakeWallet {
-        FakeWallet { locked: AtomicBool::new(false), who, counter: AtomicU32::new(0), fund_nonce: AtomicU64::new(1), balance: AtomicU64::new(10_000_000) }
+        FakeWallet { locked: AtomicBool::new(false), who, counter: AtomicU32::new(0), fund_nonce: AtomicU64::new(1), balance: AtomicU64::new(10_000_000), handed_out: AtomicU32::new(0), with_change: AtomicBool::new(false) }
+    }
+    fn change_script(&self) -> ScriptBuf {
+        p2pkh_script(&[self.who | 0x80; 20])
     }
     fn check(&self) -> Result<(), DexError> {
         if self.locked.load(Ordering::SeqCst) { Err(DexError::new(ErrorCode::WalletLocked, "the wallet is locked")) } else { Ok(()) }
@@ -56,9 +63,13 @@ impl SwapWallet for FakeWallet {
         self.check()?;
         Ok(self.derive("secret", coin, index, swap_id))
     }
-    fn receive_script(&self, _coin: CoinId) -> Result<ScriptBuf, DexError> {
+    fn new_receive_script(&self, _coin: CoinId) -> Result<ScriptBuf, DexError> {
         self.check()?;
+        self.handed_out.fetch_add(1, Ordering::SeqCst);
         Ok(p2pkh_script(&[self.who; 20]))
+    }
+    fn owns(&self, _coin: CoinId, script: &ScriptBuf) -> bool {
+        *script == p2pkh_script(&[self.who; 20]) || *script == self.change_script()
     }
     fn fee_per_kb(&self, _coin: CoinId) -> Amount {
         Amount(1000)
@@ -73,11 +84,15 @@ impl SwapWallet for FakeWallet {
         let mut txid = [0u8; 32];
         txid[..8].copy_from_slice(&n.to_le_bytes());
         txid[31] = self.who;
+        let mut outputs = vec![TxOut { value: amount, script_pubkey: script }];
+        if self.with_change.load(Ordering::SeqCst) {
+            outputs.push(TxOut { value: Amount(12_345), script_pubkey: self.change_script() });
+        }
         Ok(Tx {
             version: p.tx_version,
             time: p.has_ntime().then_some(T0),
             inputs: vec![TxIn { prev: OutPoint { txid: Txid(txid), vout: 0 }, script_sig: ScriptBuf::new(), sequence: 0xffff_fffe, witness: vec![] }],
-            outputs: vec![TxOut { value: amount, script_pubkey: script }],
+            outputs,
             lock_time: 0,
         })
     }
@@ -391,6 +406,53 @@ async fn a_refund_signed_ahead_follows_a_funding_whose_txid_changed() {
     w.a.watch(&[p2pkh_script(&[1; 20])], 0).await.unwrap();
     let back: u64 = w.a.utxos(&[p2pkh_script(&[1; 20])]).await.unwrap().iter().map(|u| u.value.0).sum();
     assert!(back > AMOUNT_A - 10_000, "the coins came back without the wallet being unlocked");
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
+
+#[tokio::test]
+async fn each_spend_pays_one_address_chosen_once_however_often_it_is_built() {
+    let w = world("payout-once");
+    // both parties restart from disk before every step: the addresses must come from the record, not be asked for again
+    let (maker, taker) = run(&w, true, 2000, u32::MAX).await;
+    assert_eq!((maker.rec.state.phase.clone(), taker.rec.state.phase.clone()), (Phase::Completed, Phase::Completed));
+    // one address for the claim and one for the refund (these fundings have no change), each asked for once
+    assert_eq!(w.wallets[0].handed_out.load(Ordering::SeqCst), 2, "maker");
+    assert_eq!(w.wallets[1].handed_out.load(Ordering::SeqCst), 2, "taker");
+    assert_eq!(maker.rec.payout.keys().map(String::as_str).collect::<Vec<_>>(), ["claim_b", "refund_a"]);
+    assert_eq!(taker.rec.payout.keys().map(String::as_str).collect::<Vec<_>>(), ["claim_a", "refund_b"]);
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
+
+#[tokio::test]
+async fn a_refund_goes_back_to_the_fundings_own_change_address() {
+    let w = world("payout-change");
+    w.wallets[0].with_change.store(true, Ordering::SeqCst);
+    let (maker, _taker) = run(&w, true, 2000, 3).await;
+    assert_eq!(maker.rec.state.phase, Phase::Refunded, "{:?}", maker.rec.state.reason);
+    let change = w.wallets[0].change_script();
+    assert_eq!(maker.rec.payout.get("refund_a"), Some(&change.to_bytes()), "the refund pays the funding's change address");
+    assert_eq!(w.wallets[0].handed_out.load(Ordering::SeqCst), 0, "no fresh address was used (the taker never locked, so there was nothing to claim)");
+    let f = maker.rec.fund_a.clone().unwrap();
+    let refund = w.a.spend_of(&OutPoint { txid: Txid(f.txid), vout: f.vout }).await.unwrap().expect("refunded");
+    assert_eq!(refund.tx.outputs[0].script_pubkey, change);
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
+
+#[tokio::test]
+async fn swap_records_saved_before_payout_addresses_still_load() {
+    let w = world("payout-old");
+    let (maker, _taker) = run(&w, false, 2000, 3).await;
+    // the record as an older dexd wrote it: no `payout` field
+    let mut v: ciborium::Value = ciborium::Value::serialized(&maker.rec).unwrap();
+    let ciborium::Value::Map(fields) = &mut v else { panic!("a record is a map") };
+    let before = fields.len();
+    fields.retain(|(k, _)| k.as_text() != Some("payout"));
+    assert_eq!(fields.len(), before - 1);
+    let mut bytes = vec![];
+    ciborium::into_writer(&v, &mut bytes).unwrap();
+    let back: Record = ciborium::from_reader(&bytes[..]).unwrap();
+    assert!(back.payout.is_empty());
+    assert_eq!(back.presigned, maker.rec.presigned);
     let _ = std::fs::remove_dir_all(&w.dir);
 }
 

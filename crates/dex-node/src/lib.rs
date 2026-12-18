@@ -89,6 +89,9 @@ pub struct Node {
     pending: std::sync::Mutex<HashMap<CoinId, Vec<dex_chain::Tx>>>,
     /// Coins whose pending list could not be read, so the error is logged once, not on every balance request.
     pending_unreadable: std::sync::Mutex<std::collections::HashSet<CoinId>>,
+    /// Held while the next receive index is read and moved on, so two callers never get the same address and the gap
+    /// extension never moves it back.
+    addr_lock: std::sync::Mutex<()>,
     /// Only one send runs at a time, so two sends never pick the same coins.
     send_lock: Mutex<()>,
     swaps: SwapHub,
@@ -141,6 +144,7 @@ impl Node {
             scan_saver_started: std::sync::atomic::AtomicBool::new(false),
             pending: std::sync::Mutex::new(HashMap::new()),
             pending_unreadable: Default::default(),
+            addr_lock: Default::default(),
             send_lock: Mutex::new(()),
             swaps: SwapHub::default(),
             orders: OrdersHub::default(),
@@ -705,8 +709,18 @@ impl Node {
             if (recv, chg) == (old_recv, old_chg) {
                 return;
             }
-            let _ = n.store.set_meta(&format!("addr.next.{}", coin.ticker()), &recv.to_le_bytes());
-            let _ = n.store.set_meta(&format!("change.next.{}", coin.ticker()), &chg.to_le_bytes());
+            {
+                // only ever forwards: an address handed out meanwhile (to the Wallet page or a swap) is never given again
+                let _one = n.addr_lock.lock().unwrap_or_else(|e| e.into_inner());
+                recv = recv.max(n.next_index(coin).unwrap_or(0));
+                chg = chg.max(n.next_change_index(coin).unwrap_or(0));
+                for (key, v) in [("addr.next", recv), ("change.next", chg)] {
+                    if let Err(e) = n.store.set_meta(&format!("{key}.{}", coin.ticker()), &v.to_le_bytes()) {
+                        tracing::error!("{coin}: cannot save how far the wallet's addresses are used ({}); the addresses beyond are not watched until the next start", e.message);
+                        return;
+                    }
+                }
+            }
             let scripts: Vec<_> = n.wallet_scripts(&wallet, h).into_iter().map(|(s, _, _)| s).collect();
             tracing::info!("{coin}: coins found up to address {}; now watching {} addresses", recv.max(chg), scripts.len());
             // the new addresses may have been paid in blocks already read
@@ -801,6 +815,14 @@ impl Node {
     /// so an address is never given twice.
     pub async fn wallet_new_address(&self, coin: CoinId) -> Result<NewAddress, DexError> {
         let wallet = self.wallet.lock().await.wallet.clone().ok_or_else(locked)?;
+        let (address, index) = self.hand_out_address(&wallet, coin)?;
+        Ok(NewAddress { coin: coin.ticker().into(), address, index, qr: None })
+    }
+
+    /// Hands out the next unused receive address: the counter is moved on and saved before the address is returned, and
+    /// the gap after it is watched. Used by the Wallet page and by swaps (each swap's claim gets one of its own).
+    pub(crate) fn hand_out_address(&self, wallet: &Wallet, coin: CoinId) -> Result<(String, u32), DexError> {
+        let _one = self.addr_lock.lock().unwrap_or_else(|e| e.into_inner());
         let h = self.handle(coin)?;
         let index = self.next_index(coin)?;
         let address = wallet.receive_address(coin, self.settings.network, index)?;
@@ -815,7 +837,7 @@ impl Node {
             }
         }
         h.watch(&scripts, 0, false);
-        Ok(NewAddress { coin: coin.ticker().into(), address, index, qr: None })
+        Ok((address, index))
     }
 
     /// How far dexd's reading of the blocks for this coin's wallet has come, in percent, or `None` once it is level with

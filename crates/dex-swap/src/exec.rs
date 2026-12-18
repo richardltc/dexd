@@ -28,8 +28,11 @@ pub trait SwapWallet: Send + Sync {
     fn next_swap_index(&self) -> Result<u32, DexError>;
     fn swap_key(&self, coin: CoinId, index: u32) -> Result<Zeroizing<[u8; 32]>, DexError>;
     fn swap_secret(&self, coin: CoinId, index: u32, swap_id: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, DexError>;
-    /// Where claimed and refunded coins go.
-    fn receive_script(&self, coin: CoinId) -> Result<ScriptBuf, DexError>;
+    /// A receive address never handed out before, moved past (and saved) before it is returned, so nothing else is given
+    /// it. A swap asks once for its claim (and for its refund only when the funding had no change), and keeps it.
+    fn new_receive_script(&self, coin: CoinId) -> Result<ScriptBuf, DexError>;
+    /// Is this one of the wallet's own scripts (to recognise the change of a funding transaction)?
+    fn owns(&self, coin: CoinId, script: &ScriptBuf) -> bool;
     fn fee_per_kb(&self, coin: CoinId) -> Amount;
     /// Builds and signs a transaction paying exactly `amount` to `script` from the wallet's coins, and reserves
     /// the inputs it spends. Returns `InsufficientFunds` when the wallet cannot pay.
@@ -79,6 +82,12 @@ pub struct Record {
     /// restarts and nobody unlocks the wallet in time. Keyed by `purpose_key`.
     #[serde(default)]
     pub presigned: BTreeMap<String, Presigned>,
+    /// Where each of our spends pays, keyed by `purpose_key`, chosen once and kept: every rebuild, fee bump and spend
+    /// signed ahead pays the same address. A refund goes back to the funding's own change address (already used, and
+    /// already linked to this swap on the chain); a claim gets a fresh address. Never the next address the Wallet page
+    /// would hand out, and never one another swap uses. (Records saved before this choose on first use.)
+    #[serde(default)]
+    pub payout: BTreeMap<String, Vec<u8>>,
 }
 
 /// A claim or refund signed in advance. The signature does not cover the unlock script, so for a claim the secret
@@ -274,7 +283,7 @@ impl Swap {
         let terms = Terms { secret_hash, maker_refund_pk_a: pubkey(&ka)?, maker_recipient_pk_b: pubkey(&kb)?, t1, t2, n_a, n_b };
         let now = (env.clock)();
         let (state, actions) = SwapState::new_maker(proposal, terms, now);
-        let rec = Record { state, swap_index: idx, network: env.network, fund_a: None, fund_b: None, watch_from: [ta.height.saturating_sub(6), tb.height.saturating_sub(6)], presigned: BTreeMap::new() };
+        let rec = Record { state, swap_index: idx, network: env.network, fund_a: None, fund_b: None, watch_from: [ta.height.saturating_sub(6), tb.height.saturating_sub(6)], presigned: BTreeMap::new(), payout: BTreeMap::new() };
         let mut swap = Swap { env, rec };
         swap.save("created")?;
         swap.run_actions(actions).await?;
@@ -289,7 +298,7 @@ impl Swap {
         let proposal = Proposal { swap_id, order_id, coin_a, coin_b, amount_a, amount_b, taker_recipient_pk_a: pubkey(&ka)?, taker_refund_pk_b: pubkey(&kb)? };
         let (ta, tb) = (env.a.tip().await.map_err(chain_err)?, env.b.tip().await.map_err(chain_err)?);
         let (state, actions) = SwapState::new_taker(proposal, (env.clock)());
-        let rec = Record { state, swap_index: idx, network: env.network, fund_a: None, fund_b: None, watch_from: [ta.height.saturating_sub(6), tb.height.saturating_sub(6)], presigned: BTreeMap::new() };
+        let rec = Record { state, swap_index: idx, network: env.network, fund_a: None, fund_b: None, watch_from: [ta.height.saturating_sub(6), tb.height.saturating_sub(6)], presigned: BTreeMap::new(), payout: BTreeMap::new() };
         let mut swap = Swap { env, rec };
         swap.save("created")?;
         swap.run_actions(actions).await?;
@@ -407,7 +416,7 @@ impl Swap {
         let (Ok(p), Some(h)) = (params(coin, self.rec.network), self.htlc(side)) else { return false };
         let Ok(key) = self.env.wallet.swap_key(coin, self.rec.swap_index) else { return false };
         let Ok(sk) = SecretKey::from_slice(&key[..]) else { return false };
-        let Ok(to) = self.env.wallet.receive_script(coin) else { return false };
+        let Ok(to) = self.payout_script(purpose) else { return false };
         // a fixed fee, set well above the normal rate because it cannot be raised later without the key
         let fee = self.fee_for(coin, if claim { 2 } else { 3 }, SPEND_SIZE_ESTIMATE);
         let (skeleton, sig) = match presign_spend(p, utxo, &h, &sk, &to, fee, (self.env.clock)(), Self::spend_options(0), claim) {
@@ -430,6 +439,18 @@ impl Swap {
         }
         self.rec.presigned.insert(name.to_string(), Presigned { skeleton: skeleton.serialize(p), sig, secret, value: utxo.1.0 });
         true
+    }
+
+    /// Where the spend `purpose` pays: the address chosen for it before, or a fresh one from the wallet, kept in the
+    /// record (the caller saves) so every later build of it pays the same address.
+    fn payout_script(&mut self, purpose: BuildPurpose) -> Result<ScriptBuf, DexError> {
+        let key = purpose_key(purpose);
+        if let Some(s) = self.rec.payout.get(key) {
+            return Ok(ScriptBuf::from_bytes(s.clone()));
+        }
+        let s = self.env.wallet.new_receive_script(self.coin(purpose.side()))?;
+        self.rec.payout.insert(key.to_string(), s.to_bytes());
+        Ok(s)
     }
 
     /// Signs ahead every spend of ours whose funding output is known and that is not signed yet.
@@ -589,9 +610,14 @@ impl Swap {
                 if !pays {
                     return Err(("the funding transaction does not pay the contract".into(), true));
                 }
+                // the refund goes back to this funding's change address, if it has one of ours
+                let refund = if side == Side::A { BuildPurpose::RefundA } else { BuildPurpose::RefundB };
+                let mut change = tx.outputs.iter().filter(|o| o.script_pubkey != script_pubkey(p, &h) && self.env.wallet.owns(coin, &o.script_pubkey));
+                if let (Some(c), None) = (change.next(), change.next()) {
+                    self.rec.payout.insert(purpose_key(refund).to_string(), c.script_pubkey.to_bytes());
+                }
                 // sign our refund of this funding now, before it is even broadcast, while the wallet is surely unlocked
                 if let Some(vout) = tx.outputs.iter().position(|o| o.script_pubkey == script_pubkey(p, &h) && o.value.0 == amount) {
-                    let refund = if side == Side::A { BuildPurpose::RefundA } else { BuildPurpose::RefundB };
                     self.presign(refund, (OutPoint { txid: tx.txid(p), vout: vout as u32 }, Amount(amount)));
                 }
                 Ok(tx.serialize(p))
@@ -610,7 +636,7 @@ impl Swap {
                     Err(e) => return Err(soft(e)),
                 };
                 let sk = SecretKey::from_slice(&key[..]).map_err(|_| ("invalid swap key".to_string(), true))?;
-                let to = self.env.wallet.receive_script(coin).map_err(soft)?;
+                let to = self.payout_script(purpose).map_err(soft)?;
                 // never more than half of what the contract holds: a high fee is better than losing everything, but not
                 // better than keeping half
                 let fee = Amount(self.fee_for(coin, attempt, SPEND_SIZE_ESTIMATE).0.min(fund.value / 2));
