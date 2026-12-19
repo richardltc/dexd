@@ -887,6 +887,8 @@ pub struct PeerDto {
     pub peer_id: String,
     pub address: String,
     pub direction: String,
+    /// What the peer calls itself, such as `dexd/0.1.28`; absent until it has said so.
+    pub version: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -973,7 +975,7 @@ impl Node {
         Ok(NetInfoDto {
             peer_id: i.peer_id.to_string(),
             listen_addrs: i.listen_addrs.iter().map(|a| format!("{a}/p2p/{}", i.peer_id)).collect(),
-            peers: i.peers.iter().map(|p| PeerDto { peer_id: p.peer_id.to_string(), address: p.address.to_string(), direction: if p.outbound { "outbound" } else { "inbound" }.into() }).collect(),
+            peers: i.peers.iter().map(|p| PeerDto { peer_id: p.peer_id.to_string(), address: p.address.to_string(), direction: if p.outbound { "outbound" } else { "inbound" }.into(), version: p.version.clone() }).collect(),
             reachability: i.nat.clone(),
             external_addrs: i.external_addrs.iter().map(|a| a.to_string()).collect(),
             relays: i.relays.iter().map(|r| r.to_string()).collect(),

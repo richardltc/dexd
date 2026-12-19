@@ -162,7 +162,7 @@ The peer network listens on `[p2p] listen` in `dexd.toml` (default `/ip4/0.0.0.0
 
 | Method | Params | Result |
 |---|---|---|
-| `net.info` | | `{peer_id, listen_addrs, peers}`. `listen_addrs` end in `/p2p/<peer_id>` and can be given to another dexd. `peers` lists `{peer_id, address, direction}`. |
+| `net.info` | | `{peer_id, listen_addrs, peers}`. `listen_addrs` end in `/p2p/<peer_id>` and can be given to another dexd. `peers` lists `{peer_id, address, direction, version}`; `version` is what the peer calls itself (`dexd/0.1.28`) and is absent until it has said so (a moment after connecting). |
 | `net.connect` | `address` (`203.0.113.5:7651`, or a full address ending in `/p2p/<peer id>`, which also checks who answers) | The peer's id. Connects now. A dexd on another network (mainnet, testnet, regtest) is refused. |
 
 When swaps are sent over the network, only messages from a swap's own counterparty are accepted. Messages are acknowledged by the peer; sending retries for 2 minutes in the background.

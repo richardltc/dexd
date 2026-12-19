@@ -2043,7 +2043,7 @@ async function viewHome() {
   const names = coinNames();
   const pairs = pairsOf(names);
   const books = new Map(); // pair -> its book, as last read
-  let mineList = [], swaps = [], balances = [], peerCount = null, trades = null; // trades: finished swaps seen on the network (null: not read yet)
+  let mineList = [], swaps = [], balances = [], peerCount = null, peerVersions = null, trades = null; // trades: finished swaps seen on the network (null: not read yet)
   const head = h("div", { class: "hm-head" });
   const tiles = h("section", { class: "hm-tiles", "aria-label": "What is on offer, coin by coin" });
   const swapBox = h("section", { class: "card hm-swap" });
@@ -2176,6 +2176,53 @@ async function viewHome() {
       })),
       h("p", { class: "hm-more" }, h("a", { href: "#/offers" }, mineList.length > 4 ? `All ${mineList.length} offers` : "My Offers"), " · ", h("a", { href: "#/markets" }, "Make an offer")));
   }
+  /** A small pie of which dexd versions the connected peers run, with a legend that carries the numbers (the colours are never the only clue). */
+  function versionPie() {
+    if (!peerVersions || !peerVersions.length) return null;
+    const own = S.info?.version;
+    const count = new Map();
+    for (const v of peerVersions) {
+      const name = v ? v.replace(/^dexd\//, "") : null; // null: has not said yet
+      count.set(name, (count.get(name) || 0) + 1);
+    }
+    const newest = (a, b) => (a === null) - (b === null) || b.localeCompare(a, undefined, { numeric: true });
+    const rows = [...count.entries()].sort((a, b) => newest(a[0], b[0]));
+    const total = peerVersions.length;
+    const colours = ["#2f6fed", "#e8833a", "#2fa36b", "#9b59d0", "#d6477a", "#c9a227"];
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    for (const [k, v] of Object.entries({ viewBox: "-1 -1 2 2", width: 96, height: 96, role: "img", "aria-label": `Versions of the ${total} connected dexds: ` + rows.map(([v, n]) => `${n} on ${v ?? "unknown"}`).join(", "), class: "hm-pie" })) svg.setAttribute(k, v);
+    // drawn as SVG: the page's content security policy allows no inline style attributes
+    const swatch = (fill) => {
+      const s = document.createElementNS(ns, "svg");
+      for (const [k, v] of Object.entries({ viewBox: "0 0 10 10", width: 12, height: 12, "aria-hidden": "true", class: "hm-swatch" })) s.setAttribute(k, v);
+      const r = document.createElementNS(ns, "rect");
+      for (const [k, v] of Object.entries({ width: 10, height: 10, rx: 2, fill })) r.setAttribute(k, v);
+      s.append(r);
+      return s;
+    };
+    const colour = (i, name) => (name === null ? "#8a919e" : colours[i % colours.length]);
+    let a0 = -Math.PI / 2;
+    rows.forEach(([name, n], i) => {
+      const part = (n / total) * 2 * Math.PI;
+      const el = document.createElementNS(ns, rows.length === 1 ? "circle" : "path");
+      if (rows.length === 1) for (const [k, v] of Object.entries({ cx: 0, cy: 0, r: 1 })) el.setAttribute(k, v);
+      else {
+        const a1 = a0 + part;
+        el.setAttribute("d", `M0 0 L${Math.cos(a0).toFixed(4)} ${Math.sin(a0).toFixed(4)} A1 1 0 ${part > Math.PI ? 1 : 0} 1 ${Math.cos(a1).toFixed(4)} ${Math.sin(a1).toFixed(4)} Z`);
+        el.setAttribute("stroke", "var(--card)");
+        el.setAttribute("stroke-width", "0.03");
+        a0 = a1;
+      }
+      el.setAttribute("fill", colour(i, name));
+      svg.append(el);
+    });
+    const legend = h("ul", { class: "hm-legend" }, rows.map(([name, n], i) => h("li", {},
+      swatch(colour(i, name)),
+      h("strong", { class: "num" }, name ?? "not known yet"), name && name === own ? h("span", { class: "tag" }, "you") : null,
+      h("span", { class: "muted" }, ` ${n} (${Math.round((n / total) * 100)}%)`))));
+    return h("div", { class: "hm-versions" }, svg, h("div", {}, h("h3", {}, "Versions the connected dexds run"), legend));
+  }
   /** How the network looks from here. Finished swaps are the only swaps dexd can know of (it checks each on both chains),
    * and only those whose people chose to share them, so the figures say "seen". */
   function drawNet() {
@@ -2185,6 +2232,7 @@ async function viewHome() {
     const fig = (label, value) => h("div", { class: "hm-fig" }, h("strong", { class: "num" }, value === null ? "…" : String(value)), h("span", { class: "muted" }, label));
     netBox.replaceChildren(h("h2", {}, "The network"),
       h("div", { class: "hm-figs" }, fig(peerCount === 1 ? "other dexd connected" : "other dexds connected", peerCount), fig(offersOpen === 1 ? "offer open" : "offers open", offersOpen), fig("swaps finished in the last 24 hours", since(86400)), fig("swaps finished in the last 7 days", since(7 * 86400))),
+      versionPie(),
       h("p", { class: "muted hm-note" }, "As seen by this dexd. Swaps in progress are private between the two people in them, so only finished swaps are counted, and only those their people chose to share. Each one is checked on both blockchains."));
   }
   function drawAll() { drawHead(); drawTiles(); drawSwaps(); drawDone(); drawOffers(); drawNet(); }
@@ -2194,10 +2242,10 @@ async function viewHome() {
       rpc("wallet.balance").catch(() => balances),
       rpc("orders.list").catch(() => mineList),
       rpc("swaps.list").catch(() => swaps),
-      rpc("net.info").then((n) => (n.peers || []).length).catch(() => null),
+      rpc("net.info").then((n) => n.peers || []).catch(() => null),
       rpc("trades.recent", { limit: 1000 }).then((r) => r.trades || []).catch(() => trades),
     ]);
-    balances = bs; mineList = ml; swaps = sw; peerCount = peers; trades = tr;
+    balances = bs; mineList = ml; swaps = sw; peerCount = peers ? peers.length : null; peerVersions = peers ? peers.map((x) => x.version ?? null) : null; trades = tr;
     drawAll();
     await Promise.all(pairs.map(async (p) => {
       await rpc("book.watch", { pair: p }).catch(() => {}); // starts listening for this pair's offers

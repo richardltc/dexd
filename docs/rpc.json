@@ -2313,6 +2313,17 @@
           },
           "direction": {
             "type": "string"
+          },
+          "version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the peer calls itself, such as `dexd/0.1.28`; absent until it has said so."
           }
         },
         "required": [

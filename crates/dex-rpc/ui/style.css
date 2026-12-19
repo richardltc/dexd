@@ -360,6 +360,12 @@ details.why p { margin: .35rem 0 0; }
 .hm-figs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1rem; }
 .hm-fig { display: flex; flex-direction: column; gap: .1rem; font-size: .9rem; }
 .hm-fig strong { font-size: 1.7rem; letter-spacing: -.02em; line-height: 1.2; }
+.hm-versions { display: flex; align-items: center; gap: 1.2rem; margin-top: 1.1rem; padding-top: 1rem; border-top: 1px solid var(--line); }
+.hm-versions h3 { margin: 0 0 .3rem; font-size: .95rem; font-weight: 600; }
+.hm-pie { flex: none; }
+.hm-legend { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: .25rem 1.2rem; font-size: .9rem; }
+.hm-legend li { display: flex; align-items: center; gap: .4rem; }
+.hm-swatch { flex: none; }
 .hm-note { margin: .8rem 0 0; font-size: .88rem; max-width: 70ch; }
 @media (max-width: 700px) { .hm-figs { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .9rem; } }
 .sidenote { margin: .5rem 0 0; font-size: .92rem; }

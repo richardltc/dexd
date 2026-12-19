@@ -115,6 +115,8 @@ pub struct PeerInfo {
     pub address: Multiaddr,
     /// True when we dialled it.
     pub outbound: bool,
+    /// What it calls itself (`dexd/0.1.28`), known once it has said so; `None` before that.
+    pub version: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -976,7 +978,7 @@ fn on_command(swarm: &mut Swarm<Behaviour>, st: &mut State, c: Cmd) {
         Cmd::Info { reply } => {
             let mut listen = st.listen.clone();
             listen.sort();
-            let _ = reply.send(NetInfo { peer_id: *swarm.local_peer_id(), listen_addrs: listen, peers: st.peers.values().cloned().collect(), known: st.known.values().cloned().collect(), nat: nat_name(&st.nat).into(), external_addrs: st.external.clone(), relays: st.relayed.iter().cloned().collect(), bans: st.rep.bans(st.now()) });
+            let _ = reply.send(NetInfo { peer_id: *swarm.local_peer_id(), listen_addrs: listen, peers: st.peers.values().map(|p| PeerInfo { version: st.versions.get(&p.peer_id).cloned(), ..p.clone() }).collect(), known: st.known.values().cloned().collect(), nat: nat_name(&st.nat).into(), external_addrs: st.external.clone(), relays: st.relayed.iter().cloned().collect(), bans: st.rep.bans(st.now()) });
         }
         Cmd::Remember { addr } => {
             let me = *swarm.local_peer_id();
@@ -1210,7 +1212,7 @@ fn on_event(swarm: &mut Swarm<Behaviour>, st: &mut State, out: &Out, id_proto: &
                 }
                 let _ = w.send(Ok(peer_id));
             }
-            let is_new = st.peers.insert(peer_id, PeerInfo { peer_id, address, outbound }).is_none();
+            let is_new = st.peers.insert(peer_id, PeerInfo { peer_id, address, outbound, version: None }).is_none();
             st.backoff.remove(&peer_id);
             if is_new {
                 tracing::info!("p2p: connected to {peer_id}");
@@ -1542,7 +1544,7 @@ mod pex_tests {
         known.insert(asker, direct(asker, 3));
         let mut connected = HashMap::new();
         for p in [alive_direct, alive_relayed, asker] {
-            connected.insert(p, PeerInfo { peer_id: p, address: known[&p].clone(), outbound: true });
+            connected.insert(p, PeerInfo { peer_id: p, address: known[&p].clone(), outbound: true, version: None });
         }
         let shared = pex_share(&known, &connected, asker, false);
         let has = |a: &Multiaddr| shared.contains(&a.to_string());
