@@ -2176,52 +2176,82 @@ async function viewHome() {
       })),
       h("p", { class: "hm-more" }, h("a", { href: "#/offers" }, mineList.length > 4 ? `All ${mineList.length} offers` : "My Offers"), " · ", h("a", { href: "#/markets" }, "Make an offer")));
   }
-  /** A small pie of which dexd versions the connected peers run, with a legend that carries the numbers (the colours are never the only clue). */
-  function versionPie() {
-    if (!peerVersions || !peerVersions.length) return null;
-    const own = S.info?.version;
-    const count = new Map();
-    for (const v of peerVersions) {
-      const name = v ? v.replace(/^dexd\//, "") : null; // null: has not said yet
-      count.set(name, (count.get(name) || 0) + 1);
-    }
-    const newest = (a, b) => (a === null) - (b === null) || b.localeCompare(a, undefined, { numeric: true });
-    const rows = [...count.entries()].sort((a, b) => newest(a[0], b[0]));
-    const total = peerVersions.length;
-    const colours = ["#2f6fed", "#e8833a", "#2fa36b", "#9b59d0", "#d6477a", "#c9a227"];
+  /** The connected dexds count together with a small donut of which versions they run (the legend carries the numbers, so colours are never the only clue). */
+  function peersSection() {
+    const label = peerCount === 1 ? "Other dexd connected" : "Other dexds connected";
+    const heading = h("h3", {}, h("span", { class: "sr-only" }, peerCount === null ? "" : `${peerCount} `), label);
     const ns = "http://www.w3.org/2000/svg";
+    const hasPeers = peerVersions && peerVersions.length > 0;
     const svg = document.createElementNS(ns, "svg");
-    for (const [k, v] of Object.entries({ viewBox: "-1 -1 2 2", width: 96, height: 96, role: "img", "aria-label": `Versions of the ${total} connected dexds: ` + rows.map(([v, n]) => `${n} on ${v ?? "unknown"}`).join(", "), class: "hm-pie" })) svg.setAttribute(k, v);
+    let rows = [];
+    let total = 0;
+    const colours = ["#2f6fed", "#e8833a", "#2fa36b", "#9b59d0", "#d6477a", "#c9a227"];
+    const colour = (i, name) => (name === null ? "#8a919e" : colours[i % colours.length]);
+
+    if (hasPeers) {
+      const countByVersion = new Map();
+      for (const v of peerVersions) {
+        const name = v ? v.replace(/^dexd\//, "") : null; // null: has not said yet
+        countByVersion.set(name, (countByVersion.get(name) || 0) + 1);
+      }
+      const newest = (a, b) => (a === null) - (b === null) || b.localeCompare(a, undefined, { numeric: true });
+      rows = [...countByVersion.entries()].sort((a, b) => newest(a[0], b[0]));
+      total = peerVersions.length;
+    }
+
+    const aria = hasPeers
+      ? `Versions of the ${total} connected dexds: ` + rows.map(([v, n]) => `${n} on ${v ?? "unknown"}`).join(", ")
+      : peerCount === null ? "Connected dexds loading" : "No other dexds connected";
+    for (const [k, v] of Object.entries({ viewBox: "-1 -1 2 2", width: 100, height: 100, role: "img", "aria-label": aria, class: "hm-pie" })) svg.setAttribute(k, v);
+
+    if (hasPeers) {
+      let a0 = -Math.PI / 2;
+      rows.forEach(([name, n], i) => {
+        const part = (n / total) * 2 * Math.PI;
+        const el = document.createElementNS(ns, rows.length === 1 ? "circle" : "path");
+        if (rows.length === 1) for (const [k, v] of Object.entries({ cx: 0, cy: 0, r: 1 })) el.setAttribute(k, v);
+        else {
+          const a1 = a0 + part;
+          el.setAttribute("d", `M0 0 L${Math.cos(a0).toFixed(4)} ${Math.sin(a0).toFixed(4)} A1 1 0 ${part > Math.PI ? 1 : 0} 1 ${Math.cos(a1).toFixed(4)} ${Math.sin(a1).toFixed(4)} Z`);
+          el.setAttribute("stroke", "var(--bg)");
+          el.setAttribute("stroke-width", "0.04");
+          a0 = a1;
+        }
+        el.setAttribute("fill", colour(i, name));
+        svg.append(el);
+      });
+    } else {
+      const track = document.createElementNS(ns, "circle");
+      for (const [k, v] of Object.entries({ cx: 0, cy: 0, r: 1, fill: "var(--line)" })) track.setAttribute(k, v);
+      svg.append(track);
+    }
+    const hole = document.createElementNS(ns, "circle");
+    for (const [k, v] of Object.entries({ cx: 0, cy: 0, r: 0.64, fill: "var(--bg)" })) hole.setAttribute(k, v);
+    svg.append(hole);
+
+    const donut = h("div", { class: "hm-donut" },
+      svg,
+      h("strong", { class: "num hm-donut-val", "aria-hidden": "true" }, peerCount === null ? "…" : String(peerCount)));
+
     // drawn as SVG: the page's content security policy allows no inline style attributes
     const swatch = (fill) => {
       const s = document.createElementNS(ns, "svg");
-      for (const [k, v] of Object.entries({ viewBox: "0 0 10 10", width: 12, height: 12, "aria-hidden": "true", class: "hm-swatch" })) s.setAttribute(k, v);
+      for (const [k, v] of Object.entries({ viewBox: "0 0 10 10", width: 11, height: 11, "aria-hidden": "true", class: "hm-swatch" })) s.setAttribute(k, v);
       const r = document.createElementNS(ns, "rect");
-      for (const [k, v] of Object.entries({ width: 10, height: 10, rx: 2, fill })) r.setAttribute(k, v);
+      for (const [k, v] of Object.entries({ width: 10, height: 10, rx: 3, fill })) r.setAttribute(k, v);
       s.append(r);
       return s;
     };
-    const colour = (i, name) => (name === null ? "#8a919e" : colours[i % colours.length]);
-    let a0 = -Math.PI / 2;
-    rows.forEach(([name, n], i) => {
-      const part = (n / total) * 2 * Math.PI;
-      const el = document.createElementNS(ns, rows.length === 1 ? "circle" : "path");
-      if (rows.length === 1) for (const [k, v] of Object.entries({ cx: 0, cy: 0, r: 1 })) el.setAttribute(k, v);
-      else {
-        const a1 = a0 + part;
-        el.setAttribute("d", `M0 0 L${Math.cos(a0).toFixed(4)} ${Math.sin(a0).toFixed(4)} A1 1 0 ${part > Math.PI ? 1 : 0} 1 ${Math.cos(a1).toFixed(4)} ${Math.sin(a1).toFixed(4)} Z`);
-        el.setAttribute("stroke", "var(--card)");
-        el.setAttribute("stroke-width", "0.03");
-        a0 = a1;
-      }
-      el.setAttribute("fill", colour(i, name));
-      svg.append(el);
-    });
-    const legend = h("ul", { class: "hm-legend" }, rows.map(([name, n], i) => h("li", {},
-      swatch(colour(i, name)),
-      h("strong", { class: "num" }, name ?? "not known yet"), name && name === own ? h("span", { class: "tag" }, "you") : null,
-      h("span", { class: "muted" }, ` ${n} (${Math.round((n / total) * 100)}%)`))));
-    return h("div", { class: "hm-versions" }, svg, h("div", {}, h("h3", {}, "Versions the connected dexds run"), legend));
+
+    const own = S.info?.version;
+    const body = hasPeers
+      ? h("ul", { class: "hm-legend" }, rows.map(([name, n], i) => h("li", {},
+          swatch(colour(i, name)),
+          h("span", { class: "hm-ver" }, h("strong", { class: "num" }, name ?? "unknown"), name && name === own ? h("span", { class: "tag" }, "you") : null),
+          h("span", { class: "muted num hm-cnt" }, `${n} (${Math.round((n / total) * 100)}%)`))))
+      : h("p", { class: "muted hm-empty" }, peerCount === null ? "Checking connected peers…" : "No other dexds connected yet.");
+
+    return h("div", { class: "hm-versions" }, donut, h("div", { class: "hm-peers-info" }, heading, body));
   }
   /** How the network looks from here. Finished swaps are the only swaps dexd can know of (it checks each on both chains),
    * and only those whose people chose to share them, so the figures say "seen". */
@@ -2229,10 +2259,14 @@ async function viewHome() {
     const now = Date.now() / 1000;
     const since = (secs) => (trades ? trades.filter((t) => t.time >= now - secs).length : null);
     const offersOpen = pairs.every((p) => books.has(p)) ? pairs.reduce((n, p) => n + countOf(books.get(p)), 0) : null;
-    const fig = (label, value) => h("div", { class: "hm-fig" }, h("strong", { class: "num" }, value === null ? "…" : String(value)), h("span", { class: "muted" }, label));
+    const fig = (label, value, cls = "") => h("div", { class: `hm-fig${cls ? ` ${cls}` : ""}` }, h("strong", { class: "num" }, value === null ? "…" : String(value)), h("span", { class: "muted" }, label));
     netBox.replaceChildren(h("h2", {}, "The network"),
-      h("div", { class: "hm-figs" }, fig(peerCount === 1 ? "other dexd connected" : "other dexds connected", peerCount), fig(offersOpen === 1 ? "offer open" : "offers open", offersOpen), fig("swaps finished in the last 24 hours", since(86400)), fig("swaps finished in the last 7 days", since(7 * 86400))),
-      versionPie(),
+      h("div", { class: "hm-net-body" },
+        peersSection(),
+        h("div", { class: "hm-figs" },
+          fig(offersOpen === 1 ? "offer open" : "offers open", offersOpen, "hm-fig-wide"),
+          fig("swaps finished in the last 24 hours", since(86400)),
+          fig("swaps finished in the last 7 days", since(7 * 86400)))),
       h("p", { class: "muted hm-note" }, "As seen by this dexd. Swaps in progress are private between the two people in them, so only finished swaps are counted, and only those their people chose to share. Each one is checked on both blockchains."));
   }
   function drawAll() { drawHead(); drawTiles(); drawSwaps(); drawDone(); drawOffers(); drawNet(); }

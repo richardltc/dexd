@@ -357,17 +357,37 @@ details.why p { margin: .35rem 0 0; }
 @media (max-width: 1020px) { .hm-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } .hm-grid { grid-template-columns: 1fr; } }
 @media (max-width: 600px) { .hm-tiles { gap: .7rem; } .hm-tile { padding: .85rem; } .hm-big { font-size: 1.4rem; } .hm-rows { font-size: .82rem; } .hm-go button { font-size: .85rem; padding: .4rem .2rem; min-height: 0; } .hm-total { justify-items: start; } }
 .hm-net { margin: 1rem 0 0; }
-.hm-figs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1rem; }
-.hm-fig { display: flex; flex-direction: column; gap: .1rem; font-size: .9rem; }
-.hm-fig strong { font-size: 1.7rem; letter-spacing: -.02em; line-height: 1.2; }
-.hm-versions { display: flex; align-items: center; gap: 1.2rem; margin-top: 1.1rem; padding-top: 1rem; border-top: 1px solid var(--line); }
-.hm-versions h3 { margin: 0 0 .3rem; font-size: .95rem; font-weight: 600; }
-.hm-pie { flex: none; }
-.hm-legend { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: .25rem 1.2rem; font-size: .9rem; }
-.hm-legend li { display: flex; align-items: center; gap: .4rem; }
+.hm-net-body { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: .85rem; align-items: stretch; }
+.hm-figs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; }
+.hm-fig { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: .8rem 1rem; display: flex; flex-direction: column; justify-content: center; gap: .15rem; font-size: .88rem; min-width: 0; }
+.hm-fig strong { font-size: 1.65rem; letter-spacing: -.02em; line-height: 1.15; }
+.hm-fig-wide { grid-column: 1 / -1; flex-direction: row; align-items: baseline; gap: .6rem; }
+.hm-versions { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 1rem 1.15rem; display: flex; align-items: center; gap: 1.25rem; min-width: 0; }
+.hm-donut { position: relative; flex: none; width: 100px; height: 100px; display: grid; place-items: center; }
+.hm-pie { display: block; width: 100%; height: 100%; }
+.hm-donut-val { position: absolute; font-size: 1.45rem; line-height: 1; letter-spacing: -.02em; }
+.hm-peers-info { flex: 1; min-width: 0; }
+.hm-peers-info h3 { margin: 0 0 .5rem; font-size: .95rem; font-weight: 600; }
+.hm-empty { margin: 0; font-size: .9rem; }
+.hm-legend { list-style: none; margin: 0; padding: 0; display: grid; gap: .35rem; font-size: .88rem; }
+.hm-legend li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: .45rem; }
+.hm-ver { display: inline-flex; align-items: center; gap: .35rem; flex-wrap: wrap; min-width: 0; }
+.hm-cnt { white-space: nowrap; text-align: right; }
 .hm-swatch { flex: none; }
-.hm-note { margin: .8rem 0 0; font-size: .88rem; max-width: 70ch; }
-@media (max-width: 700px) { .hm-figs { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .9rem; } }
+.hm-note { margin: .85rem 0 0; font-size: .85rem; line-height: 1.45; max-width: 72ch; }
+@media (max-width: 820px) {
+  .hm-net-body { grid-template-columns: 1fr; }
+}
+@media (max-width: 480px) {
+  .hm-versions { flex-direction: column; align-items: flex-start; gap: .9rem; padding: .9rem; }
+  .hm-donut { align-self: center; width: 92px; height: 92px; }
+  .hm-peers-info { width: 100%; }
+  .hm-peers-info h3 { text-align: center; }
+  .hm-empty { text-align: center; }
+  .hm-fig { padding: .7rem .85rem; }
+  .hm-fig strong { font-size: 1.45rem; }
+  .hm-fig-wide { gap: .5rem; }
+}
 .sidenote { margin: .5rem 0 0; font-size: .92rem; }
 /* how much to offer: quick shares and a slider, coloured like the side (red sell, green buy) */
 .shares { margin: .45rem 0 .9rem; }
