@@ -90,6 +90,7 @@ dexd must be as easy as possible to use, both for end users and for people writi
 5. **dex-net.** Multi-source bootstrap, a saved address book, DHT pair-provider records, per-pair gossip topics with snapshot sync, NAT traversal (UPnP, AutoNAT, relay, DCUtR), and negotiation over libp2p. Test with the in-memory network simulation and with dexd instances behind NAT on different hosts, and meet the discovery-time targets.
 6. **Ease-of-use layer.** `swap.quote`/`swap.start`, plain-English status, the OpenRPC schema, and the embedded reference web UI (inside the same single binary).
 7. **Hardening and Linux release.** Fuzzing (cargo-fuzz on parsers and the state machine), a static `x86_64-unknown-linux-musl` release binary, binary-size checks, Divi and PEC added once their milestone-0 results allow. Later: aarch64 Linux, then macOS and Windows binaries.
+8. **Mobile (open, not decided).** Flutter app running the Rust core on the phone (keys and swaps on the device), with the seed node as relay only. See `docs/decisions.md`, 2026-12-18.
 
 ## Project conventions (into CLAUDE.md)
 - Protecting funds comes first, as in the pectara principles: no floats for amounts, secrets wiped from memory with zeroize and never logged, wallet files never overwritten, fail safe when input is ambiguous.

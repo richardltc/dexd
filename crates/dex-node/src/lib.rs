@@ -81,6 +81,8 @@ pub struct Node {
     wallet: Mutex<WalletSlot>,
     started: Instant,
     shutdown: watch::Sender<bool>,
+    /// Set when the stop was asked for by `update.restart`: dexd starts the installed program as it ends.
+    restart: std::sync::atomic::AtomicBool,
     chains: std::sync::OnceLock<Vec<SyncHandle>>,
     /// True once the wallet has been unlocked, so its addresses are being watched.
     tracked: std::sync::atomic::AtomicBool,
@@ -139,6 +141,7 @@ impl Node {
             wallet: Mutex::new(WalletSlot::default()),
             started: Instant::now(),
             shutdown,
+            restart: std::sync::atomic::AtomicBool::new(false),
             chains: std::sync::OnceLock::new(),
             tracked: std::sync::atomic::AtomicBool::new(false),
             scan_saver_started: std::sync::atomic::AtomicBool::new(false),
@@ -1223,6 +1226,11 @@ impl Node {
     pub fn stop(&self) {
         tracing::info!("shutdown requested");
         let _ = self.shutdown.send(true);
+    }
+
+    /// True when the shutdown was asked for by `update.restart`.
+    pub fn restart_requested(&self) -> bool {
+        self.restart.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 

@@ -153,6 +153,20 @@ impl Node {
         }
     }
 
+    /// Stops dexd so that it starts again as the installed version. Only after `update.install`, and never while a
+    /// swap is running (the same rule as installing: a swap resumes after a restart, but it is never interrupted by us).
+    pub fn update_restart(&self) -> Result<String, DexError> {
+        let Some(version) = self.update.lock().unwrap_or_else(|e| e.into_inner()).installed.clone() else {
+            return Err(DexError::new(ErrorCode::UpdateUnavailable, "no update is installed, so there is nothing to restart into (install one with update.install)"));
+        };
+        if self.swaps_unfinished() > 0 {
+            return Err(DexError::new(ErrorCode::UpdateBlocked, "a swap is still running: dexd does not restart while one is"));
+        }
+        self.restart.store(true, SeqCst);
+        self.stop();
+        Ok(format!("dexd is restarting as {version}. Unlock your wallet again when it is back."))
+    }
+
     /// Looks now (whether or not the background look is on) and returns the result.
     pub async fn update_check(&self) -> Result<UpdateStatus, DexError> {
         self.look_for_update(&Https { user_agent: agent() }).await.map_err(to_dex)?;
@@ -267,5 +281,26 @@ mod tests {
         std::fs::write(&exe, b"old").unwrap();
         let e = n.install_update(&api("v0.0.1"), &[[1; 32]], &exe).await.unwrap_err();
         assert_eq!(e.code, ErrorCode::UpdateUnavailable);
+    }
+
+    #[test]
+    fn a_restart_needs_an_installed_update_and_no_running_swap() {
+        let (n, _d) = node();
+        let e = n.update_restart().unwrap_err();
+        assert_eq!(e.code, ErrorCode::UpdateUnavailable);
+        assert!(!n.restart_requested());
+
+        n.update.lock().unwrap().installed = Some("99.0.0".into());
+        n.swaps.unfinished.store(1, SeqCst);
+        let e = n.update_restart().unwrap_err();
+        assert_eq!(e.code, ErrorCode::UpdateBlocked);
+        assert!(!n.restart_requested(), "a refused restart must not stop dexd");
+        let stop = n.shutdown_requested(); // dexd's main holds one, as here
+        assert!(!*stop.borrow());
+
+        n.swaps.unfinished.store(0, SeqCst);
+        let msg = n.update_restart().unwrap();
+        assert!(msg.contains("99.0.0"));
+        assert!(n.restart_requested() && *stop.borrow());
     }
 }

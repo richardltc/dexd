@@ -6,11 +6,14 @@ mod crash;
 mod config;
 mod browser;
 
+use std::ffi::OsString;
 use std::fs::File;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::Duration;
 
 use clap::Parser;
 use dex_rpc::{Node, NodeSettings};
@@ -44,10 +47,56 @@ struct Args {
 pub const WALLET_FILE: &str = "wallet.dexw";
 pub const COOKIE_FILE: &str = "rpc.cookie";
 
+/// How far a shutdown has got, so the watchdog can say what dexd was waiting for.
+static STAGE: AtomicU8 = AtomicU8::new(0);
+const STOP_RPC: u8 = 1;
+const STOP_RUNTIME: u8 = 2;
+
+/// How long dexd may take to stop before it gives up waiting and ends anyway.
+const STOP_GRACE: Duration = Duration::from_secs(10);
+
+/// Where dexd was started from and with what, so `update.restart` can start the same program again. Taken at the
+/// start, because once an update has replaced the file Linux reports the running program's path as "... (deleted)".
+struct Launch {
+    exe: Option<PathBuf>,
+    args: Vec<OsString>,
+}
+
+static LAUNCH: OnceLock<Launch> = OnceLock::new();
+
+/// Starts dexd again as the installed version, with the arguments it had. On Unix it replaces this process (same
+/// process id, so a service manager sees no restart); the data folder lock closes on exec. Elsewhere it starts a new
+/// process and ends this one. Only returns if it could not start dexd.
+fn restart(launch: &Launch) -> ExitCode {
+    let Some(exe) = launch.exe.as_ref().map(|p| match p.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        Some(clean) => PathBuf::from(clean),
+        None => p.clone(),
+    }) else {
+        eprintln!("dexd: stopped, but cannot tell where it was started from. Start it again by hand.");
+        return ExitCode::FAILURE;
+    };
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.args(&launch.args);
+    #[cfg(unix)]
+    let err = {
+        use std::os::unix::process::CommandExt;
+        cmd.exec()
+    };
+    #[cfg(not(unix))]
+    let err = match cmd.spawn() {
+        Ok(_) => return ExitCode::SUCCESS,
+        Err(e) => e,
+    };
+    eprintln!("dexd: stopped, but could not start {} again: {err}. Start it again by hand.", exe.display());
+    ExitCode::FAILURE
+}
+
 fn main() -> ExitCode {
+    let _ = LAUNCH.set(Launch { exe: std::env::current_exe().ok(), args: std::env::args_os().skip(1).collect() });
     let args = Args::parse();
     match run(args) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::SUCCESS,
+        Ok(true) => restart(LAUNCH.get().expect("set at start")),
         Err(msg) => {
             eprintln!("dexd: {msg}");
             ExitCode::FAILURE
@@ -55,7 +104,8 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(args: Args) -> Result<(), String> {
+/// Runs dexd until it is stopped. `true` means the stop was `update.restart`: the caller starts dexd again.
+fn run(args: Args) -> Result<bool, String> {
     let base = args.datadir.or_else(dex_types::default_datadir).ok_or("cannot find a home folder; pass --datadir")?;
     fsutil::create_private_dir(&base).map_err(|e| format!("cannot create data folder {}: {e}", base.display()))?;
 
@@ -114,7 +164,7 @@ fn run(args: Args) -> Result<(), String> {
     }
 
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
-    runtime.block_on(async move {
+    let restart_wanted = runtime.block_on(async move {
         let token = new_token()?;
         let devices = dex_rpc::devices::Devices::open(node.store().clone());
         let (handle, bound) = dex_rpc::serve_with(node.clone(), listen, Some(token.clone()), devices.clone()).await.map_err(|e| format!("cannot listen on {listen}: {e}"))?;
@@ -177,17 +227,44 @@ fn run(args: Args) -> Result<(), String> {
             _ = shutdown_signal() => tracing::info!("shutdown signal received"),
             _ = stop.changed() => {}
         }
+        let restart_wanted = node.restart_requested();
+        start_watchdog(restart_wanted);
+        STAGE.store(STOP_RPC, Ordering::SeqCst);
         if let Some(r) = remote {
             let _ = r.stop();
         }
         let _ = handle.stop();
         handle.stopped().await;
         let _ = std::fs::remove_file(&cookie);
+        STAGE.store(STOP_RUNTIME, Ordering::SeqCst);
         tracing::info!("dexd stopped");
-        Ok::<(), String>(())
+        Ok::<bool, String>(restart_wanted)
     })?;
+    // dropping the runtime waits for tasks that are still running; the watchdog covers that
+    drop(runtime);
     drop(lock);
-    Ok(())
+    Ok(restart_wanted)
+}
+
+/// After a stop was asked for: if dexd is still running `STOP_GRACE` later, say what it was waiting for and end the
+/// process anyway. Safe, because every swap state change and signed transaction is saved before it is broadcast, and
+/// swaps resume at the next start. A plain thread, so it works even when the async runtime is stuck.
+fn start_watchdog(restart_wanted: bool) {
+    let spawned = std::thread::Builder::new().name("shutdown-watchdog".into()).spawn(move || {
+        std::thread::sleep(STOP_GRACE);
+        let waiting = match STAGE.load(Ordering::SeqCst) {
+            STOP_RPC => "connections to its RPC server to close",
+            _ => "background tasks to finish",
+        };
+        tracing::warn!("dexd was still stopping after {} seconds, waiting for {waiting}; ending it now. Swaps are saved before every step and carry on at the next start.", STOP_GRACE.as_secs());
+        if restart_wanted && let Some(l) = LAUNCH.get() {
+            let _ = restart(l); // returns only if it could not start dexd
+        }
+        std::process::exit(1);
+    });
+    if let Err(e) = spawned {
+        tracing::warn!("cannot start the shutdown watchdog: {e}");
+    }
 }
 
 fn init_logging(level: &str) {

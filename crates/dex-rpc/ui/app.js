@@ -465,7 +465,7 @@ function drawHeader() {
 // ---------------------------------------------------------------- pages
 
 /** A warning at the top of every page when other computers say this computer's clock is wrong. */
-/** Says a newer dexd exists, with an Install button on the computer dexd runs on. Installing never restarts dexd. */
+/** Says a newer dexd exists, with an Install button on the computer dexd runs on. Installing does not restart dexd by itself; a Restart button does. */
 function updateBanner() {
   const u = S.update;
   if (!u || (!u.available && !u.installed)) return null;
@@ -473,7 +473,16 @@ function updateBanner() {
   const error = h("div");
   function show(u) {
     if (u.installed) {
-      box.replaceChildren(h("strong", {}, `dexd ${u.installed} is installed. `), "Restart dexd to start using it (you will need to unlock your wallet again). Your swaps carry on until then.");
+      const restart = h("button", { type: "button" }, "Restart dexd now");
+      restart.addEventListener("click", async () => {
+        restart.textContent = "Restarting…";
+        const msg = await guarded(error, restart, () => rpc("update.restart"));
+        if (msg) {
+          restart.remove();
+          box.replaceChildren(h("strong", {}, "dexd is restarting. "), "It makes a new access token each time it starts, so this page will stop working. If dexd was started from a terminal on this computer a new page opens by itself; otherwise run ", h("code", {}, "dex-cli ui"), ". Unlock your wallet again there.");
+        } else restart.textContent = "Restart dexd now";
+      });
+      box.replaceChildren(h("strong", {}, `dexd ${u.installed} is installed. `), "Restart dexd to start using it (you will need to unlock your wallet again). Your swaps carry on until then. ", isDevice ? h("span", { class: "muted" }, "Restart it from the computer dexd runs on.") : restart, error);
       return;
     }
     const install = h("button", { type: "button" }, `Install ${u.latest}`);
@@ -485,7 +494,7 @@ function updateBanner() {
     box.replaceChildren(
       h("strong", {}, `dexd ${u.latest} is available `), h("span", { class: "muted" }, `(you have ${u.current}). `),
       u.page ? h("a", { href: u.page, target: "_blank", rel: "noopener noreferrer" }, "What's new") : null, " ",
-      u.can_install && !isDevice ? [install, h("span", { class: "hint" }, " It is checked against the project's signature first, and dexd is not restarted.")] : h("span", { class: "muted" }, isDevice ? "Install it from the computer dexd runs on." : u.note || ""),
+      u.can_install && !isDevice ? [install, h("span", { class: "hint" }, " It is checked against the project's signature first, and dexd is not restarted until you say so.")] : h("span", { class: "muted" }, isDevice ? "Install it from the computer dexd runs on." : u.note || ""),
       error);
   }
   show(u);
@@ -1229,7 +1238,7 @@ function updatesCard() {
     const u = S.update;
     if (!u) { status.textContent = "Not available from this dexd."; return; }
     const when = u.checked_at ? ` Last looked ${Math.max(0, Math.round((Date.now() / 1000 - u.checked_at) / 60))} minutes ago.` : "";
-    status.textContent = u.installed ? `dexd ${u.installed} is installed: restart dexd to use it.`
+    status.textContent = u.installed ? `dexd ${u.installed} is installed: restart dexd to use it (the Restart button is at the top of the page).`
       : u.available ? `dexd ${u.latest} is available (you have ${u.current}).${when}`
       : u.latest ? `dexd ${u.current} is the newest version.${when}`
       : `dexd ${u.current}. ${u.enabled ? "It has not looked for a newer version yet." : "It does not look for updates by itself (turned off, or not on mainnet)."}${u.error ? ` Last problem: ${u.error}` : ""}`;

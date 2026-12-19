@@ -216,11 +216,19 @@ pub trait UpdateRpc {
 
     /// Downloads and installs the newest release. It is installed only if its checksum list carries a valid signature
     /// from the project's release key, the program matches its signed checksum, the version is newer than the running
-    /// one and the new program starts and reports that version. The old program is kept as `dexd.previous`. It never
-    /// restarts dexd (restart it to use the new version) and is refused while a swap is running (1702). 1701 if there is
+    /// one and the new program starts and reports that version. The old program is kept as `dexd.previous`. It does not
+    /// restart dexd by itself (`update.restart` does, or restart it by hand) and is refused while a swap is running (1702). 1701 if there is
     /// nothing to install, 1700 if something did not check out (nothing is changed then). Returns `update.status`.
     #[method(name = "install")]
     async fn install(&self) -> RpcResult<UpdateStatus>;
+
+    /// Stops dexd and starts the installed version in its place, with the same arguments (the process id stays the
+    /// same, so a service manager sees no restart). Only after `update.install` (1701 if nothing is installed), and
+    /// refused while a swap is running (1702). The wallet is locked afterwards, and dexd makes a new RPC token, so
+    /// open pages must be opened again (`dex-cli ui`). If dexd was started from a terminal on a desktop it opens the
+    /// page by itself. Returns plain English.
+    #[method(name = "restart")]
+    async fn restart(&self) -> RpcResult<String>;
 }
 
 /// The live list of swaps that finished on the network.

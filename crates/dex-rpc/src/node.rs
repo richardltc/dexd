@@ -441,6 +441,10 @@ impl UpdateRpcServer for Arc<RpcApi> {
     async fn install(&self) -> RpcResult<UpdateStatus> {
         self.node.update_install().await.map_err(rpc_err)
     }
+
+    async fn restart(&self) -> RpcResult<String> {
+        self.node.update_restart().map_err(rpc_err)
+    }
 }
 
 #[async_trait]

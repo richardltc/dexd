@@ -292,7 +292,7 @@ fn shortcut(args: &Args, token: &str) -> Result<Option<Result<(), String>>, Stri
             }
             let (cur, latest) = (text(&st, "current"), text(&st, "latest"));
             if let Some(v) = st.get("installed").and_then(Value::as_str) {
-                println!("dexd {v} is already installed. Restart dexd to use it (you will need to unlock your wallet again).");
+                println!("dexd {v} is already installed. Restart dexd to use it (`dex-cli update.restart`; you will need to unlock your wallet again).");
             } else if !st.get("available").and_then(Value::as_bool).unwrap_or(false) {
                 println!("dexd {cur} is the newest version.");
             } else {
@@ -308,6 +308,13 @@ fn shortcut(args: &Args, token: &str) -> Result<Option<Result<(), String>>, Stri
                     if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
                         let done = call(args, token, "update.install", serde_json::json!({}))?;
                         println!("{}", text(&done, "note"));
+                        eprint!("Restart dexd now, so that it uses {latest}? (swaps must be finished; you will unlock the wallet again) [y/N] ");
+                        let mut again = String::new();
+                        std::io::stdin().read_line(&mut again).map_err(|e| format!("cannot read your answer: {e}"))?;
+                        if matches!(again.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                            let msg = call(args, token, "update.restart", serde_json::json!({}))?;
+                            println!("{}", msg.as_str().unwrap_or("dexd is restarting."));
+                        }
                     } else {
                         println!("Nothing was installed.");
                     }
