@@ -141,9 +141,34 @@ pub fn compute_quote_units(
     })
 }
 
+/// Encodes `text` (typically a coin address) as rows of `'1'` (dark) and `'0'` (light) modules,
+/// matching `dexd`'s `wallet.new_address` QR format.
+pub fn encode_qr_rows(text: &str) -> Result<Vec<String>, String> {
+    let code = qrcode::QrCode::new(text.as_bytes()).map_err(|e| e.to_string())?;
+    let w = code.width();
+    let colors = code.to_colors();
+    let mut rows = Vec::with_capacity(w);
+    for y in 0..w {
+        let mut row = String::with_capacity(w);
+        for x in 0..w {
+            row.push(if colors[y * w + x] == qrcode::Color::Dark { '1' } else { '0' });
+        }
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encodes_address_as_square_qr_matrix() {
+        let rows = encode_qr_rows("ltc1qexampleaddress").expect("qr rows");
+        assert!(!rows.is_empty());
+        let w = rows.len();
+        assert!(rows.iter().all(|r| r.len() == w && r.chars().all(|c| c == '0' || c == '1')));
+    }
 
     #[test]
     fn quote_math_uses_exact_integer_u128_arithmetic() {

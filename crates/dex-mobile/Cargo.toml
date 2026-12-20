@@ -16,6 +16,7 @@ dex-swap.workspace = true
 dex-wallet.workspace = true
 bitcoin.workspace = true
 hex.workspace = true
+qrcode.workspace = true
 tokio.workspace = true
 async-trait = "0.1"
 thiserror.workspace = true

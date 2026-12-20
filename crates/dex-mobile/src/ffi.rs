@@ -5,8 +5,8 @@ use std::ffi::{CStr, CString, c_char};
 use std::ptr;
 
 use crate::api::{
-    check_tips_json, core_version, derive_receive_address, generate_wallet_words, supported_coins,
-    validate_address, wallet_exists, wallet_save_new, wallet_unlock_words,
+    check_tips_json, core_version, derive_receive_address, encode_qr_rows, generate_wallet_words,
+    supported_coins, validate_address, wallet_exists, wallet_save_new, wallet_unlock_words,
 };
 
 fn into_c_string(s: String) -> *mut c_char {
@@ -120,6 +120,22 @@ pub unsafe extern "C" fn dex_wallet_unlock_words(
     };
     match wallet_unlock_words(&p, &pw) {
         Ok(words) => into_c_string(words),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// Encodes `text` as a JSON array of `'1'`/`'0'` QR rows (or null on failure).
+/// Caller must free with `dex_string_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dex_qr_rows_json(text: *const c_char) -> *mut c_char {
+    let Some(t) = (unsafe { from_c_str(text) }) else {
+        return ptr::null_mut();
+    };
+    match encode_qr_rows(&t) {
+        Ok(rows) => {
+            let json = serde_json::to_string(&rows).unwrap_or_else(|_| "[]".into());
+            into_c_string(json)
+        }
         Err(_) => ptr::null_mut(),
     }
 }

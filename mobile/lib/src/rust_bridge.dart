@@ -30,6 +30,12 @@ typedef _WalletUnlockNative =
     Pointer<Uint8> Function(Pointer<Uint8>, Pointer<Uint8>);
 typedef _WalletUnlockDart =
     Pointer<Uint8> Function(Pointer<Uint8>, Pointer<Uint8>);
+typedef _ValidateAddrNative =
+    Int32 Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>);
+typedef _ValidateAddrDart =
+    int Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>);
+typedef _QrRowsNative = Pointer<Uint8> Function(Pointer<Uint8>);
+typedef _QrRowsDart = Pointer<Uint8> Function(Pointer<Uint8>);
 typedef _AllocNative = Pointer<Uint8> Function(IntPtr);
 typedef _AllocDart = Pointer<Uint8> Function(int);
 typedef _DeallocNative = Void Function(Pointer<Uint8>, IntPtr);
@@ -66,6 +72,8 @@ class DexRustCore {
     this._walletExists,
     this._walletSaveNew,
     this._walletUnlockWords,
+    this._validateAddress,
+    this._qrRowsJson,
     this._alloc,
     this._dealloc,
     this._free,
@@ -78,6 +86,8 @@ class DexRustCore {
   final _WalletExistsDart _walletExists;
   final _WalletSaveDart _walletSaveNew;
   final _WalletUnlockDart _walletUnlockWords;
+  final _ValidateAddrDart _validateAddress;
+  final _QrRowsDart _qrRowsJson;
   final _AllocDart _alloc;
   final _DeallocDart _dealloc;
   final _FreeFnDart _free;
@@ -112,6 +122,12 @@ class DexRustCore {
               'dex_wallet_unlock_words',
             )
             .asFunction<_WalletUnlockDart>(),
+        lib
+            .lookup<NativeFunction<_ValidateAddrNative>>('dex_validate_address')
+            .asFunction<_ValidateAddrDart>(),
+        lib
+            .lookup<NativeFunction<_QrRowsNative>>('dex_qr_rows_json')
+            .asFunction<_QrRowsDart>(),
         lib
             .lookup<NativeFunction<_AllocNative>>('dex_alloc')
             .asFunction<_AllocDart>(),
@@ -193,6 +209,30 @@ class DexRustCore {
         if (ptr == nullptr) return null;
         return _readAndFreeCString(ptr, _free);
       });
+    });
+  }
+
+  bool validateAddress({
+    required String coin,
+    required String address,
+    String network = 'mainnet',
+  }) {
+    return _withCString(coin, (cPtr) {
+      return _withCString(network, (nPtr) {
+        return _withCString(address, (aPtr) {
+          return _validateAddress(cPtr, nPtr, aPtr) != 0;
+        });
+      });
+    });
+  }
+
+  List<String> qrRows(String text) {
+    return _withCString(text, (tPtr) {
+      final ptr = _qrRowsJson(tPtr);
+      if (ptr == nullptr) return const [];
+      final raw = _readAndFreeCString(ptr, _free);
+      final decoded = jsonDecode(raw) as List<dynamic>;
+      return decoded.map((e) => e.toString()).toList(growable: false);
     });
   }
 }

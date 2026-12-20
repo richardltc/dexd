@@ -27,7 +27,10 @@ void main() {
     expect(find.text('Create encrypted wallet'), findsOneWidget);
     expect(find.text('Restore from recovery words'), findsOneWidget);
     expect(find.text('Bitcoin'), findsOneWidget);
+    expect(find.text('Receive'), findsWidgets);
+    expect(find.text('Send'), findsWidgets);
     expect(find.text('Litecoin'), findsOneWidget);
+    await tester.scrollUntilVisible(find.text('ReddCoin'), 200);
     expect(find.text('ReddCoin'), findsOneWidget);
     await tester.scrollUntilVisible(find.text('Divi'), 200);
     expect(find.text('Divi'), findsOneWidget);

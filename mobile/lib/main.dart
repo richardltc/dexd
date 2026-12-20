@@ -1020,6 +1020,37 @@ class _CoinAmountCard extends StatelessWidget {
   }
 }
 
+class _QrPainter extends CustomPainter {
+  const _QrPainter({required this.rows});
+
+  final List<String> rows;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (rows.isEmpty) return;
+    const quiet = 2;
+    final count = rows.length + quiet * 2;
+    final cell = size.shortestSide / count;
+    final bg = Paint()..color = Colors.white;
+    final fg = Paint()..color = Colors.black;
+    canvas.drawRect(Rect.fromLTWH(0, 0, size.width, size.height), bg);
+    for (var y = 0; y < rows.length; y++) {
+      final row = rows[y];
+      for (var x = 0; x < row.length; x++) {
+        if (row.codeUnitAt(x) == 49) {
+          canvas.drawRect(
+            Rect.fromLTWH((x + quiet) * cell, (y + quiet) * cell, cell, cell),
+            fg,
+          );
+        }
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _QrPainter oldDelegate) => oldDelegate.rows != rows;
+}
+
 class _WalletTab extends StatelessWidget {
   const _WalletTab({
     required this.gatewayInfo,
@@ -1054,6 +1085,177 @@ class _WalletTab extends StatelessWidget {
     final tip = tips[ticker];
     if (tip == null) return 'Connected · no blocks indexed yet';
     return 'Tip height ${tip.height}';
+  }
+
+  void _showReceiveSheet(BuildContext context, String ticker, String name) {
+    final addr = addresses[ticker];
+    if (addr == null || addr.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            walletExists
+                ? 'Unlock your wallet first to view your $ticker receive address.'
+                : 'Create or restore a wallet first to receive $ticker.',
+          ),
+        ),
+      );
+      return;
+    }
+    final qrRows = DexRustCore.tryOpen()?.qrRows(addr) ?? const <String>[];
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) {
+        final tt = Theme.of(ctx).textTheme;
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(20, 4, 20, 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  _CoinIcon(ticker: ticker, size: 24),
+                  const SizedBox(width: 8),
+                  Text('Receive $name', style: tt.titleLarge),
+                ],
+              ),
+              const SizedBox(height: 16),
+              if (qrRows.isNotEmpty)
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: Theme.of(ctx).colorScheme.outlineVariant),
+                  ),
+                  child: CustomPaint(
+                    size: const Size(190, 190),
+                    painter: _QrPainter(rows: qrRows),
+                  ),
+                ),
+              const SizedBox(height: 14),
+              SelectableText(
+                addr,
+                textAlign: TextAlign.center,
+                style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
+              ),
+              const SizedBox(height: 14),
+              FilledButton.icon(
+                onPressed: () {
+                  Clipboard.setData(ClipboardData(text: addr));
+                  Navigator.pop(ctx);
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text('$ticker address copied.')),
+                  );
+                },
+                icon: const Icon(Icons.copy_rounded, size: 18),
+                label: const Text('Copy address'),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  void _showSendSheet(BuildContext context, String ticker, String name) {
+    if (walletWords == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            walletExists
+                ? 'Unlock your wallet first to send $ticker.'
+                : 'Create or restore a wallet first to send $ticker.',
+          ),
+        ),
+      );
+      return;
+    }
+    final addrCtrl = TextEditingController();
+    final amtCtrl = TextEditingController();
+    String? errorText;
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheetState) {
+          final tt = Theme.of(ctx).textTheme;
+          final sc = Theme.of(ctx).colorScheme;
+          return Padding(
+            padding: EdgeInsets.fromLTRB(
+              20,
+              4,
+              20,
+              MediaQuery.of(ctx).viewInsets.bottom + 24,
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    _CoinIcon(ticker: ticker, size: 24),
+                    const SizedBox(width: 8),
+                    Text('Send $name', style: tt.titleLarge),
+                  ],
+                ),
+                const SizedBox(height: 14),
+                TextField(
+                  controller: addrCtrl,
+                  decoration: InputDecoration(
+                    labelText: 'Destination $ticker address',
+                    border: const OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: amtCtrl,
+                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                  decoration: InputDecoration(
+                    labelText: 'Amount ($ticker)',
+                    border: const OutlineInputBorder(),
+                  ),
+                ),
+                if (errorText != null) ...[
+                  const SizedBox(height: 8),
+                  Text(errorText!, style: TextStyle(color: sc.error, fontSize: 13)),
+                ],
+                const SizedBox(height: 14),
+                FilledButton.icon(
+                  onPressed: () {
+                    final dest = addrCtrl.text.trim();
+                    final amt = amtCtrl.text.trim();
+                    if (dest.isEmpty || amt.isEmpty) {
+                      setSheetState(() => errorText = 'Enter both a destination address and an amount.');
+                      return;
+                    }
+                    final core = DexRustCore.tryOpen();
+                    if (core != null && !core.validateAddress(coin: ticker, address: dest)) {
+                      setSheetState(() => errorText = 'That is not a valid $ticker mainnet address.');
+                      return;
+                    }
+                    Navigator.pop(ctx);
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        content: Text('Valid $ticker address. On-device tx signing will send once live UTXOs sync.'),
+                      ),
+                    );
+                  },
+                  icon: const Icon(Icons.send_rounded, size: 18),
+                  label: Text('Review send $ticker'),
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    ).whenComplete(() {
+      addrCtrl.dispose();
+      amtCtrl.dispose();
+    });
   }
 
   @override
@@ -1124,9 +1326,42 @@ class _WalletTab extends StatelessWidget {
                     ],
                   ),
                   if (!backupConfirmed) ...[
-                    const SizedBox(height: 6),
-                    SelectableText(walletWords!),
-                    const SizedBox(height: 10),
+                    const SizedBox(height: 8),
+                    Builder(
+                      builder: (ctx) {
+                        final sc = Theme.of(ctx).colorScheme;
+                        final list = walletWords!
+                            .split(RegExp(r'\s+'))
+                            .where((w) => w.isNotEmpty)
+                            .toList(growable: false);
+                        return Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            for (var i = 0; i < list.length; i++)
+                              Container(
+                                width: (MediaQuery.of(ctx).size.width - 76) / 2,
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                                decoration: BoxDecoration(
+                                  color: sc.surfaceContainerHighest.withValues(alpha: 0.45),
+                                  borderRadius: BorderRadius.circular(8),
+                                  border: Border.all(color: sc.outlineVariant.withValues(alpha: 0.6)),
+                                ),
+                                child: Text(
+                                  '${(i + 1).toString().padLeft(2)}. ${list[i]}',
+                                  style: const TextStyle(
+                                    fontFamily: 'monospace',
+                                    fontWeight: FontWeight.w600,
+                                    fontSize: 14,
+                                    fontFeatures: [FontFeature.tabularFigures()],
+                                  ),
+                                ),
+                              ),
+                          ],
+                        );
+                      },
+                    ),
+                    const SizedBox(height: 12),
                     FilledButton.tonalIcon(
                       onPressed: onConfirmBackup,
                       icon: const Icon(Icons.verified_outlined, size: 18),
@@ -1152,17 +1387,46 @@ class _WalletTab extends StatelessWidget {
         for (final (ticker, name) in _supportedCoins)
           Card(
             margin: const EdgeInsets.only(bottom: 12),
-            child: ListTile(
-              leading: _CoinIcon(ticker: ticker, size: 32),
-              title: Text(name, style: const TextStyle(fontWeight: FontWeight.w600)),
-              subtitle: Text(
-                _subtitleFor(ticker),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-              ),
-              trailing: Text(
-                '0 $ticker',
-                style: const TextStyle(fontFeatures: [FontFeature.tabularFigures()]),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
+              child: Column(
+                children: [
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: _CoinIcon(ticker: ticker, size: 32),
+                    title: Text(name, style: const TextStyle(fontWeight: FontWeight.w600)),
+                    subtitle: Text(
+                      _subtitleFor(ticker),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+                    ),
+                    trailing: Text(
+                      '0 $ticker',
+                      style: const TextStyle(fontFeatures: [FontFeature.tabularFigures()]),
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          onPressed: () => _showReceiveSheet(context, ticker, name),
+                          icon: const Icon(Icons.qr_code_2_rounded, size: 18),
+                          label: const Text('Receive'),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: FilledButton.tonalIcon(
+                          onPressed: () => _showSendSheet(context, ticker, name),
+                          icon: const Icon(Icons.send_rounded, size: 18),
+                          label: const Text('Send'),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
               ),
             ),
           ),

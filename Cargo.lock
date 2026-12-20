@@ -856,6 +856,7 @@ dependencies = [
  "dex-types",
  "dex-wallet",
  "hex",
+ "qrcode",
  "serde",
  "serde_json",
  "tempfile",

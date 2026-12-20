@@ -14,8 +14,8 @@ pub mod verify;
 
 pub use api::{
     CoinSummary, SwapQuoteSummary, TipCheckResult, check_tips_json, compute_quote_units,
-    core_version, derive_receive_address, generate_wallet_words, supported_coins, validate_address,
-    wallet_exists, wallet_save_new, wallet_unlock_words,
+    core_version, derive_receive_address, encode_qr_rows, generate_wallet_words, supported_coins,
+    validate_address, wallet_exists, wallet_save_new, wallet_unlock_words,
 };
 
 pub use backend::{GatewayChainBackend, GatewayClient, GatewayTxProof, GatewayUtxo};
