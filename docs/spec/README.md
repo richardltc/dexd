@@ -12,6 +12,7 @@ This folder tells an implementing agent exactly what to build at each stage. Giv
 | M5 Peer network and order book (`dex-net`) | [05-network.md](05-network.md) | M1 (can run in parallel with M2–M4) | In progress: encrypted peer connections (libp2p TCP, Noise, Yamux) with a persistent identity, network-scoped protocols, acknowledged message delivery with reconnect, `net.info` and `net.connect`, and swap messages routed to the right swap from the right peer. A real LTC to RDD swap runs between two nodes over it. Left: discovery, order book, QUIC, NAT traversal, scoring and bans, `net.peers`, the in-process simulation |
 | M6 Ease-of-use layer and web UI | [06-ease-of-use.md](06-ease-of-use.md) | M4, M5 | To do |
 | M7 Hardening and Linux release | [07-release.md](07-release.md) | M6 | To do |
+| M8 Mobile app and public gateway | [08-mobile-gateway.md](08-mobile-gateway.md) | M4, M5, M6 | Spec written 2026-12-19 |
 
 M0 is numbered first, but M1 was built first because it needs no chain facts.
 
