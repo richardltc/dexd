@@ -819,6 +819,51 @@ dependencies = [
 ]
 
 [[package]]
+name = "dex-gateway"
+version = "0.1.28"
+dependencies = [
+ "bitcoin",
+ "clap",
+ "dex-chain",
+ "dex-mobile",
+ "dex-net",
+ "dex-spv",
+ "dex-swap",
+ "dex-testnodes",
+ "dex-types",
+ "hex",
+ "jsonrpsee",
+ "redb",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "dex-mobile"
+version = "0.1.28"
+dependencies = [
+ "async-trait",
+ "bitcoin",
+ "dex-chain",
+ "dex-spv",
+ "dex-swap",
+ "dex-types",
+ "dex-wallet",
+ "hex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "dex-net"
 version = "0.1.28"
 dependencies = [

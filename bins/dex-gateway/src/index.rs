@@ -1,0 +1,422 @@
+//! Reorg-safe P2P script indexer for `dex-gateway`.
+//!
+//! Tracks block headers, UTXOs by `script_pubkey`, outpoint spends, and Merkle inclusion proofs
+//! so thousands of mobile clients can query balances and verify funding/claim transactions without
+//! Electrum or external coin daemons.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use dex_chain::params::Hash32;
+use dex_chain::{ChainParams, OutPoint, Tx, Txid};
+use dex_spv::header::{Block, BlockHeader, merkle_branch, merkle_root, merkle_root_from_branch};
+use dex_types::Amount;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum IndexError {
+    #[error("block height {got} does not match expected {expected}")]
+    UnexpectedHeight { expected: u32, got: u32 },
+    #[error("block does not connect to previous tip")]
+    DisconnectedBlock,
+    #[error("block merkle tree is invalid or mutated")]
+    InvalidMerkleTree,
+    #[error("reorg fork height {fork_height} is above current tip {tip}")]
+    InvalidReorgHeight { fork_height: u32, tip: u32 },
+}
+
+/// Inclusion proof linking a transaction to a block header's merkle root.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TxProof {
+    pub tx_raw: Vec<u8>,
+    pub height: u32,
+    pub tx_index: u32,
+    /// Concatenated 32-byte sibling hashes from leaf to root.
+    pub merkle_branch: Vec<Hash32>,
+}
+
+impl TxProof {
+    /// Verifies that `tx_raw` hashes to `txid` and links via `merkle_branch` to `header.merkle_root`.
+    pub fn verify(&self, params: &ChainParams, header: &BlockHeader) -> Option<Tx> {
+        let (tx, used) = Tx::parse(&self.tx_raw, params).ok()?;
+        if used != self.tx_raw.len() {
+            return None;
+        }
+        let txid = tx.txid(params).0;
+        let root = merkle_root_from_branch(&txid, self.tx_index, &self.merkle_branch)?;
+        (root == header.merkle_root).then_some(tx)
+    }
+}
+
+/// An unspent output paired with the proof of its funding transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexedUtxo {
+    pub outpoint: OutPoint,
+    pub value: Amount,
+    pub script_pubkey: Vec<u8>,
+    pub height: u32,
+    pub confirmations: u32,
+    pub coinbase: bool,
+    pub proof: TxProof,
+}
+
+/// Record of a spent output so a reorg can restore it cleanly.
+#[derive(Clone, Debug)]
+struct SpentUndo {
+    outpoint: OutPoint,
+    script_pubkey: Vec<u8>,
+    value: Amount,
+    created_height: u32,
+    coinbase: bool,
+}
+
+#[derive(Clone, Debug)]
+struct UtxoEntry {
+    value: Amount,
+    script_pubkey: Vec<u8>,
+    height: u32,
+    coinbase: bool,
+}
+
+#[derive(Clone, Debug)]
+struct BlockUndo {
+    height: u32,
+    header_hash: Hash32,
+    txids: Vec<Txid>,
+    created_outpoints: Vec<OutPoint>,
+    spent_outpoints: Vec<SpentUndo>,
+}
+
+/// In-memory script index with exact reorg undo history.
+///
+/// The index stores one entry per confirmed transaction output and spend, plus per-block undo
+/// data so `reorg_to(fork_height)` restores the exact state at `fork_height`.
+pub struct ScriptIndex {
+    params: &'static ChainParams,
+    headers: BTreeMap<u32, BlockHeader>,
+    tx_proofs: HashMap<Txid, TxProof>,
+    utxos: HashMap<OutPoint, UtxoEntry>,
+    by_script: HashMap<Vec<u8>, HashSet<OutPoint>>,
+    spends: HashMap<OutPoint, Txid>,
+    undo: Vec<BlockUndo>,
+}
+
+impl ScriptIndex {
+    pub fn new(params: &'static ChainParams) -> Self {
+        Self {
+            params,
+            headers: BTreeMap::new(),
+            tx_proofs: HashMap::new(),
+            utxos: HashMap::new(),
+            by_script: HashMap::new(),
+            spends: HashMap::new(),
+            undo: Vec::new(),
+        }
+    }
+
+    /// Current tip height and header, if any block has been indexed.
+    pub fn tip(&self) -> Option<(u32, &BlockHeader)> {
+        self.headers.last_key_value().map(|(h, hdr)| (*h, hdr))
+    }
+
+    pub fn header(&self, height: u32) -> Option<&BlockHeader> {
+        self.headers.get(&height)
+    }
+
+    /// Applies a validated block at `height`, indexing all outputs, spends, and merkle branches.
+    pub fn apply_block(&mut self, height: u32, block: &Block) -> Result<(), IndexError> {
+        if let Some((tip_h, tip_hdr)) = self.tip() {
+            let expected = tip_h.saturating_add(1);
+            if height != expected {
+                return Err(IndexError::UnexpectedHeight { expected, got: height });
+            }
+            if block.header.prev != tip_hdr.hash() {
+                return Err(IndexError::DisconnectedBlock);
+            }
+        }
+
+        let txids: Vec<Txid> = block.txs.iter().map(|t| t.txid(self.params)).collect();
+        let raw_ids: Vec<Hash32> = txids.iter().map(|t| t.0).collect();
+        match merkle_root(&raw_ids) {
+            Some(root) if root == block.header.merkle_root => {}
+            _ => return Err(IndexError::InvalidMerkleTree),
+        }
+
+        // Precompute all proofs before mutating index state.
+        let mut proofs = Vec::with_capacity(block.txs.len());
+        for (i, tx) in block.txs.iter().enumerate() {
+            let branch = merkle_branch(&raw_ids, i).ok_or(IndexError::InvalidMerkleTree)?;
+            proofs.push(TxProof {
+                tx_raw: tx.serialize(self.params),
+                height,
+                tx_index: u32::try_from(i).map_err(|_| IndexError::InvalidMerkleTree)?,
+                merkle_branch: branch,
+            });
+        }
+
+        let mut created_outpoints = Vec::new();
+        let mut spent_outpoints = Vec::new();
+
+        for (i, tx) in block.txs.iter().enumerate() {
+            let txid = txids[i];
+            let coinbase = i == 0;
+
+            // Record spends first (a later tx in the same block may spend an earlier tx's output).
+            if !coinbase {
+                for input in &tx.inputs {
+                    self.spends.insert(input.prev, txid);
+                    if let Some(prev_utxo) = self.utxos.remove(&input.prev) {
+                        if let Some(set) = self.by_script.get_mut(&prev_utxo.script_pubkey) {
+                            set.remove(&input.prev);
+                            if set.is_empty() {
+                                self.by_script.remove(&prev_utxo.script_pubkey);
+                            }
+                        }
+                        spent_outpoints.push(SpentUndo {
+                            outpoint: input.prev,
+                            script_pubkey: prev_utxo.script_pubkey,
+                            value: prev_utxo.value,
+                            created_height: prev_utxo.height,
+                            coinbase: prev_utxo.coinbase,
+                        });
+                    }
+                }
+            }
+
+            // Record outputs.
+            for (vout, out) in tx.outputs.iter().enumerate() {
+                let Ok(vout_u32) = u32::try_from(vout) else { continue };
+                let outpoint = OutPoint { txid, vout: vout_u32 };
+                let script = out.script_pubkey.as_bytes().to_vec();
+                self.by_script.entry(script.clone()).or_default().insert(outpoint);
+                self.utxos.insert(
+                    outpoint,
+                    UtxoEntry { value: out.value, script_pubkey: script, height, coinbase },
+                );
+                created_outpoints.push(outpoint);
+            }
+
+            self.tx_proofs.insert(txid, proofs[i].clone());
+        }
+
+        self.headers.insert(height, block.header.clone());
+        self.undo.push(BlockUndo {
+            height,
+            header_hash: block.header.hash(),
+            txids,
+            created_outpoints,
+            spent_outpoints,
+        });
+        Ok(())
+    }
+
+    /// Rewinds the index cleanly back to `fork_height`, removing blocks above it and restoring
+    /// any UTXOs those blocks had spent.
+    pub fn reorg_to(&mut self, fork_height: u32) -> Result<Vec<Hash32>, IndexError> {
+        let Some((tip_h, _)) = self.tip() else {
+            return Ok(Vec::new());
+        };
+        if fork_height > tip_h {
+            return Err(IndexError::InvalidReorgHeight { fork_height, tip: tip_h });
+        }
+        let mut removed_hashes = Vec::new();
+        while let Some(top) = self.undo.last() {
+            if top.height <= fork_height {
+                break;
+            }
+            let block_undo = self.undo.pop().expect("checked non-empty above");
+            removed_hashes.push(block_undo.header_hash);
+            self.headers.remove(&block_undo.height);
+
+            // Reverse outputs created in this block.
+            for outpoint in block_undo.created_outpoints.into_iter().rev() {
+                if let Some(entry) = self.utxos.remove(&outpoint)
+                    && let Some(set) = self.by_script.get_mut(&entry.script_pubkey)
+                {
+                    set.remove(&outpoint);
+                    if set.is_empty() {
+                        self.by_script.remove(&entry.script_pubkey);
+                    }
+                }
+            }
+
+            // Restore outputs spent in this block.
+            for spent in block_undo.spent_outpoints.into_iter().rev() {
+                self.spends.remove(&spent.outpoint);
+                self.by_script.entry(spent.script_pubkey.clone()).or_default().insert(spent.outpoint);
+                self.utxos.insert(
+                    spent.outpoint,
+                    UtxoEntry {
+                        value: spent.value,
+                        script_pubkey: spent.script_pubkey,
+                        height: spent.created_height,
+                        coinbase: spent.coinbase,
+                    },
+                );
+            }
+
+            // Drop tx proofs and any remaining spend entries from this block's txs.
+            let txid_set: HashSet<Txid> = block_undo.txids.into_iter().collect();
+            for txid in &txid_set {
+                self.tx_proofs.remove(txid);
+            }
+            self.spends.retain(|_, spender| !txid_set.contains(spender));
+        }
+        Ok(removed_hashes)
+    }
+
+    /// Returns all confirmed UTXOs matching any script in `scripts`, each with its inclusion proof.
+    pub fn utxos_with_proofs(&self, scripts: &[&[u8]]) -> Vec<IndexedUtxo> {
+        let Some((tip_h, _)) = self.tip() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for script in scripts {
+            let Some(outpoints) = self.by_script.get(*script) else { continue };
+            for outpoint in outpoints {
+                let (Some(entry), Some(proof)) = (self.utxos.get(outpoint), self.tx_proofs.get(&outpoint.txid)) else {
+                    continue;
+                };
+                out.push(IndexedUtxo {
+                    outpoint: *outpoint,
+                    value: entry.value,
+                    script_pubkey: entry.script_pubkey.clone(),
+                    height: entry.height,
+                    confirmations: tip_h.saturating_sub(entry.height).saturating_add(1),
+                    coinbase: entry.coinbase,
+                    proof: proof.clone(),
+                });
+            }
+        }
+        out
+    }
+
+    /// Returns the spending transaction proof for `outpoint`, if spent in an indexed block.
+    pub fn spend_of_with_proof(&self, outpoint: &OutPoint) -> Option<TxProof> {
+        let spender = self.spends.get(outpoint)?;
+        self.tx_proofs.get(spender).cloned()
+    }
+
+    /// Returns `true` if `outpoint` is currently tracked as unspent in the index.
+    pub fn is_unspent(&self, outpoint: &OutPoint) -> bool {
+        self.utxos.contains_key(outpoint)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bitcoin::ScriptBuf;
+    use dex_chain::{TxIn, TxOut, params};
+    use dex_types::{CoinId, Network};
+
+    fn test_params() -> &'static ChainParams {
+        params::params(CoinId::Ltc, Network::Regtest).expect("ltc regtest params exist")
+    }
+
+    fn make_block(params: &ChainParams, prev: Hash32, txs: Vec<Tx>) -> Block {
+        let ids: Vec<Hash32> = txs.iter().map(|t| t.txid(params).0).collect();
+        let root = merkle_root(&ids).expect("valid merkle root");
+        Block {
+            header: BlockHeader {
+                version: 1,
+                prev,
+                merkle_root: root,
+                time: 1_700_000_000,
+                bits: 0x207fffff,
+                nonce: 0,
+                accumulator: None,
+            },
+            txs,
+            trailer: Vec::new(),
+        }
+    }
+
+    fn coinbase(script: ScriptBuf, value: u64, nonce_tag: u8) -> Tx {
+        Tx {
+            version: 1,
+            time: None,
+            inputs: vec![TxIn {
+                prev: OutPoint { txid: Txid([0; 32]), vout: u32::MAX },
+                script_sig: ScriptBuf::from_bytes(vec![nonce_tag, 0x01, 0x02]),
+                sequence: u32::MAX,
+                witness: Vec::new(),
+            }],
+            outputs: vec![TxOut { value: Amount(value), script_pubkey: script }],
+            lock_time: 0,
+        }
+    }
+
+    fn spend(prev: OutPoint, script: ScriptBuf, value: u64) -> Tx {
+        Tx {
+            version: 1,
+            time: None,
+            inputs: vec![TxIn { prev, script_sig: ScriptBuf::new(), sequence: u32::MAX, witness: Vec::new() }],
+            outputs: vec![TxOut { value: Amount(value), script_pubkey: script }],
+            lock_time: 0,
+        }
+    }
+
+    #[test]
+    fn indexes_utxos_and_verifies_merkle_proofs() {
+        let params = test_params();
+        let mut idx = ScriptIndex::new(params);
+        let script_a = ScriptBuf::from_bytes(vec![0x51, 0x01, 0xaa]);
+        let script_b = ScriptBuf::from_bytes(vec![0x51, 0x01, 0xbb]);
+
+        let cb1 = coinbase(script_a.clone(), 50_000, 1);
+        let tx1 = spend(OutPoint { txid: cb1.txid(params), vout: 0 }, script_b.clone(), 49_000);
+        let blk1 = make_block(params, [0; 32], vec![cb1.clone(), tx1.clone()]);
+        idx.apply_block(1, &blk1).expect("apply block 1");
+
+        // script_a was spent inside block 1, so only script_b is unspent.
+        assert!(idx.utxos_with_proofs(&[script_a.as_bytes()]).is_empty());
+        let utxos = idx.utxos_with_proofs(&[script_b.as_bytes()]);
+        assert_eq!(utxos.len(), 1);
+        assert_eq!(utxos[0].value, Amount(49_000));
+        assert_eq!(utxos[0].confirmations, 1);
+        assert!(utxos[0].proof.verify(params, idx.header(1).unwrap()).is_some());
+
+        // spend_of_with_proof returns tx1 and verifies against block 1's header.
+        let spend_proof = idx
+            .spend_of_with_proof(&OutPoint { txid: cb1.txid(params), vout: 0 })
+            .expect("spend proof present");
+        let parsed = spend_proof.verify(params, idx.header(1).unwrap()).expect("proof valid");
+        assert_eq!(parsed.txid(params), tx1.txid(params));
+
+        // Tampering with merkle branch must fail verification.
+        let mut bad = utxos[0].proof.clone();
+        bad.merkle_branch[0][0] ^= 0xff;
+        assert!(bad.verify(params, idx.header(1).unwrap()).is_none());
+    }
+
+    #[test]
+    fn reorg_restores_spent_utxos_and_removes_orphaned_txs() {
+        let params = test_params();
+        let mut idx = ScriptIndex::new(params);
+        let script_a = ScriptBuf::from_bytes(vec![0x51, 0x01, 0x0a]);
+        let script_b = ScriptBuf::from_bytes(vec![0x51, 0x01, 0x0b]);
+
+        let cb1 = coinbase(script_a.clone(), 100_000, 1);
+        let cb1_out = OutPoint { txid: cb1.txid(params), vout: 0 };
+        let blk1 = make_block(params, [0; 32], vec![cb1]);
+        idx.apply_block(1, &blk1).expect("apply block 1");
+
+        let cb2 = coinbase(script_b.clone(), 100_000, 2);
+        let tx2 = spend(cb1_out, script_b.clone(), 99_000);
+        let blk2 = make_block(params, blk1.header.hash(), vec![cb2, tx2]);
+        idx.apply_block(2, &blk2).expect("apply block 2");
+
+        assert!(idx.utxos_with_proofs(&[script_a.as_bytes()]).is_empty());
+        assert!(idx.spend_of_with_proof(&cb1_out).is_some());
+
+        // Reorg back to block 1: cb1_out must reappear and blk2's spends must vanish.
+        let removed = idx.reorg_to(1).expect("reorg to 1");
+        assert_eq!(removed, vec![blk2.header.hash()]);
+        let restored = idx.utxos_with_proofs(&[script_a.as_bytes()]);
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].outpoint, cb1_out);
+        assert!(idx.utxos_with_proofs(&[script_b.as_bytes()]).is_empty());
+        assert!(idx.spend_of_with_proof(&cb1_out).is_none());
+    }
+}

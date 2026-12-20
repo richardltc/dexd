@@ -1,0 +1,23 @@
+[Unit]
+Description=dex-gateway (non-custodial public gateway for dex mobile clients)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dex-gateway
+Group=dex-gateway
+StateDirectory=dex-gateway
+ExecStart=/usr/local/bin/dex-gateway \
+  --network mainnet \
+  --listen 127.0.0.1:7660 \
+  --datadir /var/lib/dex-gateway
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

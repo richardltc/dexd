@@ -1,0 +1,6 @@
+# Example Caddyfile for running `dex-gateway` with automatic Let's Encrypt HTTPS.
+# Replace `gateway.example.com` with your domain pointing at this server.
+
+gateway.example.com {
+    reverse_proxy 127.0.0.1:7660
+}

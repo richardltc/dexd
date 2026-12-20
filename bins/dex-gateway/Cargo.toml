@@ -1,0 +1,34 @@
+[package]
+name = "dex-gateway"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "dex-gateway"
+path = "src/main.rs"
+
+[dependencies]
+dex-types.workspace = true
+dex-chain.workspace = true
+dex-net.workspace = true
+dex-spv.workspace = true
+dex-swap.workspace = true
+bitcoin.workspace = true
+clap.workspace = true
+hex.workspace = true
+jsonrpsee.workspace = true
+redb.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tower.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+dex-mobile = { path = "../../crates/dex-mobile" }
+dex-testnodes.workspace = true
+tempfile.workspace = true
