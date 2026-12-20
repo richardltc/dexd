@@ -2424,6 +2424,216 @@ async function drawSwapBar() {
   bar.hidden = false;
 }
 
+// ---------------------------------------------------------------- quick swap (mobile-inspired From -> To view)
+
+async function viewQuickSwap() {
+  const coins = (S.coins ?? []).map((c) => c.coin).filter(Boolean);
+  if (coins.length < 2) coins.push("LTC", "RDD", "BTC", "DIVI");
+  let mode = "now"; // "now" (taker via swap.quote) | "offer" (maker via orders.create)
+  let fromCoin = coins.includes("LTC") ? "LTC" : coins[0];
+  let toCoin = coins.includes("RDD") && fromCoin !== "RDD" ? "RDD" : coins.find((c) => c !== fromCoin) ?? coins[1];
+  let balances = [];
+  let book = null;
+  let quote = null;
+
+  const pairOf = (a, b) => [a, b].sort().join("-");
+  const nowBtn = h("button", { type: "button", "aria-pressed": "true" }, "Swap now");
+  const offerBtn = h("button", { type: "button", "aria-pressed": "false" }, "Set my rate");
+  const fromIcon = h("span", { class: "qs-icon" });
+  const toIcon = h("span", { class: "qs-icon" });
+  const fromSel = h("select", { "aria-label": "Coin to send" }, coins.map((c) => h("option", { value: c, selected: c === fromCoin }, c)));
+  const toSel = h("select", { "aria-label": "Coin to receive" }, coins.map((c) => h("option", { value: c, selected: c === toCoin }, c)));
+  const fromAmt = h("input", { class: "qs-input num", type: "text", inputmode: "decimal", placeholder: "0.0", "aria-label": "Amount to send" });
+  const toAmt = h("input", { class: "qs-input num", type: "text", inputmode: "decimal", placeholder: "Quoted automatically", "aria-label": "Amount to receive" });
+  const fromMeta = h("p", { class: "qs-meta num" }, "Loading balance…");
+  const toMeta = h("p", { class: "qs-meta num" }, "Loading available offers…");
+  const dirText = h("strong", {}, `${fromCoin} → ${toCoin}`);
+  const modeHint = h("span", { class: "muted" }, "Takes best available offers");
+  const cta = h("button", { type: "button", class: "qs-cta" }, "Review swap");
+  const errorBoxSlot = h("div", {});
+  const quoteSlot = h("div", { class: "qs-quote" });
+
+  function syncIcons() {
+    fromIcon.replaceChildren(coinIcon(fromCoin, 24));
+    toIcon.replaceChildren(coinIcon(toCoin, 24));
+    fromSel.value = fromCoin;
+    toSel.value = toCoin;
+    dirText.textContent = `${fromCoin} → ${toCoin}`;
+    modeHint.textContent = mode === "now" ? "Takes best available offers" : "Leaves an offer on the book";
+    toAmt.placeholder = mode === "now" ? "Quoted automatically" : "0.0";
+    cta.textContent = mode === "now" ? "Review swap" : "Create offer";
+    nowBtn.setAttribute("aria-pressed", String(mode === "now"));
+    offerBtn.setAttribute("aria-pressed", String(mode === "offer"));
+  }
+
+  function drawMeta() {
+    const b = balances.find((x) => x.coin === fromCoin);
+    if (!b) {
+      fromMeta.textContent = `Your balance: — ${fromCoin}`;
+    } else if (BigInt(b.confirmed_units ?? 0) === 0n) {
+      fromMeta.replaceChildren(`Your balance: 0 ${fromCoin} · Add ${fromCoin} to your wallet to start this swap. `, h("a", { href: "#/wallet" }, `Receive ${fromCoin}`));
+    } else {
+      fromMeta.textContent = `Your balance: ${fmtUnits(b.confirmed_units, fromCoin)} ${fromCoin}`;
+    }
+    if (!book) {
+      toMeta.textContent = "Checking available offers…";
+      return;
+    }
+    const pair = pairOf(fromCoin, toCoin);
+    const [base] = pair.split("-");
+    const fromIsBase = fromCoin === base;
+    const availUnits = fromIsBase ? BigInt(book.offered_quote_units ?? 0) : BigInt(book.offered_base_units ?? 0);
+    const count = fromIsBase ? (book.bid_count ?? 0) : (book.ask_count ?? 0);
+    if (count > 0) {
+      toMeta.textContent = `Available: ${fmtUnits(availUnits, toCoin)} ${toCoin} (${count} ${count === 1 ? "offer" : "offers"})`;
+    } else if (mode === "now") {
+      const switchLink = h("button", { type: "button", class: "qs-link" }, "Set my rate");
+      switchLink.addEventListener("click", () => { mode = "offer"; quote = null; drawQuote(); syncIcons(); drawMeta(); });
+      toMeta.replaceChildren(`No offers for ${fromCoin} → ${toCoin} right now. `, switchLink, " to put yours on the book — your coins stay in your wallet until someone takes it.");
+    } else {
+      toMeta.textContent = `Be the first to offer ${fromCoin} → ${toCoin}. Your coins stay in your wallet until someone takes it.`;
+    }
+  }
+
+  function drawQuote() {
+    if (!quote) { quoteSlot.replaceChildren(); return; }
+    const startBtn = h("button", { type: "button", class: "qs-cta" }, "Start swap");
+    startBtn.addEventListener("click", async () => {
+      startBtn.disabled = true;
+      errorBoxSlot.replaceChildren();
+      try {
+        const res = await rpc("swap.start", { quote_id: quote.quote_id });
+        const first = res.swaps?.[0];
+        if (first) {
+          say("Swap started.");
+          location.hash = `#/swap/${first.swap_id}`;
+        }
+      } catch (e) {
+        errorBoxSlot.replaceChildren(errorBox(e));
+        startBtn.disabled = false;
+      }
+    });
+    quoteSlot.replaceChildren(h("div", { class: "card" },
+      h("h3", {}, "Review quote"),
+      h("dl", { class: "qs-quote-grid" },
+        h("dt", {}, "You send"), h("dd", { class: "num" }, quote.give),
+        h("dt", {}, "You get"), h("dd", { class: "num" }, quote.get),
+        h("dt", {}, "Rate"), h("dd", { class: "num" }, quote.price),
+        h("dt", {}, "Estimated fees"), h("dd", { class: "num" }, (quote.fees ?? []).map((f) => f.text).join(" + ") || "—")),
+      ...(quote.warnings ?? []).map((w) => h("div", { class: "alert warn" }, w)),
+      startBtn));
+  }
+
+  async function refreshData() {
+    syncIcons();
+    const pair = pairOf(fromCoin, toCoin);
+    const [bs, bk] = await Promise.all([
+      rpc("wallet.balance").catch(() => balances),
+      rpc("book.get", { pair, depth: 20 }).catch(() => null),
+    ]);
+    balances = bs ?? [];
+    book = bk;
+    drawMeta();
+  }
+
+  fromSel.addEventListener("change", () => {
+    const next = fromSel.value;
+    if (next === toCoin) toCoin = fromCoin;
+    fromCoin = next;
+    quote = null;
+    drawQuote();
+    refreshData();
+  });
+  toSel.addEventListener("change", () => {
+    const next = toSel.value;
+    if (next === fromCoin) fromCoin = toCoin;
+    toCoin = next;
+    quote = null;
+    drawQuote();
+    refreshData();
+  });
+  const flipBtn = h("button", { type: "button", class: "qs-flip", title: "Flip coins", "aria-label": "Flip coins" }, "⇅");
+  flipBtn.addEventListener("click", () => {
+    [fromCoin, toCoin] = [toCoin, fromCoin];
+    [fromAmt.value, toAmt.value] = [toAmt.value, fromAmt.value];
+    quote = null;
+    drawQuote();
+    refreshData();
+  });
+  nowBtn.addEventListener("click", () => { mode = "now"; quote = null; drawQuote(); syncIcons(); drawMeta(); });
+  offerBtn.addEventListener("click", () => { mode = "offer"; quote = null; drawQuote(); syncIcons(); drawMeta(); });
+
+  cta.addEventListener("click", async () => {
+    errorBoxSlot.replaceChildren();
+    quote = null;
+    drawQuote();
+    const send = fromAmt.value.trim();
+    const get = toAmt.value.trim();
+    if (mode === "now") {
+      if (!send && !get) {
+        errorBoxSlot.replaceChildren(h("div", { class: "alert warn" }, `Enter an amount of ${fromCoin} to send or ${toCoin} to receive.`));
+        return;
+      }
+      cta.disabled = true;
+      try {
+        const params = send ? { give: `${send} ${fromCoin}`, get: toCoin } : { give: fromCoin, get: `${get} ${toCoin}` };
+        quote = await rpc("swap.quote", params);
+        drawQuote();
+      } catch (e) {
+        errorBoxSlot.replaceChildren(errorBox(e));
+      } finally {
+        cta.disabled = false;
+      }
+    } else {
+      if (!send || !get) {
+        errorBoxSlot.replaceChildren(h("div", { class: "alert warn" }, `Enter both the ${fromCoin} you send and the ${toCoin} you want to get.`));
+        return;
+      }
+      const pair = pairOf(fromCoin, toCoin);
+      const [base] = pair.split("-");
+      const fromIsBase = fromCoin === base;
+      const side = fromIsBase ? "sell" : "buy";
+      const amount = fromIsBase ? send : get;
+      const priceNum = Number(fromIsBase ? get : send) / Number(amount);
+      if (!Number.isFinite(priceNum) || priceNum <= 0) {
+        errorBoxSlot.replaceChildren(h("div", { class: "alert warn" }, "Enter valid positive amounts."));
+        return;
+      }
+      cta.disabled = true;
+      try {
+        const made = await rpc("orders.create", { pair, side, amount, price: priceNum.toFixed(8) });
+        errorBoxSlot.replaceChildren(h("div", { class: "alert ok" }, made.summary, " ", h("a", { href: "#/offers" }, "See my offers")));
+      } catch (e) {
+        errorBoxSlot.replaceChildren(errorBox(e));
+      } finally {
+        cta.disabled = false;
+      }
+    }
+  });
+
+  const body = h("div", { class: "qs-wrap" },
+    h("div", { class: "qs-modes" }, nowBtn, offerBtn),
+    h("div", { class: "qs-stack" },
+      h("section", { class: "qs-card" },
+        h("div", { class: "qs-card-label" }, "You send"),
+        h("div", { class: "qs-row" }, h("div", { class: "qs-coin" }, fromIcon, fromSel), fromAmt),
+        fromMeta),
+      flipBtn,
+      h("section", { class: "qs-card" },
+        h("div", { class: "qs-card-label" }, "You get"),
+        h("div", { class: "qs-row" }, h("div", { class: "qs-coin" }, toIcon, toSel), toAmt),
+        toMeta)),
+    h("div", { class: "qs-summary" },
+      h("div", { class: "qs-summary-row" }, dirText, modeHint)),
+    cta,
+    errorBoxSlot,
+    quoteSlot);
+
+  page("Swap", h("h1", {}, "Swap"), h("p", { class: "lead" }, "Pick what you send and what you get — no buy/sell pair math needed."), backupBanner(), body);
+  await refreshData();
+  every(15000, () => refreshData().catch(() => {}));
+}
+
 // ---------------------------------------------------------------- routing
 
 async function route() {
@@ -2447,6 +2657,7 @@ async function route() {
   if (name === "wallet") return viewWallet();
   if (name === "history") return viewHistory();
   if (name === "offers") return viewMyOffers();
+  if (name === "swap" && !arg) return viewQuickSwap();
   if (name === "swap" && arg) return viewProgress(arg);
   if (name === "" || name === "home") return viewHome();
   return viewMarkets();
