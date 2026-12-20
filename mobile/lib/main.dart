@@ -1,0 +1,1694 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import 'src/gateway_client.dart';
+import 'src/rust_bridge.dart';
+
+const _appChannel = MethodChannel('io.dexd/app');
+
+void main() {
+  runApp(const DexMobileApp());
+}
+
+const _supportedCoins = <(String, String)>[
+  ('BTC', 'Bitcoin'),
+  ('LTC', 'Litecoin'),
+  ('RDD', 'ReddCoin'),
+  ('DIVI', 'Divi'),
+];
+
+class _CoinIcon extends StatelessWidget {
+  const _CoinIcon({required this.ticker, this.size = 28});
+
+  final String ticker;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    return Image.asset(
+      'assets/coins/${ticker.toLowerCase()}.png',
+      width: size,
+      height: size,
+      fit: BoxFit.contain,
+      errorBuilder: (_, _, _) => CircleAvatar(
+        radius: size / 2,
+        child: Text(ticker.isEmpty ? '?' : ticker.substring(0, 1)),
+      ),
+    );
+  }
+}
+
+/// Non-custodial Flutter client for dexd (`docs/spec/08-mobile-gateway.md`).
+/// Uses a direct "You send → You get" model instead of buy/sell order-book jargon.
+class DexMobileApp extends StatelessWidget {
+  const DexMobileApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'dexd mobile',
+      debugShowCheckedModeBanner: false,
+      themeMode: ThemeMode.system,
+      theme: ThemeData(
+        useMaterial3: true,
+        colorScheme: ColorScheme.fromSeed(
+          seedColor: const Color(0xFF1D4ED8),
+          surface: const Color(0xFFFFFFFF),
+        ),
+        scaffoldBackgroundColor: const Color(0xFFF6F7F9),
+      ),
+      darkTheme: ThemeData(
+        useMaterial3: true,
+        colorScheme: ColorScheme.fromSeed(
+          seedColor: const Color(0xFF7EA2FF),
+          brightness: Brightness.dark,
+          surface: const Color(0xFF181B21),
+        ),
+        scaffoldBackgroundColor: const Color(0xFF101216),
+      ),
+      home: const _HomeShell(),
+    );
+  }
+}
+
+class _HomeShell extends StatefulWidget {
+  const _HomeShell();
+
+  @override
+  State<_HomeShell> createState() => _HomeShellState();
+}
+
+class _HomeShellState extends State<_HomeShell> {
+  int _tab = 0;
+  GatewayInfo? _gatewayInfo;
+  Map<String, ChainTip?> _tips = const {};
+  List<MarketOrder> _offers = const [];
+  String? _walletPath;
+  String? _settingsPath;
+  String _gatewayUrl = 'http://127.0.0.1:7660';
+  String _webhookUrl = '';
+  bool _singleHomeGateway = false;
+  bool _walletExists = false;
+  bool _backupConfirmed = false;
+  String? _walletWords;
+  Map<String, String> _addresses = const {};
+
+  @override
+  void initState() {
+    super.initState();
+    _initAppState();
+  }
+
+  Future<void> _initAppState() async {
+    final core = DexRustCore.tryOpen();
+    try {
+      final dir = await _appChannel.invokeMethod<String>('getFilesDir');
+      if (dir == null || dir.isEmpty) return;
+      final walletPath = '$dir/wallet.dexw';
+      final settingsPath = '$dir/settings.json';
+      String savedUrl = _gatewayUrl;
+      String savedWebhook = _webhookUrl;
+      bool savedHome = _singleHomeGateway;
+      final settingsFile = File(settingsPath);
+      if (await settingsFile.exists()) {
+        final raw = await settingsFile.readAsString();
+        final map = jsonDecode(raw) as Map<String, dynamic>;
+        savedUrl = (map['gateway_url'] as String?)?.trim().isNotEmpty == true
+            ? (map['gateway_url'] as String).trim()
+            : savedUrl;
+        savedWebhook = (map['push_webhook'] as String?) ?? '';
+        savedHome = (map['single_home_gateway'] as bool?) ?? false;
+      }
+      if (!mounted) return;
+      setState(() {
+        _walletPath = walletPath;
+        _settingsPath = settingsPath;
+        _gatewayUrl = savedUrl;
+        _webhookUrl = savedWebhook;
+        _singleHomeGateway = savedHome;
+        if (core != null) {
+          _walletExists = core.walletExists(walletPath);
+        }
+      });
+      // Automatically connect to a saved remote gateway on startup so offers & availability appear immediately.
+      if (savedUrl.isNotEmpty && savedUrl != 'http://127.0.0.1:7660') {
+        final uri = Uri.tryParse(savedUrl);
+        if (uri != null && uri.hasScheme && uri.host.isNotEmpty) {
+          final client = GatewayClient(endpoint: uri);
+          try {
+            final info = await client.info();
+            final tips = <String, ChainTip?>{};
+            for (final coin in info.coins) {
+              tips[coin] = await client.chainTip(coin);
+            }
+            final offers = <MarketOrder>[];
+            try {
+              final pairs = await client.marketPairs();
+              for (final pair in pairs) {
+                offers.addAll(await client.marketBook(pair));
+              }
+            } catch (_) {}
+            if (mounted) {
+              _onGatewayUpdated(info, tips, offers);
+            }
+          } catch (_) {
+          } finally {
+            client.close();
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _saveSettings({
+    required String gatewayUrl,
+    required String webhookUrl,
+    required bool singleHomeGateway,
+  }) async {
+    setState(() {
+      _gatewayUrl = gatewayUrl;
+      _webhookUrl = webhookUrl;
+      _singleHomeGateway = singleHomeGateway;
+    });
+    final path = _settingsPath;
+    if (path == null) return;
+    try {
+      await File(path).writeAsString(jsonEncode({
+        'gateway_url': gatewayUrl,
+        'push_webhook': webhookUrl,
+        'single_home_gateway': singleHomeGateway,
+      }));
+    } catch (_) {}
+  }
+
+  void _onGatewayUpdated(
+    GatewayInfo? info,
+    Map<String, ChainTip?> tips,
+    List<MarketOrder> offers,
+  ) {
+    setState(() {
+      _gatewayInfo = info;
+      _tips = tips;
+      _offers = offers;
+    });
+  }
+
+  void _applyUnlockedWords(DexRustCore core, String words, {bool markConfirmed = false}) {
+    final addrs = <String, String>{};
+    for (final (ticker, _) in _supportedCoins) {
+      addrs[ticker] = core.receiveAddress(words: words, coin: ticker);
+    }
+    setState(() {
+      _walletExists = true;
+      _walletWords = words;
+      _addresses = addrs;
+      if (markConfirmed) _backupConfirmed = true;
+    });
+  }
+
+  Future<(String, String)?> _promptRestore() async {
+    final wordsCtrl = TextEditingController();
+    final passCtrl = TextEditingController();
+    final confirmCtrl = TextEditingController();
+    String? errorText;
+    final result = await showDialog<(String, String)>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: const Text('Restore wallet'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: wordsCtrl,
+                  maxLines: 3,
+                  autofocus: true,
+                  decoration: const InputDecoration(
+                    labelText: '12 or 24 recovery words',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: passCtrl,
+                  obscureText: true,
+                  decoration: const InputDecoration(
+                    labelText: 'Password (minimum 8 characters)',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: confirmCtrl,
+                  obscureText: true,
+                  decoration: const InputDecoration(
+                    labelText: 'Confirm password',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                if (errorText != null) ...[
+                  const SizedBox(height: 10),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      errorText!,
+                      style: TextStyle(color: Theme.of(ctx).colorScheme.error, fontSize: 13),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+            FilledButton(
+              onPressed: () {
+                if (passCtrl.text.length < 8) {
+                  setDialogState(() => errorText = 'Password must be at least 8 characters.');
+                  return;
+                }
+                if (passCtrl.text != confirmCtrl.text) {
+                  setDialogState(() => errorText = 'Passwords do not match.');
+                  return;
+                }
+                Navigator.pop(ctx, (wordsCtrl.text.trim(), passCtrl.text));
+              },
+              child: const Text('Restore'),
+            ),
+          ],
+        ),
+      ),
+    );
+    wordsCtrl.dispose();
+    passCtrl.dispose();
+    confirmCtrl.dispose();
+    return result;
+  }
+
+  Future<void> _restoreWallet() async {
+    final core = DexRustCore.tryOpen();
+    if (core == null || _walletPath == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Rust wallet core is only loaded on Android.')),
+      );
+      return;
+    }
+    final input = await _promptRestore();
+    if (input == null) return;
+    final (rawWords, password) = input;
+    final normalized = rawWords.split(RegExp(r'\s+')).where((w) => w.isNotEmpty).join(' ');
+    if (password.length < 8) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Password must be at least 8 characters.')),
+      );
+      return;
+    }
+    final saved = core.walletSaveNew(path: _walletPath!, words: normalized, password: password);
+    if (!mounted) return;
+    if (!saved) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Invalid recovery words or wallet already exists.')),
+      );
+      return;
+    }
+    _applyUnlockedWords(core, normalized, markConfirmed: true);
+  }
+
+  Future<void> _confirmBackup() async {
+    final wordsText = _walletWords;
+    if (wordsText == null) return;
+    final words = wordsText.split(RegExp(r'\s+')).where((w) => w.isNotEmpty).toList();
+    if (words.length < 3) return;
+    // 3 evenly spaced 1-based positions, smallest first.
+    final positions = <int>[1, (words.length ~/ 2) + 1, words.length];
+    final ctrls = [for (var i = 0; i < 3; i++) TextEditingController()];
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Confirm backup'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('Enter the requested words from your backup:'),
+              const SizedBox(height: 12),
+              for (var i = 0; i < 3; i++) ...[
+                TextField(
+                  controller: ctrls[i],
+                  decoration: InputDecoration(
+                    labelText: 'Word #${positions[i]}',
+                    border: const OutlineInputBorder(),
+                  ),
+                ),
+                if (i < 2) const SizedBox(height: 10),
+              ],
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          FilledButton(
+            onPressed: () {
+              final allMatch = [0, 1, 2].every(
+                (i) => ctrls[i].text.trim().toLowerCase() == words[positions[i] - 1].toLowerCase(),
+              );
+              Navigator.pop(ctx, allMatch);
+            },
+            child: const Text('Verify'),
+          ),
+        ],
+      ),
+    );
+    for (final c in ctrls) {
+      c.dispose();
+    }
+    if (!mounted || ok == null) return;
+    if (ok) {
+      setState(() => _backupConfirmed = true);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Backup confirmed.')),
+      );
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('One or more words did not match. Please check your backup.')),
+      );
+    }
+  }
+
+  Future<String?> _promptPassword({
+    required String title,
+    required String action,
+    bool confirm = false,
+  }) async {
+    final controller = TextEditingController();
+    final confirmController = TextEditingController();
+    String? errorText;
+    final result = await showDialog<String>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: Text(title),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: controller,
+                  obscureText: true,
+                  autofocus: true,
+                  decoration: const InputDecoration(
+                    labelText: 'Password (minimum 8 characters)',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                if (confirm) ...[
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: confirmController,
+                    obscureText: true,
+                    decoration: const InputDecoration(
+                      labelText: 'Confirm password',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                ],
+                if (errorText != null) ...[
+                  const SizedBox(height: 10),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      errorText!,
+                      style: TextStyle(color: Theme.of(ctx).colorScheme.error, fontSize: 13),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+            FilledButton(
+              onPressed: () {
+                final pw = controller.text;
+                if (confirm) {
+                  if (pw.length < 8) {
+                    setDialogState(() => errorText = 'Password must be at least 8 characters.');
+                    return;
+                  }
+                  if (pw != confirmController.text) {
+                    setDialogState(() => errorText = 'Passwords do not match.');
+                    return;
+                  }
+                }
+                Navigator.pop(ctx, pw);
+              },
+              child: Text(action),
+            ),
+          ],
+        ),
+      ),
+    );
+    controller.dispose();
+    confirmController.dispose();
+    return result;
+  }
+
+  Future<void> _createWallet() async {
+    final core = DexRustCore.tryOpen();
+    if (core == null || _walletPath == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Rust wallet core is only loaded on Android.')),
+      );
+      return;
+    }
+    final password = await _promptPassword(
+      title: 'Create encrypted wallet',
+      action: 'Create',
+      confirm: true,
+    );
+    if (password == null || password.isEmpty) return;
+    if (password.length < 8) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Password must be at least 8 characters.')),
+      );
+      return;
+    }
+    final words = core.generateWords(wordCount: 12);
+    final saved = core.walletSaveNew(path: _walletPath!, words: words, password: password);
+    if (!mounted) return;
+    if (!saved) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not save wallet file.')),
+      );
+      return;
+    }
+    _applyUnlockedWords(core, words);
+  }
+
+  Future<void> _unlockWallet() async {
+    final core = DexRustCore.tryOpen();
+    if (core == null || _walletPath == null) return;
+    final password = await _promptPassword(title: 'Unlock wallet', action: 'Unlock');
+    if (password == null || password.isEmpty) return;
+    final words = core.walletUnlockWords(path: _walletPath!, password: password);
+    if (!mounted) return;
+    if (words == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Wrong password.')),
+      );
+      return;
+    }
+    _applyUnlockedWords(core, words);
+  }
+
+  void _lockWallet() {
+    setState(() {
+      _walletWords = null;
+      _addresses = const {};
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final pages = <Widget>[
+      _SwapTab(
+        gatewayConnected: _gatewayInfo != null,
+        offers: _offers,
+        onOpenWallet: () => setState(() => _tab = 1),
+      ),
+      _WalletTab(
+        gatewayInfo: _gatewayInfo,
+        tips: _tips,
+        walletExists: _walletExists,
+        backupConfirmed: _backupConfirmed,
+        walletWords: _walletWords,
+        addresses: _addresses,
+        onCreateWallet: _createWallet,
+        onRestoreWallet: _restoreWallet,
+        onConfirmBackup: _confirmBackup,
+        onUnlockWallet: _unlockWallet,
+        onLockWallet: _lockWallet,
+      ),
+      _ActivityTab(gatewayInfo: _gatewayInfo, offers: _offers),
+      _SettingsTab(
+        initialUrl: _gatewayUrl,
+        initialWebhook: _webhookUrl,
+        initialSingleHomeGateway: _singleHomeGateway,
+        initialConnected: _gatewayInfo != null,
+        onSaveSettings: _saveSettings,
+        onConnected: _onGatewayUpdated,
+      ),
+    ];
+    final connected = _gatewayInfo != null;
+    final statusColor = connected ? Colors.green.shade600 : Theme.of(context).colorScheme.outline;
+    return Scaffold(
+      appBar: AppBar(
+        title: Row(
+          children: [
+            ClipRRect(
+              borderRadius: BorderRadius.circular(6),
+              child: Image.asset('assets/coins/dexd.png', width: 26, height: 26),
+            ),
+            const SizedBox(width: 8),
+            const Text('dexd mobile', style: TextStyle(fontWeight: FontWeight.w700)),
+          ],
+        ),
+        actions: [
+          Padding(
+            padding: const EdgeInsets.only(right: 12),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(999),
+              onTap: () => setState(() => _tab = 3),
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(color: statusColor.withValues(alpha: 0.45)),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 8,
+                      height: 8,
+                      decoration: BoxDecoration(color: statusColor, shape: BoxShape.circle),
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      connected ? 'Online' : 'Offline',
+                      style: Theme.of(context).textTheme.labelSmall?.copyWith(fontWeight: FontWeight.w600),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+      body: SafeArea(child: pages[_tab]),
+      bottomNavigationBar: NavigationBar(
+        selectedIndex: _tab,
+        onDestinationSelected: (index) => setState(() => _tab = index),
+        destinations: const [
+          NavigationDestination(
+            icon: Icon(Icons.swap_horiz_outlined),
+            selectedIcon: Icon(Icons.swap_horiz),
+            label: 'Swap',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.account_balance_wallet_outlined),
+            selectedIcon: Icon(Icons.account_balance_wallet),
+            label: 'Wallet',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.receipt_long_outlined),
+            selectedIcon: Icon(Icons.receipt_long),
+            label: 'Activity',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.settings_outlined),
+            selectedIcon: Icon(Icons.settings),
+            label: 'Settings',
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+enum _SwapMode { now, offer }
+
+class _SwapTab extends StatefulWidget {
+  const _SwapTab({
+    required this.gatewayConnected,
+    required this.offers,
+    required this.onOpenWallet,
+  });
+
+  final bool gatewayConnected;
+  final List<MarketOrder> offers;
+  final VoidCallback onOpenWallet;
+
+  @override
+  State<_SwapTab> createState() => _SwapTabState();
+}
+
+class _SwapTabState extends State<_SwapTab> {
+  _SwapMode _mode = _SwapMode.now;
+  String _fromCoin = 'LTC';
+  String _toCoin = 'RDD';
+  final _fromAmount = TextEditingController();
+  final _toAmount = TextEditingController();
+
+  @override
+  void dispose() {
+    _fromAmount.dispose();
+    _toAmount.dispose();
+    super.dispose();
+  }
+
+  void _flipCoins() {
+    setState(() {
+      final oldFrom = _fromCoin;
+      _fromCoin = _toCoin;
+      _toCoin = oldFrom;
+      final oldFromText = _fromAmount.text;
+      _fromAmount.text = _toAmount.text;
+      _toAmount.text = oldFromText;
+    });
+  }
+
+  void _selectFrom(String coin) {
+    setState(() {
+      if (coin == _toCoin) {
+        _toCoin = _fromCoin;
+      }
+      _fromCoin = coin;
+    });
+  }
+
+  void _selectTo(String coin) {
+    setState(() {
+      if (coin == _fromCoin) {
+        _fromCoin = _toCoin;
+      }
+      _toCoin = coin;
+    });
+  }
+
+  void _onPrimaryAction() {
+    final sendText = _fromAmount.text.trim();
+    if (sendText.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Enter an amount of $_fromCoin to send.')),
+      );
+      return;
+    }
+    final isOffer = _mode == _SwapMode.offer;
+    final getText = _toAmount.text.trim();
+    if (isOffer && getText.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Enter how much $_toCoin you want to receive.')),
+      );
+      return;
+    }
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) {
+        final tt = Theme.of(ctx).textTheme;
+        final sc = Theme.of(ctx).colorScheme;
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(20, 4, 20, 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(isOffer ? 'Review offer' : 'Review swap', style: tt.titleLarge),
+              const SizedBox(height: 12),
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(14),
+                  child: Column(
+                    children: [
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text('You send', style: tt.bodyMedium?.copyWith(color: sc.onSurfaceVariant)),
+                          Text('$sendText $_fromCoin', style: tt.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
+                        ],
+                      ),
+                      const Divider(height: 20),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text('You get', style: tt.bodyMedium?.copyWith(color: sc.onSurfaceVariant)),
+                          Text(
+                            getText.isEmpty ? 'Best available $_toCoin' : '$getText $_toCoin',
+                            style: tt.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  const Icon(Icons.shield_outlined, size: 18),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      widget.gatewayConnected
+                          ? 'Protected by gateway watchtower · quotes expire in 60 s'
+                          : 'Connect a gateway in Settings to fetch live quotes and execute',
+                      style: tt.bodySmall?.copyWith(color: sc.onSurfaceVariant),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 16),
+              FilledButton(
+                onPressed: () {
+                  Navigator.pop(ctx);
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(
+                      content: Text(
+                        widget.gatewayConnected
+                            ? '$_fromCoin → $_toCoin ready once live order-book quotes are enabled on your gateway.'
+                            : 'Connect a gateway in Settings first.',
+                      ),
+                    ),
+                  );
+                },
+                style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(48)),
+                child: Text(isOffer ? 'Publish offer' : 'Start swap'),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final textTheme = Theme.of(context).textTheme;
+
+    // Offers where the maker gives `_toCoin` in exchange for `_fromCoin` (exact BigInt sum).
+    final matching = widget.offers
+        .where((o) => o.giveCoin == _toCoin && o.getCoin == _fromCoin)
+        .toList(growable: false);
+    final availableToUnits = matching.fold<BigInt>(BigInt.zero, (sum, o) => sum + o.giveUnits);
+    final smallStyle = textTheme.bodySmall?.copyWith(
+      color: scheme.onSurfaceVariant,
+      fontFeatures: const [FontFeature.tabularFigures()],
+    );
+    final linkStyle = textTheme.bodySmall?.copyWith(
+      color: scheme.primary,
+      fontWeight: FontWeight.w600,
+      decoration: TextDecoration.underline,
+    );
+
+    final Widget fromMetaWidget = Wrap(
+      crossAxisAlignment: WrapCrossAlignment.center,
+      spacing: 4,
+      children: [
+        Text('Your balance: 0 $_fromCoin · Add $_fromCoin to your wallet.', style: smallStyle),
+        InkWell(
+          onTap: widget.onOpenWallet,
+          child: Text('Receive $_fromCoin', style: linkStyle),
+        ),
+      ],
+    );
+
+    final Widget toMetaWidget = !widget.gatewayConnected
+        ? Text('Connect gateway to see availability', style: smallStyle)
+        : matching.isNotEmpty
+            ? Text(
+                'Available: ${formatUnits(availableToUnits)} $_toCoin (${matching.length} ${matching.length == 1 ? 'offer' : 'offers'})',
+                style: smallStyle,
+              )
+            : _mode == _SwapMode.now
+                ? Wrap(
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    spacing: 4,
+                    children: [
+                      Text('No offers for $_fromCoin → $_toCoin right now.', style: smallStyle),
+                      InkWell(
+                        onTap: () => setState(() => _mode = _SwapMode.offer),
+                        child: Text('Set my rate', style: linkStyle),
+                      ),
+                      Text(
+                        '— your coins stay in your wallet until someone takes it.',
+                        style: smallStyle,
+                      ),
+                    ],
+                  )
+                : Text(
+                    'Be the first to offer $_fromCoin → $_toCoin. Your coins stay in your wallet until someone takes it.',
+                    style: smallStyle,
+                  );
+
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        SegmentedButton<_SwapMode>(
+          segments: const [
+            ButtonSegment(value: _SwapMode.now, label: Text('Swap now')),
+            ButtonSegment(value: _SwapMode.offer, label: Text('Set my rate')),
+          ],
+          selected: {_mode},
+          onSelectionChanged: (sel) => setState(() => _mode = sel.first),
+        ),
+        const SizedBox(height: 16),
+        Stack(
+          alignment: Alignment.center,
+          children: [
+            Column(
+              children: [
+                _CoinAmountCard(
+                  label: 'You send',
+                  meta: fromMetaWidget,
+                  coin: _fromCoin,
+                  controller: _fromAmount,
+                  hint: '0.0',
+                  onCoinChanged: _selectFrom,
+                ),
+                const SizedBox(height: 20),
+                _CoinAmountCard(
+                  label: 'You get',
+                  meta: toMetaWidget,
+                  coin: _toCoin,
+                  controller: _toAmount,
+                  hint: _mode == _SwapMode.now ? 'Quoted automatically' : '0.0',
+                  onCoinChanged: _selectTo,
+                ),
+              ],
+            ),
+            Material(
+              color: scheme.surface,
+              shape: CircleBorder(side: BorderSide(color: scheme.outlineVariant)),
+              elevation: 1,
+              child: IconButton(
+                tooltip: 'Flip coins',
+                onPressed: _flipCoins,
+                icon: const Icon(Icons.swap_vert_rounded),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 16),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Column(
+              children: [
+                Row(
+                  children: [
+                    const Icon(Icons.compare_arrows_rounded, size: 18),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        '$_fromCoin → $_toCoin',
+                        style: textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                    Text(
+                      widget.gatewayConnected ? 'Gateway connected' : 'Gateway offline',
+                      style: textTheme.bodySmall?.copyWith(
+                        color: widget.gatewayConnected ? Colors.green.shade700 : scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    const Icon(Icons.shield_outlined, size: 18),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'Watchtower protected · keys stay on this device',
+                        style: textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 16),
+        FilledButton(
+          onPressed: _onPrimaryAction,
+          style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(48)),
+          child: Text(_mode == _SwapMode.now ? 'Review swap' : 'Create offer'),
+        ),
+      ],
+    );
+  }
+}
+
+class _CoinAmountCard extends StatelessWidget {
+  const _CoinAmountCard({
+    required this.label,
+    required this.meta,
+    required this.coin,
+    required this.controller,
+    required this.hint,
+    required this.onCoinChanged,
+  });
+
+  final String label;
+  final Widget meta;
+  final String coin;
+  final TextEditingController controller;
+  final String hint;
+  final ValueChanged<String> onCoinChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final textTheme = Theme.of(context).textTheme;
+    final scheme = Theme.of(context).colorScheme;
+    return Card(
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(label, style: textTheme.labelMedium?.copyWith(color: scheme.onSurfaceVariant)),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                DropdownButtonHideUnderline(
+                  child: DropdownButton<String>(
+                    value: coin,
+                    items: [
+                      for (final (ticker, _) in _supportedCoins)
+                        DropdownMenuItem(
+                          value: ticker,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              _CoinIcon(ticker: ticker, size: 22),
+                              const SizedBox(width: 8),
+                              Text(ticker, style: const TextStyle(fontWeight: FontWeight.w700)),
+                            ],
+                          ),
+                        ),
+                    ],
+                    onChanged: (value) {
+                      if (value != null) onCoinChanged(value);
+                    },
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: TextField(
+                    controller: controller,
+                    keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                    textAlign: TextAlign.end,
+                    style: textTheme.headlineSmall?.copyWith(
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                    decoration: InputDecoration(
+                      border: InputBorder.none,
+                      isDense: true,
+                      hintText: hint,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            meta,
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _WalletTab extends StatelessWidget {
+  const _WalletTab({
+    required this.gatewayInfo,
+    required this.tips,
+    required this.walletExists,
+    required this.backupConfirmed,
+    required this.walletWords,
+    required this.addresses,
+    required this.onCreateWallet,
+    required this.onRestoreWallet,
+    required this.onConfirmBackup,
+    required this.onUnlockWallet,
+    required this.onLockWallet,
+  });
+
+  final GatewayInfo? gatewayInfo;
+  final Map<String, ChainTip?> tips;
+  final bool walletExists;
+  final bool backupConfirmed;
+  final String? walletWords;
+  final Map<String, String> addresses;
+  final VoidCallback onCreateWallet;
+  final VoidCallback onRestoreWallet;
+  final VoidCallback onConfirmBackup;
+  final VoidCallback onUnlockWallet;
+  final VoidCallback onLockWallet;
+
+  String _subtitleFor(String ticker) {
+    final addr = addresses[ticker];
+    if (addr != null && addr.isNotEmpty) return addr;
+    if (gatewayInfo == null) return 'Waiting for gateway headers';
+    final tip = tips[ticker];
+    if (tip == null) return 'Connected · no blocks indexed yet';
+    return 'Tip height ${tip.height}';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final textTheme = Theme.of(context).textTheme;
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        Text('Wallet', style: textTheme.headlineSmall),
+        const SizedBox(height: 4),
+        Text(
+          'Keys stay encrypted on this device. Balances are verified against Merkle proofs.',
+          style: textTheme.bodyMedium?.copyWith(
+            color: Theme.of(context).colorScheme.onSurfaceVariant,
+          ),
+        ),
+        const SizedBox(height: 16),
+        if (walletWords == null && !walletExists)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                FilledButton.icon(
+                  onPressed: onCreateWallet,
+                  icon: const Icon(Icons.add_circle_outline),
+                  label: const Text('Create encrypted wallet'),
+                ),
+                const SizedBox(height: 8),
+                OutlinedButton.icon(
+                  onPressed: onRestoreWallet,
+                  icon: const Icon(Icons.restore_rounded),
+                  label: const Text('Restore from recovery words'),
+                ),
+              ],
+            ),
+          )
+        else if (walletWords == null && walletExists)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 16),
+            child: FilledButton.icon(
+              onPressed: onUnlockWallet,
+              icon: const Icon(Icons.lock_open_rounded),
+              label: const Text('Unlock wallet'),
+            ),
+          )
+        else
+          Card(
+            margin: const EdgeInsets.only(bottom: 16),
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          backupConfirmed ? 'Wallet unlocked' : 'Recovery words (write these down)',
+                          style: textTheme.titleSmall,
+                        ),
+                      ),
+                      TextButton.icon(
+                        onPressed: onLockWallet,
+                        icon: const Icon(Icons.lock_outline, size: 18),
+                        label: const Text('Lock'),
+                      ),
+                    ],
+                  ),
+                  if (!backupConfirmed) ...[
+                    const SizedBox(height: 6),
+                    SelectableText(walletWords!),
+                    const SizedBox(height: 10),
+                    FilledButton.tonalIcon(
+                      onPressed: onConfirmBackup,
+                      icon: const Icon(Icons.verified_outlined, size: 18),
+                      label: const Text('Confirm backup'),
+                    ),
+                  ] else ...[
+                    const SizedBox(height: 4),
+                    Row(
+                      children: [
+                        Icon(Icons.verified_rounded, size: 18, color: Colors.green.shade700),
+                        const SizedBox(width: 6),
+                        Text(
+                          'Backup confirmed',
+                          style: textTheme.bodySmall?.copyWith(color: Colors.green.shade700),
+                        ),
+                      ],
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        for (final (ticker, name) in _supportedCoins)
+          Card(
+            margin: const EdgeInsets.only(bottom: 12),
+            child: ListTile(
+              leading: _CoinIcon(ticker: ticker, size: 32),
+              title: Text(name, style: const TextStyle(fontWeight: FontWeight.w600)),
+              subtitle: Text(
+                _subtitleFor(ticker),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              trailing: Text(
+                '0 $ticker',
+                style: const TextStyle(fontFeatures: [FontFeature.tabularFigures()]),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+class _DonutPainter extends CustomPainter {
+  const _DonutPainter({required this.segments, required this.trackColor});
+
+  final List<(double fraction, Color color)> segments;
+  final Color trackColor;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = Offset(size.width / 2, size.height / 2);
+    final stroke = 11.0;
+    final radius = (size.shortestSide - stroke) / 2;
+    final rect = Rect.fromCircle(center: center, radius: radius);
+
+    final trackPaint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = stroke
+      ..color = trackColor;
+    canvas.drawCircle(center, radius, trackPaint);
+
+    var start = -1.5707963267948966; // -pi/2 (12 o'clock)
+    for (final (fraction, color) in segments) {
+      if (fraction <= 0) continue;
+      final sweep = fraction * 6.283185307179586; // 2*pi
+      final paint = Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = stroke
+        ..strokeCap = StrokeCap.butt
+        ..color = color;
+      canvas.drawArc(rect, start, sweep, false, paint);
+      start += sweep;
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _DonutPainter oldDelegate) =>
+      oldDelegate.segments != segments || oldDelegate.trackColor != trackColor;
+}
+
+class _NetworkCard extends StatelessWidget {
+  const _NetworkCard({required this.gatewayInfo, required this.offers});
+
+  final GatewayInfo? gatewayInfo;
+  final List<MarketOrder> offers;
+
+  static const _palette = <Color>[
+    Color(0xFF2F6FED),
+    Color(0xFFE8833A),
+    Color(0xFF2FA36B),
+    Color(0xFF9B59D0),
+    Color(0xFFD6477A),
+    Color(0xFFC9A227),
+  ];
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    final connected = gatewayInfo != null;
+
+    // Group live offers by pair for the donut breakdown.
+    final pairCounts = <String, int>{};
+    for (final o in offers) {
+      pairCounts[o.pair] = (pairCounts[o.pair] ?? 0) + 1;
+    }
+    final entries = pairCounts.entries.toList()..sort((a, b) => b.value.compareTo(a.value));
+    final totalOffers = offers.length;
+    final segments = totalOffers > 0
+        ? [
+            for (var i = 0; i < entries.length; i++)
+              (entries[i].value / totalOffers, _palette[i % _palette.length]),
+          ]
+        : connected
+            ? const [(1.0, Color(0xFF2F6FED))]
+            : const <(double, Color)>[];
+
+    Widget statTile(String value, String label, {bool wide = false}) {
+      return Container(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+        decoration: BoxDecoration(
+          color: scheme.surfaceContainerHighest.withValues(alpha: 0.45),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: scheme.outlineVariant.withValues(alpha: 0.6)),
+        ),
+        child: wide
+            ? Row(
+                crossAxisAlignment: CrossAxisAlignment.baseline,
+                textBaseline: TextBaseline.alphabetic,
+                children: [
+                  Text(
+                    value,
+                    style: tt.headlineSmall?.copyWith(
+                      fontWeight: FontWeight.w700,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Text(label, style: tt.bodyMedium?.copyWith(color: scheme.onSurfaceVariant)),
+                ],
+              )
+            : Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    value,
+                    style: tt.titleLarge?.copyWith(
+                      fontWeight: FontWeight.w700,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(label, style: tt.bodySmall?.copyWith(color: scheme.onSurfaceVariant)),
+                ],
+              ),
+      );
+    }
+
+    return Card(
+      margin: const EdgeInsets.only(bottom: 16),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('The network', style: tt.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
+            const SizedBox(height: 12),
+            // Unified donut + legend panel (mirrors desktop network card).
+            Container(
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: scheme.surfaceContainerHighest.withValues(alpha: 0.45),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: scheme.outlineVariant.withValues(alpha: 0.6)),
+              ),
+              child: Row(
+                children: [
+                  SizedBox(
+                    width: 84,
+                    height: 84,
+                    child: Stack(
+                      alignment: Alignment.center,
+                      children: [
+                        CustomPaint(
+                          size: const Size(84, 84),
+                          painter: _DonutPainter(
+                            segments: segments,
+                            trackColor: scheme.outlineVariant,
+                          ),
+                        ),
+                        Text(
+                          connected ? '$totalOffers' : '—',
+                          style: tt.titleLarge?.copyWith(
+                            fontWeight: FontWeight.w700,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 16),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          connected
+                              ? 'Open offers by pair (${gatewayInfo!.network})'
+                              : 'Not connected to a gateway',
+                          style: tt.titleSmall?.copyWith(fontWeight: FontWeight.w600),
+                        ),
+                        const SizedBox(height: 6),
+                        if (!connected)
+                          Text(
+                            'Connect in Settings to view live network activity.',
+                            style: tt.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                          )
+                        else if (entries.isEmpty)
+                          Text(
+                            'No live offers reported yet.',
+                            style: tt.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                          )
+                        else
+                          for (var i = 0; i < entries.length; i++)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 4),
+                              child: Row(
+                                children: [
+                                  Container(
+                                    width: 10,
+                                    height: 10,
+                                    decoration: BoxDecoration(
+                                      color: _palette[i % _palette.length],
+                                      borderRadius: BorderRadius.circular(3),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Text(
+                                      entries[i].key,
+                                      style: tt.bodySmall?.copyWith(fontWeight: FontWeight.w600),
+                                    ),
+                                  ),
+                                  Text(
+                                    '${entries[i].value} (${((entries[i].value / totalOffers) * 100).round()}%)',
+                                    style: tt.bodySmall?.copyWith(
+                                      color: scheme.onSurfaceVariant,
+                                      fontFeatures: const [FontFeature.tabularFigures()],
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 10),
+            // 2-column stat grid with wide top tile (no orphaned cell on mobile).
+            statTile(
+              connected ? '$totalOffers' : '—',
+              totalOffers == 1 ? 'offer open' : 'offers open',
+              wide: true,
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(
+                  child: statTile(
+                    connected ? '${entries.length}' : '—',
+                    entries.length == 1 ? 'pair active' : 'pairs active',
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: statTile(
+                    connected ? '${gatewayInfo!.watchJobs}' : '—',
+                    gatewayInfo?.watchJobs == 1 ? 'watch job' : 'watch jobs',
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            statTile(
+              connected ? '${gatewayInfo!.mobileClients}' : '—',
+              gatewayInfo?.mobileClients == 1
+                  ? 'mobile app connected'
+                  : 'mobile apps connected',
+              wide: true,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ActivityTab extends StatelessWidget {
+  const _ActivityTab({required this.gatewayInfo, required this.offers});
+
+  final GatewayInfo? gatewayInfo;
+  final List<MarketOrder> offers;
+
+  @override
+  Widget build(BuildContext context) {
+    final textTheme = Theme.of(context).textTheme;
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        Text('Activity', style: textTheme.headlineSmall),
+        const SizedBox(height: 4),
+        Text(
+          'Track the network, in-progress swaps, and open offers.',
+          style: textTheme.bodyMedium?.copyWith(
+            color: Theme.of(context).colorScheme.onSurfaceVariant,
+          ),
+        ),
+        const SizedBox(height: 16),
+        _NetworkCard(gatewayInfo: gatewayInfo, offers: offers),
+        const Card(
+          child: ListTile(
+            leading: Icon(Icons.shield_outlined),
+            title: Text('No active swaps'),
+            subtitle: Text('Active swaps are protected by pre-signed claim and refund transactions.'),
+          ),
+        ),
+        const SizedBox(height: 8),
+        if (offers.isEmpty)
+          const Card(
+            child: ListTile(
+              leading: Icon(Icons.schedule_outlined),
+              title: Text('No open offers'),
+              subtitle: Text('Use "Set my rate" on the Swap tab to leave a resting offer with your gateway.'),
+            ),
+          )
+        else
+          for (final o in offers)
+            Card(
+              margin: const EdgeInsets.only(bottom: 8),
+              child: ListTile(
+                leading: _CoinIcon(ticker: o.giveCoin, size: 28),
+                title: Text(
+                  '${formatUnits(o.giveUnits)} ${o.giveCoin} → ${formatUnits(o.getUnits)} ${o.getCoin}',
+                  style: const TextStyle(fontWeight: FontWeight.w600),
+                ),
+                subtitle: Text(o.pair),
+              ),
+            ),
+      ],
+    );
+  }
+}
+
+enum _ConnState { needsCheck, checking, connected, failed }
+
+class _SettingsTab extends StatefulWidget {
+  const _SettingsTab({
+    required this.initialUrl,
+    required this.initialWebhook,
+    required this.initialSingleHomeGateway,
+    required this.initialConnected,
+    required this.onSaveSettings,
+    required this.onConnected,
+  });
+
+  final String initialUrl;
+  final String initialWebhook;
+  final bool initialSingleHomeGateway;
+  final bool initialConnected;
+  final Future<void> Function({
+    required String gatewayUrl,
+    required String webhookUrl,
+    required bool singleHomeGateway,
+  }) onSaveSettings;
+  final void Function(
+    GatewayInfo? info,
+    Map<String, ChainTip?> tips,
+    List<MarketOrder> offers,
+  ) onConnected;
+
+  @override
+  State<_SettingsTab> createState() => _SettingsTabState();
+}
+
+class _SettingsTabState extends State<_SettingsTab> {
+  late final TextEditingController _urlController;
+  late final TextEditingController _webhookController;
+  late bool _singleHomeGateway;
+  late _ConnState _connState;
+  String? _status;
+  late final String _rustCoreVersion = DexRustCore.tryOpen()?.coreVersion() ?? 'unavailable on host';
+
+  @override
+  void initState() {
+    super.initState();
+    _urlController = TextEditingController(text: widget.initialUrl);
+    _webhookController = TextEditingController(text: widget.initialWebhook);
+    _singleHomeGateway = widget.initialSingleHomeGateway;
+    _connState = widget.initialConnected ? _ConnState.connected : _ConnState.needsCheck;
+  }
+
+  void _markNeedsCheck() {
+    if (_connState != _ConnState.needsCheck) {
+      setState(() => _connState = _ConnState.needsCheck);
+    }
+  }
+
+  @override
+  void dispose() {
+    _urlController.dispose();
+    _webhookController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _persist() => widget.onSaveSettings(
+        gatewayUrl: _urlController.text.trim(),
+        webhookUrl: _webhookController.text.trim(),
+        singleHomeGateway: _singleHomeGateway,
+      );
+
+  Future<void> _checkGateway() async {
+    setState(() {
+      _connState = _ConnState.checking;
+      _status = null;
+    });
+    final uri = Uri.tryParse(_urlController.text.trim());
+    if (uri == null || !uri.hasScheme || uri.host.isEmpty) {
+      setState(() {
+        _connState = _ConnState.failed;
+        _status = 'Enter a valid gateway URL (for example http://127.0.0.1:7660).';
+      });
+      return;
+    }
+    await _persist();
+    final client = GatewayClient(endpoint: uri);
+    try {
+      final info = await client.info();
+      final tips = <String, ChainTip?>{};
+      for (final coin in info.coins) {
+        tips[coin] = await client.chainTip(coin);
+      }
+      final offers = <MarketOrder>[];
+      try {
+        final pairs = await client.marketPairs();
+        for (final pair in pairs) {
+          offers.addAll(await client.marketBook(pair));
+        }
+      } catch (_) {}
+      final webhook = _webhookController.text.trim();
+      var pushNote = '';
+      if (webhook.isNotEmpty) {
+        final ok = await client.registerPushWebhook(
+          identity: 'mobile-device',
+          webhookUrl: webhook,
+        );
+        pushNote = ok ? ' · wake push registered' : ' · wake push rejected';
+      }
+      if (!mounted) return;
+      widget.onConnected(info, tips, offers);
+      setState(() {
+        _connState = _ConnState.connected;
+        _status =
+            'Connected: dex-gateway ${info.version} (${info.network}) — ${info.coins.join(', ')} · ${info.watchJobs} watch jobs · ${offers.length} offers$pushNote';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      widget.onConnected(null, const {}, const []);
+      setState(() {
+        _connState = _ConnState.failed;
+        _status = 'Could not reach gateway: $e';
+      });
+    } finally {
+      client.close();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final textTheme = Theme.of(context).textTheme;
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        Text('Gateways', style: textTheme.headlineSmall),
+        const SizedBox(height: 4),
+        Text(
+          'Public mode cross-checks 2–3 independent gateways. Switch to a single home gateway if you run your own.',
+          style: textTheme.bodyMedium?.copyWith(
+            color: Theme.of(context).colorScheme.onSurfaceVariant,
+          ),
+        ),
+        const SizedBox(height: 16),
+        TextField(
+          controller: _urlController,
+          onChanged: (_) => _markNeedsCheck(),
+          decoration: const InputDecoration(
+            labelText: 'Gateway URL',
+            border: OutlineInputBorder(),
+          ),
+        ),
+        const SizedBox(height: 8),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Use single home gateway'),
+          subtitle: const Text('Disable multi-gateway quorum for your own trusted node'),
+          value: _singleHomeGateway,
+          onChanged: (value) {
+            setState(() => _singleHomeGateway = value);
+            _persist();
+          },
+        ),
+        const SizedBox(height: 8),
+        TextField(
+          controller: _webhookController,
+          onChanged: (_) => _markNeedsCheck(),
+          decoration: const InputDecoration(
+            labelText: 'Push wake webhook (optional, https://…)',
+            helperText: 'Receives only {"event":"wake"} — zero swap metadata',
+            border: OutlineInputBorder(),
+          ),
+        ),
+        const SizedBox(height: 12),
+        Builder(
+          builder: (ctx) {
+            final scheme = Theme.of(ctx).colorScheme;
+            final (label, icon, bg, fg) = switch (_connState) {
+              _ConnState.needsCheck => ('Check gateway', Icons.network_check, null, null),
+              _ConnState.checking => ('Checking…', Icons.hourglass_top_rounded, null, null),
+              _ConnState.connected => ('Connected', Icons.check_circle_outline, Colors.green.shade700, Colors.white),
+              _ConnState.failed => ('Not connected — retry', Icons.error_outline, scheme.error, scheme.onError),
+            };
+            return FilledButton.icon(
+              onPressed: _connState == _ConnState.checking ? null : _checkGateway,
+              style: bg != null ? FilledButton.styleFrom(backgroundColor: bg, foregroundColor: fg) : null,
+              icon: _connState == _ConnState.checking
+                  ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                  : Icon(icon),
+              label: Text(label),
+            );
+          },
+        ),
+        if (_status != null) ...[
+          const SizedBox(height: 12),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Text(_status!),
+            ),
+          ),
+        ],
+        const SizedBox(height: 16),
+        Card(
+          child: ListTile(
+            leading: const Icon(Icons.memory_rounded),
+            title: const Text('Embedded Rust core'),
+            subtitle: Text('dex-mobile $_rustCoreVersion'),
+          ),
+        ),
+      ],
+    );
+  }
+}

@@ -1,0 +1,198 @@
+import 'dart:convert';
+import 'dart:ffi';
+import 'dart:io';
+
+typedef _StringFnNative = Pointer<Uint8> Function();
+typedef _StringFnDart = Pointer<Uint8> Function();
+typedef _GenerateWordsNative = Pointer<Uint8> Function(Uint32);
+typedef _GenerateWordsDart = Pointer<Uint8> Function(int);
+typedef _ReceiveAddressNative =
+    Pointer<Uint8> Function(
+      Pointer<Uint8>,
+      Pointer<Uint8>,
+      Pointer<Uint8>,
+      Uint32,
+    );
+typedef _ReceiveAddressDart =
+    Pointer<Uint8> Function(
+      Pointer<Uint8>,
+      Pointer<Uint8>,
+      Pointer<Uint8>,
+      int,
+    );
+typedef _WalletExistsNative = Int32 Function(Pointer<Uint8>);
+typedef _WalletExistsDart = int Function(Pointer<Uint8>);
+typedef _WalletSaveNative =
+    Int32 Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>);
+typedef _WalletSaveDart =
+    int Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>);
+typedef _WalletUnlockNative =
+    Pointer<Uint8> Function(Pointer<Uint8>, Pointer<Uint8>);
+typedef _WalletUnlockDart =
+    Pointer<Uint8> Function(Pointer<Uint8>, Pointer<Uint8>);
+typedef _AllocNative = Pointer<Uint8> Function(IntPtr);
+typedef _AllocDart = Pointer<Uint8> Function(int);
+typedef _DeallocNative = Void Function(Pointer<Uint8>, IntPtr);
+typedef _DeallocDart = void Function(Pointer<Uint8>, int);
+typedef _FreeFnNative = Void Function(Pointer<Uint8>);
+typedef _FreeFnDart = void Function(Pointer<Uint8>);
+
+String _readAndFreeCString(Pointer<Uint8> ptr, _FreeFnDart free) {
+  if (ptr == nullptr) return '';
+  try {
+    final bytes = <int>[];
+    var i = 0;
+    while (true) {
+      final b = (ptr + i).value;
+      if (b == 0) break;
+      bytes.add(b);
+      i++;
+    }
+    return utf8.decode(bytes);
+  } finally {
+    free(ptr);
+  }
+}
+
+/// Thin `dart:ffi` binding to `libdex_mobile.so` (zero extra pub dependencies).
+///
+/// On platforms/tests where the native library isn't present, [tryOpen] returns `null`.
+class DexRustCore {
+  DexRustCore._(
+    this._coreVersion,
+    this._supportedCoinsJson,
+    this._generateWords,
+    this._receiveAddress,
+    this._walletExists,
+    this._walletSaveNew,
+    this._walletUnlockWords,
+    this._alloc,
+    this._dealloc,
+    this._free,
+  );
+
+  final _StringFnDart _coreVersion;
+  final _StringFnDart _supportedCoinsJson;
+  final _GenerateWordsDart _generateWords;
+  final _ReceiveAddressDart _receiveAddress;
+  final _WalletExistsDart _walletExists;
+  final _WalletSaveDart _walletSaveNew;
+  final _WalletUnlockDart _walletUnlockWords;
+  final _AllocDart _alloc;
+  final _DeallocDart _dealloc;
+  final _FreeFnDart _free;
+
+  static DexRustCore? tryOpen() {
+    if (!Platform.isAndroid && !Platform.isLinux) return null;
+    try {
+      final lib = DynamicLibrary.open('libdex_mobile.so');
+      return DexRustCore._(
+        lib
+            .lookup<NativeFunction<_StringFnNative>>('dex_core_version')
+            .asFunction<_StringFnDart>(),
+        lib
+            .lookup<NativeFunction<_StringFnNative>>('dex_supported_coins_json')
+            .asFunction<_StringFnDart>(),
+        lib
+            .lookup<NativeFunction<_GenerateWordsNative>>('dex_generate_words')
+            .asFunction<_GenerateWordsDart>(),
+        lib
+            .lookup<NativeFunction<_ReceiveAddressNative>>(
+              'dex_receive_address',
+            )
+            .asFunction<_ReceiveAddressDart>(),
+        lib
+            .lookup<NativeFunction<_WalletExistsNative>>('dex_wallet_exists')
+            .asFunction<_WalletExistsDart>(),
+        lib
+            .lookup<NativeFunction<_WalletSaveNative>>('dex_wallet_save_new')
+            .asFunction<_WalletSaveDart>(),
+        lib
+            .lookup<NativeFunction<_WalletUnlockNative>>(
+              'dex_wallet_unlock_words',
+            )
+            .asFunction<_WalletUnlockDart>(),
+        lib
+            .lookup<NativeFunction<_AllocNative>>('dex_alloc')
+            .asFunction<_AllocDart>(),
+        lib
+            .lookup<NativeFunction<_DeallocNative>>('dex_dealloc')
+            .asFunction<_DeallocDart>(),
+        lib
+            .lookup<NativeFunction<_FreeFnNative>>('dex_string_free')
+            .asFunction<_FreeFnDart>(),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  T _withCString<T>(String value, T Function(Pointer<Uint8> ptr) fn) {
+    final encoded = utf8.encode(value);
+    final len = encoded.length + 1;
+    final ptr = _alloc(len);
+    for (var i = 0; i < encoded.length; i++) {
+      (ptr + i).value = encoded[i];
+    }
+    (ptr + encoded.length).value = 0;
+    try {
+      return fn(ptr);
+    } finally {
+      _dealloc(ptr, len);
+    }
+  }
+
+  String coreVersion() => _readAndFreeCString(_coreVersion(), _free);
+
+  List<Map<String, dynamic>> supportedCoins() {
+    final raw = _readAndFreeCString(_supportedCoinsJson(), _free);
+    final decoded = jsonDecode(raw) as List<dynamic>;
+    return decoded.cast<Map<String, dynamic>>();
+  }
+
+  String generateWords({int wordCount = 12}) =>
+      _readAndFreeCString(_generateWords(wordCount), _free);
+
+  String receiveAddress({
+    required String words,
+    required String coin,
+    String network = 'mainnet',
+    int index = 0,
+  }) {
+    return _withCString(words, (wPtr) {
+      return _withCString(coin, (cPtr) {
+        return _withCString(network, (nPtr) {
+          final ptr = _receiveAddress(wPtr, cPtr, nPtr, index);
+          return _readAndFreeCString(ptr, _free);
+        });
+      });
+    });
+  }
+
+  bool walletExists(String path) =>
+      _withCString(path, (pPtr) => _walletExists(pPtr) != 0);
+
+  bool walletSaveNew({
+    required String path,
+    required String words,
+    required String password,
+  }) {
+    return _withCString(path, (pPtr) {
+      return _withCString(words, (wPtr) {
+        return _withCString(password, (pwPtr) {
+          return _walletSaveNew(pPtr, wPtr, pwPtr) != 0;
+        });
+      });
+    });
+  }
+
+  String? walletUnlockWords({required String path, required String password}) {
+    return _withCString(path, (pPtr) {
+      return _withCString(password, (pwPtr) {
+        final ptr = _walletUnlockWords(pPtr, pwPtr);
+        if (ptr == nullptr) return null;
+        return _readAndFreeCString(ptr, _free);
+      });
+    });
+  }
+}
