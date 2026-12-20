@@ -25,6 +25,11 @@ pub fn write_new_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
+        // Android's SELinux policy blocks link(2) for untrusted apps inside app data dirs;
+        // rename(2) is atomic and allowed (we already checked `!path.exists()` above).
+        #[cfg(target_os = "android")]
+        fs::rename(&tmp, path)?;
+        #[cfg(not(target_os = "android"))]
         fs::hard_link(&tmp, path)?;
         sync_dir(dir)
     })();
