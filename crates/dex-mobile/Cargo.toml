@@ -1,0 +1,26 @@
+[package]
+name = "dex-mobile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+dex-types.workspace = true
+dex-chain.workspace = true
+dex-spv.workspace = true
+dex-swap.workspace = true
+dex-wallet.workspace = true
+bitcoin.workspace = true
+hex.workspace = true
+tokio.workspace = true
+async-trait = "0.1"
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
