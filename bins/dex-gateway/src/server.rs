@@ -61,6 +61,8 @@ pub struct GatewayState {
     pub active_clients: std::sync::Mutex<HashMap<String, Instant>>,
     /// Optional per-coin starting checkpoint `(height, block_hash)` so P2P sync skips historical blocks.
     pub start_checkpoints: RwLock<BTreeMap<CoinId, (u32, [u8; 32])>>,
+    /// Lock-free-style snapshot of the latest indexed tip per coin so `chain.tip` never stalls behind `apply_block`.
+    pub tip_cache: RwLock<BTreeMap<CoinId, Value>>,
 }
 
 impl GatewayState {
@@ -95,6 +97,7 @@ impl GatewayState {
             mirrored_offers: RwLock::new(BTreeMap::new()),
             active_clients: std::sync::Mutex::new(HashMap::new()),
             start_checkpoints: RwLock::new(BTreeMap::new()),
+            tip_cache: RwLock::new(BTreeMap::new()),
         })
     }
 
@@ -145,6 +148,17 @@ impl GatewayState {
             let mut indexes = self.indexes.write().expect("index lock");
             let idx = indexes.get_mut(&coin).ok_or(IndexError::DisconnectedBlock)?;
             idx.apply_block(height, block)?;
+            if let Ok(mut cache) = self.tip_cache.write() {
+                cache.insert(
+                    coin,
+                    json!({
+                        "height": height,
+                        "hash": hex::encode(block.header.hash()),
+                        "merkle_root": hex::encode(block.header.merkle_root),
+                        "time": block.header.time,
+                    }),
+                );
+            }
         }
 
         let mut actions = Vec::new();
@@ -192,7 +206,26 @@ impl GatewayState {
         let removed = {
             let mut indexes = self.indexes.write().expect("index lock");
             let idx = indexes.get_mut(&coin).ok_or(IndexError::DisconnectedBlock)?;
-            idx.reorg_to(fork_height)?
+            let removed = idx.reorg_to(fork_height)?;
+            if let Ok(mut cache) = self.tip_cache.write() {
+                match idx.tip() {
+                    Some((height, hdr)) => {
+                        cache.insert(
+                            coin,
+                            json!({
+                                "height": height,
+                                "hash": hex::encode(hdr.hash()),
+                                "merkle_root": hex::encode(hdr.merkle_root),
+                                "time": hdr.time,
+                            }),
+                        );
+                    }
+                    None => {
+                        cache.remove(&coin);
+                    }
+                }
+            }
+            removed
         };
         if !removed.is_empty() {
             self.publish_market_update(json!({
@@ -378,6 +411,11 @@ pub fn build_module(state: Arc<GatewayState>) -> Result<RpcModule<Arc<GatewaySta
         .register_method("chain.tip", |params, ctx, _| {
             let p: CoinParam = params.parse().map_err(|e| bad_params(e.to_string()))?;
             let coin = parse_coin(&p.coin)?;
+            if let Ok(cache) = ctx.tip_cache.read()
+                && let Some(tip) = cache.get(&coin)
+            {
+                return Ok::<Value, ErrorObjectOwned>(tip.clone());
+            }
             let indexes = ctx.indexes.read().map_err(|_| ErrorObjectOwned::owned(1500, "index lock poisoned", None::<()>))?;
             let Some(idx) = indexes.get(&coin) else {
                 return Err(bad_params(format!("coin {} is not served on this gateway", coin.ticker())));

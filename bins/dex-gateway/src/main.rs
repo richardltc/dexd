@@ -27,6 +27,10 @@ struct Args {
     /// Repeatable coin P2P peer to sync from, e.g. `--peer LTC=127.0.0.1:9333`.
     #[arg(long = "peer")]
     peers: Vec<String>,
+    /// Automatically discover P2P peers from each coin's built-in DNS seeds (like `dexd`) for
+    /// any supported coin without an explicit `--peer` flag.
+    #[arg(long = "auto-peers")]
+    auto_peers: bool,
     /// Optional repeatable starting checkpoint so sync skips historical blocks, e.g.
     /// `--start-height LTC=2850000:<64-hex-block-hash>`.
     #[arg(long = "start-height")]
@@ -97,6 +101,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         state.set_start_checkpoint(coin, height, hash);
     }
 
+    let explicit_coins: std::collections::BTreeSet<CoinId> = peers.iter().map(|(c, _)| *c).collect();
     for (coin, addr) in peers {
         let st = state.clone();
         tracing::info!(coin = coin.ticker(), peer = %addr, "starting P2P block sync loop");
@@ -114,6 +119,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tokio::time::sleep(SYNC_POLL).await;
             }
         });
+    }
+
+    if args.auto_peers {
+        for coin in state.coins() {
+            if explicit_coins.contains(&coin) {
+                continue;
+            }
+            let st = state.clone();
+            tracing::info!(coin = coin.ticker(), "starting DNS-seed auto-discovery P2P sync loop");
+            tokio::spawn(async move {
+                loop {
+                    match dex_gateway::sync::sync_coin_auto_once(st.clone(), coin).await {
+                        Ok((peer, count, actions)) if count > 0 || !actions.is_empty() => {
+                            tracing::info!(coin = coin.ticker(), %peer, blocks = count, watch_actions = actions.len(), "synced blocks");
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            tracing::warn!(coin = coin.ticker(), error = %e, "auto P2P sync error");
+                        }
+                    }
+                    tokio::time::sleep(SYNC_POLL).await;
+                }
+            });
+        }
     }
 
     if let (Some(rpc_addr), Some(cookie_path)) = (args.dexd_rpc, args.dexd_cookie) {
