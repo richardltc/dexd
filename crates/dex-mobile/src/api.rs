@@ -151,6 +151,115 @@ pub fn compute_quote_units(
     })
 }
 
+/// Input UTXO passed to [`build_signed_payment`]. All amounts are integer base-unit strings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaymentUtxoInput {
+    pub txid: String,
+    pub vout: u32,
+    pub value_units: String,
+    pub script_pubkey: String,
+}
+
+/// Request payload for [`build_signed_payment`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildPaymentRequest {
+    pub words: String,
+    pub coin: String,
+    pub network: String,
+    pub to_address: String,
+    pub amount_units: String,
+    pub utxos: Vec<PaymentUtxoInput>,
+    #[serde(default)]
+    pub max_receive_index: u32,
+    #[serde(default)]
+    pub fee_per_kb_units: Option<String>,
+}
+
+/// Signed transaction summary returned by [`build_signed_payment`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedPaymentResult {
+    pub txid: String,
+    pub tx_raw: String,
+    pub fee_units: String,
+    pub amount_units: String,
+    pub change_units: String,
+    pub vsize: u64,
+}
+
+/// Builds and signs a payment transaction strictly inside the device using `dex_chain::payment`.
+/// Private keys are derived into a zeroizing `KeyRing` and never leave Rust memory.
+pub fn build_signed_payment(req: BuildPaymentRequest) -> Result<SignedPaymentResult, String> {
+    use bitcoin::ScriptBuf;
+    use dex_chain::htlc::SpendOptions;
+    use dex_chain::payment::{WalletUtxo, build_payment};
+    use dex_chain::tx::{OutPoint, Txid};
+    use dex_types::Amount;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let c: CoinId = req.coin.parse().map_err(|e: dex_types::UnknownCoin| e.to_string())?;
+    let n: Network = req.network.parse().map_err(|e: dex_types::UnknownNetwork| e.to_string())?;
+    let p = params(c, n).ok_or_else(|| format!("unsupported network {} for {}", req.network, req.coin))?;
+    let to_addr = Address::parse(&req.to_address, p).map_err(|e| e.to_string())?;
+    let amount_val: u64 = req.amount_units.parse().map_err(|_| "invalid amount_units".to_string())?;
+    let fee_per_kb = match req.fee_per_kb_units {
+        Some(ref s) if !s.trim().is_empty() => Amount(s.parse().map_err(|_| "invalid fee_per_kb_units".to_string())?),
+        _ => p.min_relay_fee_per_kb,
+    };
+
+    let mut wallet_utxos = Vec::with_capacity(req.utxos.len());
+    for u in &req.utxos {
+        let txid_bytes = hex::decode(&u.txid).map_err(|_| "invalid utxo txid hex".to_string())?;
+        let txid_arr: [u8; 32] = txid_bytes.try_into().map_err(|_| "utxo txid must be 32 bytes".to_string())?;
+        let value: u64 = u.value_units.parse().map_err(|_| "invalid utxo value_units".to_string())?;
+        let spk = hex::decode(&u.script_pubkey).map_err(|_| "invalid utxo script_pubkey hex".to_string())?;
+        wallet_utxos.push(WalletUtxo {
+            outpoint: OutPoint { txid: Txid(txid_arr), vout: u.vout },
+            value: Amount(value),
+            script_pubkey: ScriptBuf::from_bytes(spk),
+        });
+    }
+
+    let wallet = Wallet::from_words(&req.words).map_err(|e| e.to_string())?;
+    let change_addr = wallet.change_address(c, n, 0).map_err(|e| e.to_string())?;
+    let change_script = Address::parse(&change_addr, p).map_err(|e| e.to_string())?.script_pubkey();
+    let receive_count = req.max_receive_index.saturating_add(1).max(1);
+    let keys = wallet.key_ring(c, n, receive_count, 1).map_err(|e| e.to_string())?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as u32)
+        .unwrap_or(0);
+
+    let tx = build_payment(
+        p,
+        &wallet_utxos,
+        &[(to_addr.script_pubkey(), Amount(amount_val))],
+        &change_script,
+        fee_per_kb,
+        &keys,
+        now,
+        SpendOptions::default(),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let input_sum: u64 = wallet_utxos
+        .iter()
+        .filter(|u| tx.inputs.iter().any(|inp| inp.prev == u.outpoint))
+        .map(|u| u.value.0)
+        .sum();
+    let output_sum: u64 = tx.outputs.iter().map(|o| o.value.0).sum();
+    let fee = input_sum.saturating_sub(output_sum);
+    let change_units = output_sum.saturating_sub(amount_val);
+
+    Ok(SignedPaymentResult {
+        txid: hex::encode(tx.txid(p).0),
+        tx_raw: hex::encode(tx.serialize(p)),
+        fee_units: fee.to_string(),
+        amount_units: amount_val.to_string(),
+        change_units: change_units.to_string(),
+        vsize: tx.vsize(p),
+    })
+}
+
 /// Encodes `text` (typically a coin address) as rows of `'1'` (dark) and `'0'` (light) modules,
 /// matching `dexd`'s `wallet.new_address` QR format.
 pub fn encode_qr_rows(text: &str) -> Result<Vec<String>, String> {
@@ -171,6 +280,39 @@ pub fn encode_qr_rows(text: &str) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builds_and_signs_payment_locally_without_exposing_keys() {
+        let words = generate_wallet_words(12).expect("words");
+        let from_addr = derive_receive_address(&words, "LTC", "mainnet", 0).expect("from");
+        let to_addr = derive_receive_address(&words, "LTC", "mainnet", 1).expect("to");
+        let spk = address_script_hex("LTC", "mainnet", &from_addr).expect("spk");
+
+        let res = build_signed_payment(BuildPaymentRequest {
+            words,
+            coin: "LTC".into(),
+            network: "mainnet".into(),
+            to_address: to_addr,
+            amount_units: "500000".into(),
+            utxos: vec![PaymentUtxoInput {
+                txid: hex::encode([7u8; 32]),
+                vout: 0,
+                value_units: "1000000".into(),
+                script_pubkey: spk,
+            }],
+            max_receive_index: 0,
+            fee_per_kb_units: None,
+        })
+        .expect("signed payment");
+
+        assert_eq!(res.txid.len(), 64);
+        assert!(!res.tx_raw.is_empty());
+        assert!(res.vsize > 0);
+        let fee: u64 = res.fee_units.parse().unwrap();
+        let change: u64 = res.change_units.parse().unwrap();
+        assert!(fee > 0);
+        assert_eq!(500_000 + fee + change, 1_000_000);
+    }
 
     #[test]
     fn encodes_address_as_square_qr_matrix() {

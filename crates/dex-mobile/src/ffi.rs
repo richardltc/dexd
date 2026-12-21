@@ -5,9 +5,9 @@ use std::ffi::{CStr, CString, c_char};
 use std::ptr;
 
 use crate::api::{
-    address_script_hex, check_tips_json, core_version, derive_receive_address, encode_qr_rows,
-    generate_wallet_words, supported_coins, validate_address, wallet_exists, wallet_save_new,
-    wallet_unlock_words,
+    BuildPaymentRequest, address_script_hex, build_signed_payment, check_tips_json, core_version,
+    derive_receive_address, encode_qr_rows, generate_wallet_words, supported_coins,
+    validate_address, wallet_exists, wallet_save_new, wallet_unlock_words,
 };
 
 fn into_c_string(s: String) -> *mut c_char {
@@ -143,6 +143,37 @@ pub unsafe extern "C" fn dex_address_script_hex(
     match address_script_hex(&c, &n, &a) {
         Ok(hex_script) => into_c_string(hex_script),
         Err(_) => ptr::null_mut(),
+    }
+}
+
+/// Builds and signs a payment from a JSON-encoded `BuildPaymentRequest`.
+/// Returns `{"ok": true, ...SignedPaymentResult}` or `{"ok": false, "error": "..."}`.
+/// Caller must free with `dex_string_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dex_build_signed_payment_json(req_json: *const c_char) -> *mut c_char {
+    let Some(raw) = (unsafe { from_c_str(req_json) }) else {
+        return into_c_string(r#"{"ok":false,"error":"Null payment request."}"#.into());
+    };
+    let req: BuildPaymentRequest = match serde_json::from_str(&raw) {
+        Ok(r) => r,
+        Err(e) => {
+            return into_c_string(serde_json::json!({ "ok": false, "error": e.to_string() }).to_string());
+        }
+    };
+    match build_signed_payment(req) {
+        Ok(res) => into_c_string(
+            serde_json::json!({
+                "ok": true,
+                "txid": res.txid,
+                "tx_raw": res.tx_raw,
+                "fee_units": res.fee_units,
+                "amount_units": res.amount_units,
+                "change_units": res.change_units,
+                "vsize": res.vsize,
+            })
+            .to_string(),
+        ),
+        Err(err) => into_c_string(serde_json::json!({ "ok": false, "error": err }).to_string()),
     }
 }
 
