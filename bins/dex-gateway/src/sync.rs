@@ -120,15 +120,18 @@ pub async fn sync_coin_once(
         let (count, batch_actions) = tokio::task::spawn_blocking(move || {
             let mut n = 0usize;
             let mut acts = Vec::new();
+            let mut deltas = Vec::with_capacity(blocks.len());
             let mut h = start_height;
             for block in blocks {
-                let actions = st
-                    .apply_block(coin, h, &block)
+                let (actions, delta) = st
+                    .apply_block_with_delta(coin, h, &block)
                     .map_err(|e| SpvError::Invalid(e.to_string()))?;
                 acts.extend(actions);
+                deltas.push(delta);
                 n += 1;
                 h = h.saturating_add(1);
             }
+            st.persist_deltas(coin, &deltas);
             Ok::<(usize, Vec<WatchAction>), SpvError>((n, acts))
         })
         .await

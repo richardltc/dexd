@@ -154,6 +154,16 @@ impl ScriptIndex {
 
     /// Applies a validated block at `height`, indexing all outputs, spends, and merkle branches.
     pub fn apply_block(&mut self, height: u32, block: &Block) -> Result<(), IndexError> {
+        self.apply_block_with_delta(height, block).map(|_| ())
+    }
+
+    /// Applies a validated block and returns its incremental [`crate::index_store::BlockDelta`]
+    /// so `IndexStore` can commit a batch of blocks atomically to `redb`.
+    pub fn apply_block_with_delta(
+        &mut self,
+        height: u32,
+        block: &Block,
+    ) -> Result<crate::index_store::BlockDelta, IndexError> {
         if let Some((tip_h, tip_hdr)) = self.tip() {
             let expected = tip_h.saturating_add(1);
             if height != expected {
@@ -186,6 +196,11 @@ impl ScriptIndex {
         let mut created_outpoints = Vec::new();
         let mut spent_outpoints = Vec::new();
         let mut history_scripts = Vec::new();
+        let mut delta = crate::index_store::BlockDelta {
+            height,
+            header: Some(block.header.clone()),
+            ..Default::default()
+        };
         let block_time = block.header.time;
 
         for (i, tx) in block.txs.iter().enumerate() {
@@ -205,6 +220,7 @@ impl ScriptIndex {
                             }
                         }
                         *tx_deltas.entry(prev_utxo.script_pubkey.clone()).or_insert(0) -= prev_utxo.value.0 as i128;
+                        delta.spent_outpoints.push(input.prev);
                         spent_outpoints.push(SpentUndo {
                             outpoint: input.prev,
                             script_pubkey: prev_utxo.script_pubkey,
@@ -222,6 +238,13 @@ impl ScriptIndex {
                 let outpoint = OutPoint { txid, vout: vout_u32 };
                 let script = out.script_pubkey.as_bytes().to_vec();
                 *tx_deltas.entry(script.clone()).or_insert(0) += out.value.0 as i128;
+                delta.created_utxos.push(crate::index_store::StoredUtxo {
+                    outpoint,
+                    value: out.value,
+                    height,
+                    coinbase,
+                    script_pubkey: script.clone(),
+                });
                 self.by_script.entry(script.clone()).or_default().insert(outpoint);
                 self.utxos.insert(
                     outpoint,
@@ -242,6 +265,13 @@ impl ScriptIndex {
                     let excess = entries.len() - MAX_HISTORY_PER_SCRIPT;
                     entries.drain(0..excess);
                 }
+                delta.history_entries.push(crate::index_store::StoredHistory {
+                    script_pubkey: script.clone(),
+                    txid,
+                    height,
+                    delta_units,
+                    timestamp: block_time,
+                });
                 history_scripts.push(script);
             }
 
@@ -257,7 +287,71 @@ impl ScriptIndex {
             spent_outpoints,
             history_scripts,
         });
-        Ok(())
+        Ok(delta)
+    }
+
+    /// Loads a persisted `CoinSnapshot` from `index.redb` on startup.
+    pub fn load_snapshot(&mut self, snap: crate::index_store::CoinSnapshot) {
+        if let Some((h, hdr)) = snap.tip {
+            self.headers.insert(h, hdr);
+        }
+        for u in snap.utxos {
+            self.by_script
+                .entry(u.script_pubkey.clone())
+                .or_default()
+                .insert(u.outpoint);
+            self.utxos.insert(
+                u.outpoint,
+                UtxoEntry {
+                    value: u.value,
+                    script_pubkey: u.script_pubkey,
+                    height: u.height,
+                    coinbase: u.coinbase,
+                },
+            );
+        }
+        for h in snap.history {
+            let entries = self.history_by_script.entry(h.script_pubkey).or_default();
+            entries.push(ScriptTxEntry {
+                txid: h.txid,
+                height: h.height,
+                delta_units: h.delta_units,
+                timestamp: h.timestamp,
+            });
+            if entries.len() > MAX_HISTORY_PER_SCRIPT {
+                let excess = entries.len() - MAX_HISTORY_PER_SCRIPT;
+                entries.drain(0..excess);
+            }
+        }
+    }
+
+    /// Exports the current index state for `IndexStore::replace_coin` (used after rare reorgs).
+    pub fn export_snapshot(&self) -> crate::index_store::CoinSnapshot {
+        let tip = self.tip().map(|(h, hdr)| (h, hdr.clone()));
+        let utxos = self
+            .utxos
+            .iter()
+            .map(|(op, e)| crate::index_store::StoredUtxo {
+                outpoint: *op,
+                value: e.value,
+                height: e.height,
+                coinbase: e.coinbase,
+                script_pubkey: e.script_pubkey.clone(),
+            })
+            .collect();
+        let mut history = Vec::new();
+        for (spk, entries) in &self.history_by_script {
+            for e in entries {
+                history.push(crate::index_store::StoredHistory {
+                    script_pubkey: spk.clone(),
+                    txid: e.txid,
+                    height: e.height,
+                    delta_units: e.delta_units,
+                    timestamp: e.timestamp,
+                });
+            }
+        }
+        crate::index_store::CoinSnapshot { tip, utxos, history }
     }
 
     /// Drops undo history, old raw `tx_proofs`, and spent-outpoint records older than

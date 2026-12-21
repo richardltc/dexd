@@ -63,21 +63,56 @@ pub struct GatewayState {
     pub start_checkpoints: RwLock<BTreeMap<CoinId, (u32, [u8; 32])>>,
     /// Lock-free-style snapshot of the latest indexed tip per coin so `chain.tip` never stalls behind `apply_block`.
     pub tip_cache: RwLock<BTreeMap<CoinId, Value>>,
+    /// Optional `redb`-backed persistence for `ScriptIndex` (`<datadir>/index.redb`).
+    pub index_store: Option<crate::index_store::IndexStore>,
 }
 
 impl GatewayState {
     pub fn new(network: Network) -> Arc<Self> {
-        Self::with_watchtower(network, Watchtower::new())
+        Self::with_stores(network, Watchtower::new(), None)
     }
 
-    /// Creates gateway state using a persistent `redb`-backed watchtower.
+    /// Creates gateway state using persistent `redb`-backed watchtower and script index stores.
     pub fn open(network: Network, datadir: &std::path::Path) -> Result<Arc<Self>, crate::watchtower::WatchError> {
         std::fs::create_dir_all(datadir).map_err(|e| crate::watchtower::WatchError::Storage(e.to_string()))?;
         let wt = Watchtower::open(&datadir.join("watch.redb"))?;
-        Ok(Self::with_watchtower(network, wt))
+        let idx_store = crate::index_store::IndexStore::open(&datadir.join("index.redb"))
+            .map_err(|e| crate::watchtower::WatchError::Storage(e.to_string()))?;
+        let state = Self::with_stores(network, wt, Some(idx_store));
+        if let Some(ref store) = state.index_store {
+            let coins = state.coins();
+            if let Ok(snaps) = store.load_all(&coins) {
+                for (coin, snap) in snaps {
+                    if let Some((height, ref hdr)) = snap.tip {
+                        if let Ok(mut cache) = state.tip_cache.write() {
+                            cache.insert(
+                                coin,
+                                json!({
+                                    "height": height,
+                                    "hash": hex::encode(hdr.hash()),
+                                    "merkle_root": hex::encode(hdr.merkle_root),
+                                    "time": hdr.time,
+                                }),
+                            );
+                        }
+                        tracing::info!(coin = coin.ticker(), height, utxos = snap.utxos.len(), "loaded persisted index snapshot");
+                    }
+                    if let Ok(mut indexes) = state.indexes.write()
+                        && let Some(idx) = indexes.get_mut(&coin)
+                    {
+                        idx.load_snapshot(snap);
+                    }
+                }
+            }
+        }
+        Ok(state)
     }
 
-    fn with_watchtower(network: Network, watchtower: Watchtower) -> Arc<Self> {
+    fn with_stores(
+        network: Network,
+        watchtower: Watchtower,
+        index_store: Option<crate::index_store::IndexStore>,
+    ) -> Arc<Self> {
         let mut indexes = BTreeMap::new();
         for coin in SUPPORTED_COINS {
             if let Some(p) = params(coin, network) {
@@ -98,6 +133,7 @@ impl GatewayState {
             active_clients: std::sync::Mutex::new(HashMap::new()),
             start_checkpoints: RwLock::new(BTreeMap::new()),
             tip_cache: RwLock::new(BTreeMap::new()),
+            index_store,
         })
     }
 
@@ -144,10 +180,21 @@ impl GatewayState {
     /// Indexes a validated block for `coin`, then evaluates all active watchtower jobs against
     /// its transactions and timestamp. Returns any claim/refund transactions ready to broadcast.
     pub fn apply_block(&self, coin: CoinId, height: u32, block: &Block) -> Result<Vec<WatchAction>, IndexError> {
-        {
+        self.apply_block_with_delta(coin, height, block).map(|(actions, _)| actions)
+    }
+
+    /// Indexes a validated block and returns `(watch_actions, delta)` so sync loops can commit a
+    /// whole batch of deltas to `index.redb` in a single atomic transaction.
+    pub fn apply_block_with_delta(
+        &self,
+        coin: CoinId,
+        height: u32,
+        block: &Block,
+    ) -> Result<(Vec<WatchAction>, crate::index_store::BlockDelta), IndexError> {
+        let delta = {
             let mut indexes = self.indexes.write().expect("index lock");
             let idx = indexes.get_mut(&coin).ok_or(IndexError::DisconnectedBlock)?;
-            idx.apply_block(height, block)?;
+            let delta = idx.apply_block_with_delta(height, block)?;
             if idx.undo_len() > crate::index::DEFAULT_MAX_REORG_BLOCKS + 16 {
                 idx.prune(crate::index::DEFAULT_MAX_REORG_BLOCKS);
             }
@@ -162,11 +209,12 @@ impl GatewayState {
                     }),
                 );
             }
-        }
+            delta
+        };
 
         let mut actions = Vec::new();
         let Some(refund_params) = params(coin, self.network) else {
-            return Ok(actions);
+            return Ok((actions, delta));
         };
         let mut wt = self.watchtower.write().expect("watchtower lock");
         let job_ids = wt.active_claim_jobs_for_refund_coin(coin);
@@ -201,7 +249,16 @@ impl GatewayState {
                 }
             }
         }
-        Ok(actions)
+        Ok((actions, delta))
+    }
+
+    /// Commits a batch of block deltas to `<datadir>/index.redb`, if persistence is enabled.
+    pub fn persist_deltas(&self, coin: CoinId, deltas: &[crate::index_store::BlockDelta]) {
+        if let Some(ref store) = self.index_store
+            && let Err(e) = store.commit_deltas(coin, deltas)
+        {
+            tracing::warn!(coin = coin.ticker(), error = %e, "failed to persist index deltas");
+        }
     }
 
     /// Rewinds `coin`'s script index back to `fork_height` and notifies subscribers.
@@ -210,6 +267,12 @@ impl GatewayState {
             let mut indexes = self.indexes.write().expect("index lock");
             let idx = indexes.get_mut(&coin).ok_or(IndexError::DisconnectedBlock)?;
             let removed = idx.reorg_to(fork_height)?;
+            if let Some(ref store) = self.index_store {
+                let snap = idx.export_snapshot();
+                if let Err(e) = store.replace_coin(coin, &snap) {
+                    tracing::warn!(coin = coin.ticker(), error = %e, "failed to persist reorg snapshot");
+                }
+            }
             if let Ok(mut cache) = self.tip_cache.write() {
                 match idx.tip() {
                     Some((height, hdr)) => {
