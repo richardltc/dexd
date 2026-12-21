@@ -66,6 +66,7 @@ class GatewayUtxo {
     required this.height,
     required this.confirmations,
     required this.coinbase,
+    this.prevTxRaw = '',
   });
 
   final String txid;
@@ -75,6 +76,9 @@ class GatewayUtxo {
   final int height;
   final int confirmations;
   final bool coinbase;
+
+  /// The transaction that created this output; the Rust core reads the value from it.
+  final String prevTxRaw;
 
   factory GatewayUtxo.fromJson(Map<String, dynamic> json) {
     final rawVal = json['value'];
@@ -89,6 +93,7 @@ class GatewayUtxo {
       height: (json['height'] as num?)?.toInt() ?? 0,
       confirmations: (json['confirmations'] as num?)?.toInt() ?? 0,
       coinbase: json['coinbase'] as bool? ?? false,
+      prevTxRaw: (json['proof'] as Map<String, dynamic>?)?['tx_raw'] as String? ?? '',
     );
   }
 }
@@ -170,6 +175,15 @@ String formatUnits(BigInt units, {int decimals = 8}) {
   return '${isNeg ? '-' : ''}$whole.$fracStr';
 }
 
+/// Whether the app may talk to a gateway at `uri`: only over HTTPS, except to this device itself.
+/// Without it anyone on the network could answer as the gateway.
+bool gatewayUrlAllowed(Uri uri) {
+  if (uri.scheme == 'https') return uri.host.isNotEmpty;
+  return uri.scheme == 'http' && const ['127.0.0.1', 'localhost', '::1'].contains(uri.host);
+}
+
+const gatewayUrlRule = 'The gateway address must start with https://';
+
 /// Lightweight JSON-RPC 2.0 client for talking to a `dex-gateway` instance.
 class GatewayClient {
   GatewayClient({required this.endpoint, HttpClient? httpClient})
@@ -182,7 +196,10 @@ class GatewayClient {
     String method, [
     Map<String, dynamic> params = const {},
   ]) async {
+    if (!gatewayUrlAllowed(endpoint)) throw StateError(gatewayUrlRule);
     final request = await _http.postUrl(endpoint);
+    // a redirect could send the request on over plain HTTP
+    request.followRedirects = false;
     request.headers.contentType = ContentType.json;
     request.write(
       jsonEncode({

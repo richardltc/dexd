@@ -95,6 +95,15 @@ pub fn derive_receive_address(words: &str, coin: &str, network: &str, index: u32
     wallet.receive_address(c, n, index).map_err(|e| e.to_string())
 }
 
+/// Derives the change address at `index`. The app must watch these too, or the change from a
+/// payment does not show up.
+pub fn derive_change_address(words: &str, coin: &str, network: &str, index: u32) -> Result<String, String> {
+    let c: CoinId = coin.parse().map_err(|e: dex_types::UnknownCoin| e.to_string())?;
+    let n: Network = network.parse().map_err(|e: dex_types::UnknownNetwork| e.to_string())?;
+    let wallet = Wallet::from_words(words).map_err(|e| e.to_string())?;
+    wallet.change_address(c, n, index).map_err(|e| e.to_string())
+}
+
 /// Returns `true` if an encrypted wallet file already exists at `path`.
 pub fn wallet_exists(path: &str) -> bool {
     Keystore::new(path, KdfParams::default()).exists()
@@ -151,13 +160,16 @@ pub fn compute_quote_units(
     })
 }
 
-/// Input UTXO passed to [`build_signed_payment`]. All amounts are integer base-unit strings.
+/// Input UTXO passed to [`build_signed_payment`]. It carries no amount and no script on purpose:
+/// both are read from `prev_tx_raw`, after checking that it hashes to `txid`. A legacy signature
+/// does not cover the value being spent, so a value taken on a gateway's word could be understated
+/// and the difference silently paid to miners as fee.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaymentUtxoInput {
     pub txid: String,
     pub vout: u32,
-    pub value_units: String,
-    pub script_pubkey: String,
+    /// The whole transaction that created this output, as hex.
+    pub prev_tx_raw: String,
 }
 
 /// Request payload for [`build_signed_payment`].
@@ -171,6 +183,8 @@ pub struct BuildPaymentRequest {
     pub utxos: Vec<PaymentUtxoInput>,
     #[serde(default)]
     pub max_receive_index: u32,
+    #[serde(default)]
+    pub max_change_index: u32,
     #[serde(default)]
     pub fee_per_kb_units: Option<String>,
 }
@@ -189,7 +203,7 @@ pub struct SignedPaymentResult {
 /// Builds and signs a payment transaction strictly inside the device using `dex_chain::payment`.
 /// Private keys are derived into a zeroizing `KeyRing` and never leave Rust memory.
 pub fn build_signed_payment(req: BuildPaymentRequest) -> Result<SignedPaymentResult, String> {
-    use bitcoin::ScriptBuf;
+    use dex_chain::Tx;
     use dex_chain::htlc::SpendOptions;
     use dex_chain::payment::{WalletUtxo, build_payment};
     use dex_chain::tx::{OutPoint, Txid};
@@ -206,24 +220,30 @@ pub fn build_signed_payment(req: BuildPaymentRequest) -> Result<SignedPaymentRes
         _ => p.min_relay_fee_per_kb,
     };
 
-    let mut wallet_utxos = Vec::with_capacity(req.utxos.len());
+    let mut wallet_utxos: Vec<WalletUtxo> = Vec::with_capacity(req.utxos.len());
     for u in &req.utxos {
         let txid_bytes = hex::decode(&u.txid).map_err(|_| "invalid utxo txid hex".to_string())?;
         let txid_arr: [u8; 32] = txid_bytes.try_into().map_err(|_| "utxo txid must be 32 bytes".to_string())?;
-        let value: u64 = u.value_units.parse().map_err(|_| "invalid utxo value_units".to_string())?;
-        let spk = hex::decode(&u.script_pubkey).map_err(|_| "invalid utxo script_pubkey hex".to_string())?;
-        wallet_utxos.push(WalletUtxo {
-            outpoint: OutPoint { txid: Txid(txid_arr), vout: u.vout },
-            value: Amount(value),
-            script_pubkey: ScriptBuf::from_bytes(spk),
-        });
+        let raw = hex::decode(&u.prev_tx_raw).map_err(|_| "invalid previous transaction hex".to_string())?;
+        let (prev, used) = Tx::parse(&raw, p).map_err(|_| "the gateway sent an unreadable previous transaction".to_string())?;
+        if used != raw.len() || prev.txid(p).0 != txid_arr {
+            return Err("the gateway sent a previous transaction that does not match the coin being spent; nothing was signed".into());
+        }
+        let out = prev.outputs.get(u.vout as usize).ok_or_else(|| "the coin being spent does not exist in its transaction".to_string())?;
+        let outpoint = OutPoint { txid: Txid(txid_arr), vout: u.vout };
+        if wallet_utxos.iter().any(|w| w.outpoint == outpoint) {
+            continue;
+        }
+        wallet_utxos.push(WalletUtxo { outpoint, value: out.value, script_pubkey: out.script_pubkey.clone() });
     }
 
     let wallet = Wallet::from_words(&req.words).map_err(|e| e.to_string())?;
     let change_addr = wallet.change_address(c, n, 0).map_err(|e| e.to_string())?;
     let change_script = Address::parse(&change_addr, p).map_err(|e| e.to_string())?.script_pubkey();
     let receive_count = req.max_receive_index.saturating_add(1).max(1);
-    let keys = wallet.key_ring(c, n, receive_count, 1).map_err(|e| e.to_string())?;
+    // change always goes to index 0; other change indexes can hold coins sent from another device
+    let change_count = req.max_change_index.saturating_add(1);
+    let keys = wallet.key_ring(c, n, receive_count, change_count).map_err(|e| e.to_string())?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as u32)
@@ -281,29 +301,45 @@ pub fn encode_qr_rows(text: &str) -> Result<Vec<String>, String> {
 mod tests {
     use super::*;
 
+    /// A transaction paying `value` to `script`, standing in for the one that created a coin.
+    fn funding_tx(script_hex: &str, value: u64) -> (String, String) {
+        use bitcoin::ScriptBuf;
+        use dex_chain::{OutPoint, Tx, TxIn, TxOut, Txid};
+        let p = params(CoinId::Ltc, Network::Mainnet).unwrap();
+        let tx = Tx {
+            version: 1,
+            time: None,
+            inputs: vec![TxIn { prev: OutPoint { txid: Txid([7; 32]), vout: 0 }, script_sig: ScriptBuf::from_bytes(vec![1, 1]), sequence: u32::MAX, witness: Vec::new() }],
+            outputs: vec![TxOut { value: dex_types::Amount(value), script_pubkey: ScriptBuf::from_bytes(hex::decode(script_hex).unwrap()) }],
+            lock_time: 0,
+        };
+        (hex::encode(tx.txid(p).0), hex::encode(tx.serialize(p)))
+    }
+
+    fn payment(words: &str, to: &str, utxos: Vec<PaymentUtxoInput>) -> Result<SignedPaymentResult, String> {
+        build_signed_payment(BuildPaymentRequest {
+            words: words.into(),
+            coin: "LTC".into(),
+            network: "mainnet".into(),
+            to_address: to.into(),
+            amount_units: "500000".into(),
+            utxos,
+            max_receive_index: 0,
+            max_change_index: 0,
+            fee_per_kb_units: None,
+        })
+    }
+
     #[test]
     fn builds_and_signs_payment_locally_without_exposing_keys() {
         let words = generate_wallet_words(12).expect("words");
         let from_addr = derive_receive_address(&words, "LTC", "mainnet", 0).expect("from");
         let to_addr = derive_receive_address(&words, "LTC", "mainnet", 1).expect("to");
         let spk = address_script_hex("LTC", "mainnet", &from_addr).expect("spk");
+        let (txid, raw) = funding_tx(&spk, 1_000_000);
 
-        let res = build_signed_payment(BuildPaymentRequest {
-            words,
-            coin: "LTC".into(),
-            network: "mainnet".into(),
-            to_address: to_addr,
-            amount_units: "500000".into(),
-            utxos: vec![PaymentUtxoInput {
-                txid: hex::encode([7u8; 32]),
-                vout: 0,
-                value_units: "1000000".into(),
-                script_pubkey: spk,
-            }],
-            max_receive_index: 0,
-            fee_per_kb_units: None,
-        })
-        .expect("signed payment");
+        let coin = PaymentUtxoInput { txid, vout: 0, prev_tx_raw: raw };
+        let res = payment(&words, &to_addr, vec![coin.clone(), coin]).expect("signed payment, the repeated coin used once");
 
         assert_eq!(res.txid.len(), 64);
         assert!(!res.tx_raw.is_empty());
@@ -312,6 +348,29 @@ mod tests {
         let change: u64 = res.change_units.parse().unwrap();
         assert!(fee > 0);
         assert_eq!(500_000 + fee + change, 1_000_000);
+    }
+
+    #[test]
+    fn a_previous_transaction_that_understates_the_coin_is_refused() {
+        let words = generate_wallet_words(12).unwrap();
+        let addr = derive_receive_address(&words, "LTC", "mainnet", 0).unwrap();
+        let spk = address_script_hex("LTC", "mainnet", &addr).unwrap();
+        let (real_txid, _) = funding_tx(&spk, 1_000_000);
+        // what a dishonest gateway would send to hide most of the coin in the fee
+        let (_, smaller) = funding_tx(&spk, 600_000);
+
+        let err = payment(&words, &addr, vec![PaymentUtxoInput { txid: real_txid, vout: 0, prev_tx_raw: smaller }]).unwrap_err();
+        assert!(err.contains("does not match"), "{err}");
+    }
+
+    #[test]
+    fn change_coins_can_be_spent() {
+        let words = generate_wallet_words(12).unwrap();
+        let change = derive_change_address(&words, "LTC", "mainnet", 0).unwrap();
+        assert_ne!(change, derive_receive_address(&words, "LTC", "mainnet", 0).unwrap());
+        let spk = address_script_hex("LTC", "mainnet", &change).unwrap();
+        let (txid, raw) = funding_tx(&spk, 1_000_000);
+        payment(&words, &change, vec![PaymentUtxoInput { txid, vout: 0, prev_tx_raw: raw }]).expect("change is spendable");
     }
 
     #[test]

@@ -21,6 +21,9 @@ const _supportedCoins = <(String, String)>[
   ('DIVI', 'Divi'),
 ];
 
+/// Change addresses watched per coin. Payments from this app use the first one.
+const _changeAddressCount = 20;
+
 class _CoinIcon extends StatelessWidget {
   const _CoinIcon({required this.ticker, this.size = 28});
 
@@ -100,6 +103,8 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
   DateTime? _pausedAt;
   Map<String, int> _addressIndexes = const {};
   String? _walletWords;
+  /// Scripts of the change addresses per coin, derived once per unlock.
+  final Map<String, List<String>> _changeScripts = {};
   Map<String, String> _addresses = const {};
   Map<String, BigInt> _confirmedBalances = const {};
   Map<String, BigInt> _pendingBalances = const {};
@@ -307,6 +312,17 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
           scriptToIdx[scriptHex] = i;
         }
         if (scripts.isEmpty) continue;
+        // change from payments lands on the change addresses, so they are watched too
+        final changeScripts = _changeScripts.putIfAbsent(ticker, () {
+          final out = <String>[];
+          for (var i = 0; i < _changeAddressCount; i++) {
+            final addr = core.changeAddress(words: words, coin: ticker, index: i);
+            final hex = addr.isEmpty ? null : core.addressScriptHex(coin: ticker, address: addr);
+            if (hex != null && hex.isNotEmpty) out.add(hex);
+          }
+          return out;
+        });
+        scripts.addAll(changeScripts);
         try {
           final utxos = await client.chainUtxos(ticker, scripts);
           var confirmed = BigInt.zero;
@@ -814,6 +830,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
   void _lockWallet() {
     setState(() {
       _walletWords = null;
+      _changeScripts.clear();
       _addresses = const {};
       _confirmedBalances = const {};
       _pendingBalances = const {};
@@ -1089,7 +1106,7 @@ class _SwapTabState extends State<_SwapTab> {
                   Expanded(
                     child: Text(
                       widget.gatewayConnected
-                          ? 'Protected by gateway watchtower · quotes expire in 60 s'
+                          ? 'Swaps are not available in this app yet'
                           : 'Connect a gateway in Settings to fetch live quotes and execute',
                       style: tt.bodySmall?.copyWith(color: sc.onSurfaceVariant),
                     ),
@@ -1266,7 +1283,7 @@ class _SwapTabState extends State<_SwapTab> {
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(
-                        'Watchtower protected · keys stay on this device',
+                        'Keys stay on this device',
                         style: textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
                       ),
                     ),
@@ -1674,8 +1691,7 @@ class _WalletTab extends StatelessWidget {
                           .map((u) => {
                                 'txid': u.txid,
                                 'vout': u.vout,
-                                'value_units': u.valueUnits.toString(),
-                                'script_pubkey': u.scriptPubkeyHex,
+                                'prev_tx_raw': u.prevTxRaw,
                               })
                           .toList(growable: false);
                       if (utxos.isEmpty) {
@@ -1689,6 +1705,7 @@ class _WalletTab extends StatelessWidget {
                         amountUnits: amtUnits,
                         utxos: utxos,
                         maxReceiveIndex: addressIndexes[ticker] ?? 0,
+                        maxChangeIndex: _changeAddressCount - 1,
                       );
                       if (signed == null) {
                         setSheetState(() => errorText = err ?? 'Could not build transaction.');
@@ -1818,7 +1835,7 @@ class _WalletTab extends StatelessWidget {
         ),
         const SizedBox(height: 4),
         Text(
-          'Keys stay encrypted on this device. Balances are verified against Merkle proofs.',
+          'Keys stay encrypted on this device. Balances come from your gateway and are not independently checked.',
           style: textTheme.bodyMedium?.copyWith(
             color: Theme.of(context).colorScheme.onSurfaceVariant,
           ),
@@ -2403,7 +2420,7 @@ class _ActivityTab extends StatelessWidget {
           child: ListTile(
             leading: Icon(Icons.shield_outlined),
             title: Text('No active swaps'),
-            subtitle: Text('Active swaps are protected by pre-signed claim and refund transactions.'),
+            subtitle: Text('Swapping is not available in this app yet.'),
           ),
         ),
         const SizedBox(height: 8),
@@ -2506,10 +2523,10 @@ class _SettingsTabState extends State<_SettingsTab> {
       _status = null;
     });
     final uri = Uri.tryParse(_urlController.text.trim());
-    if (uri == null || !uri.hasScheme || uri.host.isEmpty) {
+    if (uri == null || !gatewayUrlAllowed(uri)) {
       setState(() {
         _connState = _ConnState.failed;
-        _status = 'Enter a valid gateway URL (for example http://127.0.0.1:7660).';
+        _status = '$gatewayUrlRule (for example https://gateway.example.com).';
       });
       return;
     }
@@ -2565,7 +2582,7 @@ class _SettingsTabState extends State<_SettingsTab> {
         Text('Gateways', style: textTheme.headlineSmall),
         const SizedBox(height: 4),
         Text(
-          'Public mode cross-checks 2–3 independent gateways. Switch to a single home gateway if you run your own.',
+          'The app uses one gateway and trusts what it reports about balances and offers. Use one you trust, over https://.',
           style: textTheme.bodyMedium?.copyWith(
             color: Theme.of(context).colorScheme.onSurfaceVariant,
           ),
@@ -2580,23 +2597,12 @@ class _SettingsTabState extends State<_SettingsTab> {
           ),
         ),
         const SizedBox(height: 8),
-        SwitchListTile(
-          contentPadding: EdgeInsets.zero,
-          title: const Text('Use single home gateway'),
-          subtitle: const Text('Disable multi-gateway quorum for your own trusted node'),
-          value: _singleHomeGateway,
-          onChanged: (value) {
-            setState(() => _singleHomeGateway = value);
-            _persist();
-          },
-        ),
-        const SizedBox(height: 8),
         TextField(
           controller: _webhookController,
           onChanged: (_) => _markNeedsCheck(),
           decoration: const InputDecoration(
             labelText: 'Push wake webhook (optional, https://…)',
-            helperText: 'Receives only {"event":"wake"} — zero swap metadata',
+            helperText: 'Not used yet: gateways do not send wake pings',
             border: OutlineInputBorder(),
           ),
         ),

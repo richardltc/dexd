@@ -124,4 +124,14 @@ void main() {
     expect(formatUnits(book.first.getUnits), '300');
     expect(book.first.getCoin, 'RDD');
   });
+
+  test('only HTTPS gateways, or this device itself, are allowed', () {
+    for (final ok in ['https://gateway.example.com', 'http://127.0.0.1:7660', 'http://localhost:7660']) {
+      expect(gatewayUrlAllowed(Uri.parse(ok)), isTrue, reason: ok);
+    }
+    for (final no in ['http://192.168.1.5:7660', 'http://gateway.example.com', 'http://127.0.0.1.evil.com', 'ftp://127.0.0.1']) {
+      expect(gatewayUrlAllowed(Uri.parse(no)), isFalse, reason: no);
+    }
+  });
+
 }

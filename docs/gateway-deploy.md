@@ -45,9 +45,11 @@ Run `dex-gateway` directly on a network interface:
   --datadir /var/lib/dex-gateway
 ```
 
+**The mobile app only connects over `https://`** (plain `http://` only to the phone itself, 2026-12-21), so a gateway a phone uses needs TLS in front of it with a certificate the phone trusts.
+
 Use standalone mode for:
-- **Local LAN / regtest / development** (plain HTTP on a trusted network).
-- **VPN / Tailscale / WireGuard** (where the tunnel already encrypts traffic).
+- **Regtest and development** with clients other than the phone app.
+- **Behind a VPN** (Tailscale can issue the HTTPS certificate with `tailscale serve`).
 - **Your own reverse proxy** (nginx, Traefik, HAProxy) terminating TLS in front of `127.0.0.1:7660`.
 
 > **Note on public internet traffic:** Always terminate HTTPS in front of `dex-gateway` on public networks. Built-in ACME (e.g. via `rustls-acme`) can be added later as an opt-in Cargo feature if you want single-binary Let's Encrypt without Caddy.

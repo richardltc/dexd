@@ -46,7 +46,7 @@ void main() {
 
     await tester.tap(find.text('Settings'));
     await tester.pumpAndSettle();
-    expect(find.text('Use single home gateway'), findsOneWidget);
+    expect(find.text('Gateway URL'), findsOneWidget);
     expect(find.text('Check gateway'), findsOneWidget);
   });
 }

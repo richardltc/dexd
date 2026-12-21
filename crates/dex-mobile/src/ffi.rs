@@ -6,7 +6,7 @@ use std::ptr;
 
 use crate::api::{
     BuildPaymentRequest, address_script_hex, build_signed_payment, check_tips_json, core_version,
-    derive_receive_address, encode_qr_rows, generate_wallet_words, supported_coins,
+    derive_change_address, derive_receive_address, encode_qr_rows, generate_wallet_words, supported_coins,
     validate_address, wallet_exists, wallet_save_new, wallet_unlock_words,
 };
 
@@ -80,6 +80,23 @@ pub unsafe extern "C" fn dex_receive_address(
         return ptr::null_mut();
     };
     match derive_receive_address(&w, &c, &n, index) {
+        Ok(addr) => into_c_string(addr),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// Like `dex_receive_address`, for the change address at `index`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dex_change_address(
+    words: *const c_char,
+    coin: *const c_char,
+    network: *const c_char,
+    index: u32,
+) -> *mut c_char {
+    let (Some(w), Some(c), Some(n)) = (unsafe { from_c_str(words) }, unsafe { from_c_str(coin) }, unsafe { from_c_str(network) }) else {
+        return ptr::null_mut();
+    };
+    match derive_change_address(&w, &c, &n, index) {
         Ok(addr) => into_c_string(addr),
         Err(_) => ptr::null_mut(),
     }

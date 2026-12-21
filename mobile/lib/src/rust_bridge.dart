@@ -94,6 +94,7 @@ class DexRustCore {
     this._supportedCoinsJson,
     this._generateWords,
     this._receiveAddress,
+    this._changeAddress,
     this._walletExists,
     this._walletSaveNew,
     this._walletUnlockWords,
@@ -110,6 +111,7 @@ class DexRustCore {
   final _StringFnDart _supportedCoinsJson;
   final _GenerateWordsDart _generateWords;
   final _ReceiveAddressDart _receiveAddress;
+  final _ReceiveAddressDart _changeAddress;
   final _WalletExistsDart _walletExists;
   final _WalletSaveDart _walletSaveNew;
   final _WalletUnlockDart _walletUnlockWords;
@@ -139,6 +141,9 @@ class DexRustCore {
             .lookup<NativeFunction<_ReceiveAddressNative>>(
               'dex_receive_address',
             )
+            .asFunction<_ReceiveAddressDart>(),
+        lib
+            .lookup<NativeFunction<_ReceiveAddressNative>>('dex_change_address')
             .asFunction<_ReceiveAddressDart>(),
         lib
             .lookup<NativeFunction<_WalletExistsNative>>('dex_wallet_exists')
@@ -224,6 +229,22 @@ class DexRustCore {
     });
   }
 
+  String changeAddress({
+    required String words,
+    required String coin,
+    String network = 'mainnet',
+    int index = 0,
+  }) {
+    return _withCString(words, (wPtr) {
+      return _withCString(coin, (cPtr) {
+        return _withCString(network, (nPtr) {
+          final ptr = _changeAddress(wPtr, cPtr, nPtr, index);
+          return _readAndFreeCString(ptr, _free);
+        });
+      });
+    });
+  }
+
   bool walletExists(String path) =>
       _withCString(path, (pPtr) => _walletExists(pPtr) != 0);
 
@@ -290,6 +311,7 @@ class DexRustCore {
     required BigInt amountUnits,
     required List<Map<String, dynamic>> utxos,
     int maxReceiveIndex = 0,
+    int maxChangeIndex = 0,
     String network = 'mainnet',
   }) {
     final payload = jsonEncode({
@@ -300,6 +322,7 @@ class DexRustCore {
       'amount_units': amountUnits.toString(),
       'utxos': utxos,
       'max_receive_index': maxReceiveIndex,
+      'max_change_index': maxChangeIndex,
     });
     return _withCString(payload, (reqPtr) {
       final ptr = _buildSignedPaymentJson(reqPtr);
