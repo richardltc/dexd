@@ -17,6 +17,7 @@ use thiserror::Error;
 
 const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("index_meta");
 const UTXOS_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("index_utxos");
+const SCRIPT_UTXOS_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("index_script_utxos");
 const HISTORY_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("index_history");
 
 #[derive(Debug, Error)]
@@ -100,6 +101,49 @@ fn decode_utxo(key: &[u8], val: &[u8]) -> Option<StoredUtxo> {
     let height = u32::from_le_bytes(val[8..12].try_into().ok()?);
     let coinbase = val[12] != 0;
     let script_pubkey = val[13..].to_vec();
+    Some(StoredUtxo {
+        outpoint: OutPoint { txid: Txid(txid), vout },
+        value: Amount(value),
+        height,
+        coinbase,
+        script_pubkey,
+    })
+}
+
+fn script_utxo_prefix(coin: CoinId, script_pubkey: &[u8]) -> Vec<u8> {
+    let mut k = Vec::with_capacity(1 + 2 + script_pubkey.len());
+    k.push(coin_tag(coin));
+    let slen = u16::try_from(script_pubkey.len()).unwrap_or(u16::MAX);
+    k.extend_from_slice(&slen.to_be_bytes());
+    k.extend_from_slice(&script_pubkey[..slen as usize]);
+    k
+}
+
+fn script_utxo_key(coin: CoinId, script_pubkey: &[u8], outpoint: &OutPoint) -> Vec<u8> {
+    let mut k = script_utxo_prefix(coin, script_pubkey);
+    k.extend_from_slice(&outpoint.txid.0);
+    k.extend_from_slice(&outpoint.vout.to_be_bytes());
+    k
+}
+
+fn encode_script_utxo_val(u: &StoredUtxo) -> [u8; 13] {
+    let mut v = [0u8; 13];
+    v[0..8].copy_from_slice(&u.value.0.to_le_bytes());
+    v[8..12].copy_from_slice(&u.height.to_le_bytes());
+    v[12] = u8::from(u.coinbase);
+    v
+}
+
+fn decode_script_utxo(key: &[u8], val: &[u8], prefix_len: usize) -> Option<StoredUtxo> {
+    if key.len() != prefix_len + 36 || val.len() != 13 {
+        return None;
+    }
+    let script_pubkey = key[3..prefix_len].to_vec();
+    let txid: [u8; 32] = key[prefix_len..prefix_len + 32].try_into().ok()?;
+    let vout = u32::from_be_bytes(key[prefix_len + 32..prefix_len + 36].try_into().ok()?);
+    let value = u64::from_le_bytes(val[0..8].try_into().ok()?);
+    let height = u32::from_le_bytes(val[8..12].try_into().ok()?);
+    let coinbase = val[12] != 0;
     Some(StoredUtxo {
         outpoint: OutPoint { txid: Txid(txid), vout },
         value: Amount(value),
@@ -197,13 +241,101 @@ pub struct IndexStore {
 
 impl IndexStore {
     pub fn open(path: &Path) -> Result<Self, StoreError> {
-        let db = Database::create(path).map_err(|e| StoreError::Storage(e.to_string()))?;
+        let db = Database::builder()
+            .set_cache_size(32 * 1024 * 1024) // 32 MiB cap (redb defaults to 1 GiB)
+            .create(path)
+            .map_err(|e| StoreError::Storage(e.to_string()))?;
         let txn = db.begin_write().map_err(|e| StoreError::Storage(e.to_string()))?;
         let _ = txn.open_table(META_TABLE).map_err(|e| StoreError::Storage(e.to_string()))?;
         let _ = txn.open_table(UTXOS_TABLE).map_err(|e| StoreError::Storage(e.to_string()))?;
+        let _ = txn.open_table(SCRIPT_UTXOS_TABLE).map_err(|e| StoreError::Storage(e.to_string()))?;
         let _ = txn.open_table(HISTORY_TABLE).map_err(|e| StoreError::Storage(e.to_string()))?;
         txn.commit().map_err(|e| StoreError::Storage(e.to_string()))?;
         Ok(Self { db })
+    }
+
+    /// Loads only the tiny per-coin tip headers (~117 bytes each) — zero UTXO/history RAM bloat.
+    pub fn load_tips(&self, coins: &[CoinId]) -> Result<HashMap<CoinId, (u32, BlockHeader)>, StoreError> {
+        let txn = self.db.begin_read().map_err(|e| StoreError::Storage(e.to_string()))?;
+        let meta = txn.open_table(META_TABLE).map_err(|e| StoreError::Storage(e.to_string()))?;
+        let mut out = HashMap::new();
+        for &coin in coins {
+            if let Some(tip) = meta
+                .get(coin.ticker())
+                .map_err(|e| StoreError::Storage(e.to_string()))?
+                .and_then(|v| decode_meta(v.value()))
+            {
+                out.insert(coin, tip);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Range-queries unspent outputs matching `scripts` directly from `redb` (microseconds, ~0 RAM).
+    pub fn utxos_for_scripts(&self, coin: CoinId, scripts: &[&[u8]]) -> Result<Vec<StoredUtxo>, StoreError> {
+        let txn = self.db.begin_read().map_err(|e| StoreError::Storage(e.to_string()))?;
+        let table = txn.open_table(SCRIPT_UTXOS_TABLE).map_err(|e| StoreError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for script in scripts {
+            let prefix = script_utxo_prefix(coin, script);
+            let mut upper = prefix.clone();
+            if let Some(last) = upper.last_mut() {
+                if *last < u8::MAX {
+                    *last += 1;
+                } else {
+                    upper.push(0xFF);
+                }
+            }
+            for row in table
+                .range(prefix.as_slice()..upper.as_slice())
+                .map_err(|e| StoreError::Storage(e.to_string()))?
+            {
+                let (k, v) = row.map_err(|e| StoreError::Storage(e.to_string()))?;
+                if k.value().starts_with(&prefix)
+                    && let Some(u) = decode_script_utxo(k.value(), v.value(), prefix.len())
+                {
+                    out.push(u);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Range-queries confirmed history entries matching `scripts` directly from `redb` (~0 RAM).
+    pub fn history_for_scripts(
+        &self,
+        coin: CoinId,
+        scripts: &[&[u8]],
+        limit: usize,
+    ) -> Result<Vec<StoredHistory>, StoreError> {
+        let txn = self.db.begin_read().map_err(|e| StoreError::Storage(e.to_string()))?;
+        let table = txn.open_table(HISTORY_TABLE).map_err(|e| StoreError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for script in scripts {
+            let prefix = script_utxo_prefix(coin, script);
+            let mut upper = prefix.clone();
+            if let Some(last) = upper.last_mut() {
+                if *last < u8::MAX {
+                    *last += 1;
+                } else {
+                    upper.push(0xFF);
+                }
+            }
+            for row in table
+                .range(prefix.as_slice()..upper.as_slice())
+                .map_err(|e| StoreError::Storage(e.to_string()))?
+            {
+                let (k, v) = row.map_err(|e| StoreError::Storage(e.to_string()))?;
+                if k.value().starts_with(&prefix)
+                    && let Some(h) = decode_history(k.value(), v.value())
+                {
+                    out.push(h);
+                }
+            }
+        }
+        out.sort_by(|a, b| b.height.cmp(&a.height).then_with(|| b.txid.0.cmp(&a.txid.0)));
+        out.truncate(limit);
+        Ok(out)
     }
 
     /// Loads the persisted snapshot for every coin in `coins`.
@@ -258,18 +390,33 @@ impl IndexStore {
         {
             let mut meta = txn.open_table(META_TABLE).map_err(|e| StoreError::Storage(e.to_string()))?;
             let mut utxos = txn.open_table(UTXOS_TABLE).map_err(|e| StoreError::Storage(e.to_string()))?;
+            let mut script_utxos = txn
+                .open_table(SCRIPT_UTXOS_TABLE)
+                .map_err(|e| StoreError::Storage(e.to_string()))?;
             let mut history = txn.open_table(HISTORY_TABLE).map_err(|e| StoreError::Storage(e.to_string()))?;
 
             for d in deltas {
                 for op in &d.spent_outpoints {
                     let k = utxo_key(coin, op);
-                    utxos.remove(k.as_slice()).map_err(|e| StoreError::Storage(e.to_string()))?;
+                    if let Some(prev) = utxos.remove(k.as_slice()).map_err(|e| StoreError::Storage(e.to_string()))?
+                        && let Some(prev_u) = decode_utxo(&k, prev.value())
+                    {
+                        let sk = script_utxo_key(coin, &prev_u.script_pubkey, op);
+                        script_utxos
+                            .remove(sk.as_slice())
+                            .map_err(|e| StoreError::Storage(e.to_string()))?;
+                    }
                 }
                 for u in &d.created_utxos {
                     let k = utxo_key(coin, &u.outpoint);
                     let v = encode_utxo(u);
                     utxos
                         .insert(k.as_slice(), v.as_slice())
+                        .map_err(|e| StoreError::Storage(e.to_string()))?;
+                    let sk = script_utxo_key(coin, &u.script_pubkey, &u.outpoint);
+                    let sv = encode_script_utxo_val(u);
+                    script_utxos
+                        .insert(sk.as_slice(), sv.as_slice())
                         .map_err(|e| StoreError::Storage(e.to_string()))?;
                 }
                 for h in &d.history_entries {

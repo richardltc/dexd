@@ -81,26 +81,24 @@ impl GatewayState {
         let state = Self::with_stores(network, wt, Some(idx_store));
         if let Some(ref store) = state.index_store {
             let coins = state.coins();
-            if let Ok(snaps) = store.load_all(&coins) {
-                for (coin, snap) in snaps {
-                    if let Some((height, ref hdr)) = snap.tip {
-                        if let Ok(mut cache) = state.tip_cache.write() {
-                            cache.insert(
-                                coin,
-                                json!({
-                                    "height": height,
-                                    "hash": hex::encode(hdr.hash()),
-                                    "merkle_root": hex::encode(hdr.merkle_root),
-                                    "time": hdr.time,
-                                }),
-                            );
-                        }
-                        tracing::info!(coin = coin.ticker(), height, utxos = snap.utxos.len(), "loaded persisted index snapshot");
+            if let Ok(tips) = store.load_tips(&coins) {
+                for (coin, (height, hdr)) in tips {
+                    if let Ok(mut cache) = state.tip_cache.write() {
+                        cache.insert(
+                            coin,
+                            json!({
+                                "height": height,
+                                "hash": hex::encode(hdr.hash()),
+                                "merkle_root": hex::encode(hdr.merkle_root),
+                                "time": hdr.time,
+                            }),
+                        );
                     }
+                    tracing::info!(coin = coin.ticker(), height, "loaded persisted tip from index.redb");
                     if let Ok(mut indexes) = state.indexes.write()
                         && let Some(idx) = indexes.get_mut(&coin)
                     {
-                        idx.load_snapshot(snap);
+                        idx.load_tip(height, hdr);
                     }
                 }
             }
@@ -195,8 +193,9 @@ impl GatewayState {
             let mut indexes = self.indexes.write().expect("index lock");
             let idx = indexes.get_mut(&coin).ok_or(IndexError::DisconnectedBlock)?;
             let delta = idx.apply_block_with_delta(height, block)?;
-            if idx.undo_len() > crate::index::DEFAULT_MAX_REORG_BLOCKS + 16 {
-                idx.prune(crate::index::DEFAULT_MAX_REORG_BLOCKS);
+            let keep_blocks = if self.index_store.is_some() { 64 } else { crate::index::DEFAULT_MAX_REORG_BLOCKS };
+            if idx.undo_len() > keep_blocks + 16 {
+                idx.prune_with_mode(keep_blocks, self.index_store.is_some());
             }
             if let Ok(mut cache) = self.tip_cache.write() {
                 cache.insert(
@@ -533,22 +532,42 @@ pub fn build_module(state: Arc<GatewayState>) -> Result<RpcModule<Arc<GatewaySta
             let Some(idx) = indexes.get(&coin) else {
                 return Err(bad_params(format!("coin {} is not served on this gateway", coin.ticker())));
             };
-            let utxos: Vec<Value> = idx
-                .utxos_with_proofs(&refs)
-                .into_iter()
-                .map(|u| {
-                    json!({
-                        "txid": hex::encode(u.outpoint.txid.0),
-                        "vout": u.outpoint.vout,
-                        "value": u.value.0,
-                        "script_pubkey": hex::encode(&u.script_pubkey),
-                        "height": u.height,
-                        "confirmations": u.confirmations,
-                        "coinbase": u.coinbase,
-                        "proof": u.proof.as_ref().map(proof_json),
+            let utxos: Vec<Value> = if let Some(ref store) = ctx.index_store {
+                let tip_h = idx.tip().map(|(h, _)| h).unwrap_or(0);
+                store
+                    .utxos_for_scripts(coin, &refs)
+                    .map_err(|e| ErrorObjectOwned::owned(1500, e.to_string(), None::<()>))?
+                    .into_iter()
+                    .map(|u| {
+                        json!({
+                            "txid": hex::encode(u.outpoint.txid.0),
+                            "vout": u.outpoint.vout,
+                            "value": u.value.0,
+                            "script_pubkey": hex::encode(&u.script_pubkey),
+                            "height": u.height,
+                            "confirmations": tip_h.saturating_sub(u.height).saturating_add(1),
+                            "coinbase": u.coinbase,
+                            "proof": idx.tx_proof(&u.outpoint.txid).map(proof_json),
+                        })
                     })
-                })
-                .collect();
+                    .collect()
+            } else {
+                idx.utxos_with_proofs(&refs)
+                    .into_iter()
+                    .map(|u| {
+                        json!({
+                            "txid": hex::encode(u.outpoint.txid.0),
+                            "vout": u.outpoint.vout,
+                            "value": u.value.0,
+                            "script_pubkey": hex::encode(&u.script_pubkey),
+                            "height": u.height,
+                            "confirmations": u.confirmations,
+                            "coinbase": u.coinbase,
+                            "proof": u.proof.as_ref().map(proof_json),
+                        })
+                    })
+                    .collect()
+            };
             Ok::<Value, ErrorObjectOwned>(json!({ "utxos": utxos }))
         })
         .map_err(std::io::Error::other)?;
@@ -570,19 +589,36 @@ pub fn build_module(state: Arc<GatewayState>) -> Result<RpcModule<Arc<GatewaySta
             let Some(idx) = indexes.get(&coin) else {
                 return Err(bad_params(format!("coin {} is not served on this gateway", coin.ticker())));
             };
-            let history: Vec<Value> = idx
-                .history(&refs, limit)
-                .into_iter()
-                .map(|h| {
-                    json!({
-                        "txid": hex::encode(h.txid.0),
-                        "height": h.height,
-                        "confirmations": h.confirmations,
-                        "delta_units": h.delta_units.to_string(),
-                        "timestamp": h.timestamp,
+            let history: Vec<Value> = if let Some(ref store) = ctx.index_store {
+                let tip_h = idx.tip().map(|(h, _)| h).unwrap_or(0);
+                store
+                    .history_for_scripts(coin, &refs, limit)
+                    .map_err(|e| ErrorObjectOwned::owned(1500, e.to_string(), None::<()>))?
+                    .into_iter()
+                    .map(|h| {
+                        json!({
+                            "txid": hex::encode(h.txid.0),
+                            "height": h.height,
+                            "confirmations": tip_h.saturating_sub(h.height).saturating_add(1),
+                            "delta_units": h.delta_units.to_string(),
+                            "timestamp": h.timestamp,
+                        })
                     })
-                })
-                .collect();
+                    .collect()
+            } else {
+                idx.history(&refs, limit)
+                    .into_iter()
+                    .map(|h| {
+                        json!({
+                            "txid": hex::encode(h.txid.0),
+                            "height": h.height,
+                            "confirmations": h.confirmations,
+                            "delta_units": h.delta_units.to_string(),
+                            "timestamp": h.timestamp,
+                        })
+                    })
+                    .collect()
+            };
             Ok::<Value, ErrorObjectOwned>(json!({ "history": history }))
         })
         .map_err(std::io::Error::other)?;

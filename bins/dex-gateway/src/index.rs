@@ -354,12 +354,21 @@ impl ScriptIndex {
         crate::index_store::CoinSnapshot { tip, utxos, history }
     }
 
-    /// Drops undo history, old raw `tx_proofs`, and spent-outpoint records older than
-    /// `max_reorg_blocks` so long-running mainnet sync stays strictly bounded in RAM.
-    /// Older unspent outputs remain indexed so wallet balances stay accurate.
+    /// Returns the proof for `txid`, if still inside the recent proof window.
+    pub fn tx_proof(&self, txid: &Txid) -> Option<&TxProof> {
+        self.tx_proofs.get(txid)
+    }
+
+    /// Loads only the persisted tip header (leaving UTXOs/history on disk in `index.redb`).
+    pub fn load_tip(&mut self, height: u32, header: BlockHeader) {
+        self.headers.insert(height, header);
+    }
+
+    /// Drops undo history, old raw `tx_proofs`, spent records, AND (when `drop_old_utxos` is true
+    /// because `redb` serves queries from disk) old in-memory UTXOs/history so RAM stays tiny.
     ///
     /// Returns the number of pruned blocks.
-    pub fn prune(&mut self, max_reorg_blocks: usize) -> usize {
+    pub fn prune_with_mode(&mut self, max_reorg_blocks: usize, drop_old_utxos: bool) -> usize {
         if self.undo.len() <= max_reorg_blocks {
             return 0;
         }
@@ -372,14 +381,43 @@ impl ScriptIndex {
             for txid in oldest.txids {
                 self.tx_proofs.remove(&txid);
             }
+            if drop_old_utxos {
+                for op in oldest.created_outpoints {
+                    if let Some(entry) = self.utxos.remove(&op)
+                        && let Some(set) = self.by_script.get_mut(&entry.script_pubkey)
+                    {
+                        set.remove(&op);
+                        if set.is_empty() {
+                            self.by_script.remove(&entry.script_pubkey);
+                        }
+                    }
+                }
+                for script in oldest.history_scripts {
+                    self.history_by_script.remove(&script);
+                }
+            }
             pruned += 1;
         }
         if pruned > 0 {
             self.tx_proofs.shrink_to_fit();
             self.spends.shrink_to_fit();
             self.undo.shrink_to_fit();
+            if drop_old_utxos {
+                self.utxos.shrink_to_fit();
+                self.by_script.shrink_to_fit();
+                self.history_by_script.shrink_to_fit();
+            }
         }
         pruned
+    }
+
+    /// Drops undo history, old raw `tx_proofs`, and spent-outpoint records older than
+    /// `max_reorg_blocks` so long-running mainnet sync stays strictly bounded in RAM.
+    /// Older unspent outputs remain indexed so wallet balances stay accurate.
+    ///
+    /// Returns the number of pruned blocks.
+    pub fn prune(&mut self, max_reorg_blocks: usize) -> usize {
+        self.prune_with_mode(max_reorg_blocks, false)
     }
 
     /// Number of blocks currently retained with full reorg undo data.
