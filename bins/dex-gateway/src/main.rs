@@ -10,6 +10,7 @@ use clap::Parser;
 use dex_types::{CoinId, Network};
 
 const SYNC_POLL: Duration = Duration::from_secs(15);
+const CATCHUP_POLL: Duration = Duration::from_millis(100);
 const DEXD_BOOK_POLL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Parser)]
@@ -111,16 +112,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!(coin = coin.ticker(), peer = %addr, "starting P2P block sync loop");
         tokio::spawn(async move {
             loop {
+                let mut wait = SYNC_POLL;
                 match dex_gateway::sync::sync_coin_once(st.clone(), coin, addr).await {
                     Ok((count, actions)) if count > 0 || !actions.is_empty() => {
                         tracing::info!(coin = coin.ticker(), blocks = count, watch_actions = actions.len(), "synced blocks");
+                        if count > 0 {
+                            wait = CATCHUP_POLL;
+                        }
                     }
                     Ok(_) => {}
                     Err(e) => {
                         tracing::warn!(coin = coin.ticker(), peer = %addr, error = %e, "P2P sync error");
                     }
                 }
-                tokio::time::sleep(SYNC_POLL).await;
+                tokio::time::sleep(wait).await;
             }
         });
     }
@@ -143,16 +148,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tracing::info!(coin = coin.ticker(), "starting DNS-seed auto-discovery P2P sync loop");
             tokio::spawn(async move {
                 loop {
+                    let mut wait = SYNC_POLL;
                     match dex_gateway::sync::sync_coin_auto_once(st.clone(), coin).await {
                         Ok((peer, count, actions)) if count > 0 || !actions.is_empty() => {
                             tracing::info!(coin = coin.ticker(), %peer, blocks = count, watch_actions = actions.len(), "synced blocks");
+                            if count > 0 {
+                                wait = CATCHUP_POLL;
+                            }
                         }
                         Ok(_) => {}
                         Err(e) => {
                             tracing::warn!(coin = coin.ticker(), error = %e, "auto P2P sync error");
                         }
                     }
-                    tokio::time::sleep(SYNC_POLL).await;
+                    tokio::time::sleep(wait).await;
                 }
             });
         }

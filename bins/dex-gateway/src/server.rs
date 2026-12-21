@@ -482,7 +482,7 @@ pub fn build_module(state: Arc<GatewayState>) -> Result<RpcModule<Arc<GatewaySta
                         "height": u.height,
                         "confirmations": u.confirmations,
                         "coinbase": u.coinbase,
-                        "proof": proof_json(&u.proof),
+                        "proof": u.proof.as_ref().map(proof_json),
                     })
                 })
                 .collect();

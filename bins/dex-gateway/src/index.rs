@@ -55,7 +55,7 @@ impl TxProof {
     }
 }
 
-/// An unspent output paired with the proof of its funding transaction.
+/// An unspent output paired with its funding proof when still inside the recent proof window.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexedUtxo {
     pub outpoint: OutPoint,
@@ -64,7 +64,7 @@ pub struct IndexedUtxo {
     pub height: u32,
     pub confirmations: u32,
     pub coinbase: bool,
-    pub proof: TxProof,
+    pub proof: Option<TxProof>,
 }
 
 /// Confirmed transaction history entry affecting one or more watched scripts.
@@ -260,8 +260,9 @@ impl ScriptIndex {
         Ok(())
     }
 
-    /// Drops undo history, spent transaction proofs, and spent-outpoint records older than
-    /// `max_reorg_blocks` so long-running mainnet sync stays bounded in RAM.
+    /// Drops undo history, old raw `tx_proofs`, and spent-outpoint records older than
+    /// `max_reorg_blocks` so long-running mainnet sync stays strictly bounded in RAM.
+    /// Older unspent outputs remain indexed so wallet balances stay accurate.
     ///
     /// Returns the number of pruned blocks.
     pub fn prune(&mut self, max_reorg_blocks: usize) -> usize {
@@ -269,22 +270,15 @@ impl ScriptIndex {
             return 0;
         }
         let mut pruned = 0usize;
-        let mut candidate_txids = Vec::new();
         while self.undo.len() > max_reorg_blocks {
             let Some(oldest) = self.undo.pop_front() else { break };
             for spent in oldest.spent_outpoints {
                 self.spends.remove(&spent.outpoint);
             }
-            candidate_txids.extend(oldest.txids);
-            pruned += 1;
-        }
-        if !candidate_txids.is_empty() {
-            let live_txids: HashSet<Txid> = self.utxos.keys().map(|op| op.txid).collect();
-            for txid in candidate_txids {
-                if !live_txids.contains(&txid) {
-                    self.tx_proofs.remove(&txid);
-                }
+            for txid in oldest.txids {
+                self.tx_proofs.remove(&txid);
             }
+            pruned += 1;
         }
         if pruned > 0 {
             self.tx_proofs.shrink_to_fit();
@@ -373,7 +367,7 @@ impl ScriptIndex {
         for script in scripts {
             let Some(outpoints) = self.by_script.get(*script) else { continue };
             for outpoint in outpoints {
-                let (Some(entry), Some(proof)) = (self.utxos.get(outpoint), self.tx_proofs.get(&outpoint.txid)) else {
+                let Some(entry) = self.utxos.get(outpoint) else {
                     continue;
                 };
                 out.push(IndexedUtxo {
@@ -383,7 +377,7 @@ impl ScriptIndex {
                     height: entry.height,
                     confirmations: tip_h.saturating_sub(entry.height).saturating_add(1),
                     coinbase: entry.coinbase,
-                    proof: proof.clone(),
+                    proof: self.tx_proofs.get(&outpoint.txid).cloned(),
                 });
             }
         }
@@ -504,7 +498,8 @@ mod tests {
         assert_eq!(utxos.len(), 1);
         assert_eq!(utxos[0].value, Amount(49_000));
         assert_eq!(utxos[0].confirmations, 1);
-        assert!(utxos[0].proof.verify(params, idx.header(1).unwrap()).is_some());
+        let proof = utxos[0].proof.as_ref().expect("recent proof present");
+        assert!(proof.verify(params, idx.header(1).unwrap()).is_some());
 
         // spend_of_with_proof returns tx1 and verifies against block 1's header.
         let spend_proof = idx
@@ -514,7 +509,7 @@ mod tests {
         assert_eq!(parsed.txid(params), tx1.txid(params));
 
         // Tampering with merkle branch must fail verification.
-        let mut bad = utxos[0].proof.clone();
+        let mut bad = proof.clone();
         bad.merkle_branch[0][0] ^= 0xff;
         assert!(bad.verify(params, idx.header(1).unwrap()).is_none());
     }
