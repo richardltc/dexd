@@ -93,6 +93,8 @@ class _HomeShellState extends State<_HomeShell> {
   bool _singleHomeGateway = false;
   bool _walletExists = false;
   bool _backupConfirmed = false;
+  bool _biometricsAvailable = false;
+  bool _biometricsEnabled = false;
   String? _walletWords;
   Map<String, String> _addresses = const {};
 
@@ -122,6 +124,12 @@ class _HomeShellState extends State<_HomeShell> {
         savedWebhook = (map['push_webhook'] as String?) ?? '';
         savedHome = (map['single_home_gateway'] as bool?) ?? false;
       }
+      bool bioAvailable = false;
+      bool bioEnabled = false;
+      try {
+        bioAvailable = await _appChannel.invokeMethod<bool>('canUseBiometrics') ?? false;
+        bioEnabled = await _appChannel.invokeMethod<bool>('hasBiometricKey') ?? false;
+      } catch (_) {}
       if (!mounted) return;
       setState(() {
         _walletPath = walletPath;
@@ -129,6 +137,8 @@ class _HomeShellState extends State<_HomeShell> {
         _gatewayUrl = savedUrl;
         _webhookUrl = savedWebhook;
         _singleHomeGateway = savedHome;
+        _biometricsAvailable = bioAvailable;
+        _biometricsEnabled = bioEnabled;
         if (core != null) {
           _walletExists = core.walletExists(walletPath);
         }
@@ -508,6 +518,81 @@ class _HomeShellState extends State<_HomeShell> {
     _applyUnlockedWords(core, words);
   }
 
+  Future<void> _unlockWithBiometrics() async {
+    final core = DexRustCore.tryOpen();
+    if (core == null || _walletPath == null) return;
+    try {
+      final password = await _appChannel.invokeMethod<String>('biometricLoadPassword');
+      if (password == null || password.isEmpty) return;
+      final words = core.walletUnlockWords(path: _walletPath!, password: password);
+      if (!mounted) return;
+      if (words == null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Saved password did not unlock the wallet. Unlock with your password.'),
+          ),
+        );
+        return;
+      }
+      _applyUnlockedWords(core, words);
+    } on PlatformException catch (e) {
+      if (!mounted) return;
+      if (e.code == 'KEY_INVALIDATED' || e.code == 'NOT_CONFIGURED') {
+        setState(() => _biometricsEnabled = false);
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(e.message ?? 'Biometric unlock failed.')),
+      );
+    }
+  }
+
+  Future<void> _setBiometricsEnabled(bool enable) async {
+    if (!enable) {
+      try {
+        await _appChannel.invokeMethod<bool>('biometricClear');
+      } catch (_) {}
+      if (!mounted) return;
+      setState(() => _biometricsEnabled = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Biometric unlock disabled.')),
+      );
+      return;
+    }
+    final core = DexRustCore.tryOpen();
+    if (core == null || _walletPath == null) return;
+    final password = await _promptPassword(
+      title: 'Enable biometric unlock',
+      action: 'Verify',
+    );
+    if (password == null || password.isEmpty) return;
+    final words = core.walletUnlockWords(path: _walletPath!, password: password);
+    if (!mounted) return;
+    if (words == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Wrong password.')),
+      );
+      return;
+    }
+    try {
+      final saved = await _appChannel.invokeMethod<bool>(
+        'biometricSavePassword',
+        {'password': password},
+      );
+      if (!mounted) return;
+      if (saved == true) {
+        setState(() => _biometricsEnabled = true);
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Biometric unlock enabled.')),
+        );
+      }
+    } on PlatformException catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(e.message ?? 'Could not enable biometrics.')),
+      );
+    }
+  }
+
   void _lockWallet() {
     setState(() {
       _walletWords = null;
@@ -528,12 +613,16 @@ class _HomeShellState extends State<_HomeShell> {
         tips: _tips,
         walletExists: _walletExists,
         backupConfirmed: _backupConfirmed,
+        biometricsAvailable: _biometricsAvailable,
+        biometricsEnabled: _biometricsEnabled,
         walletWords: _walletWords,
         addresses: _addresses,
         onCreateWallet: _createWallet,
         onRestoreWallet: _restoreWallet,
         onConfirmBackup: _confirmBackup,
         onUnlockWallet: _unlockWallet,
+        onUnlockWithBiometrics: _unlockWithBiometrics,
+        onToggleBiometrics: _setBiometricsEnabled,
         onLockWallet: _lockWallet,
       ),
       _ActivityTab(gatewayInfo: _gatewayInfo, offers: _offers),
@@ -1057,12 +1146,16 @@ class _WalletTab extends StatelessWidget {
     required this.tips,
     required this.walletExists,
     required this.backupConfirmed,
+    required this.biometricsAvailable,
+    required this.biometricsEnabled,
     required this.walletWords,
     required this.addresses,
     required this.onCreateWallet,
     required this.onRestoreWallet,
     required this.onConfirmBackup,
     required this.onUnlockWallet,
+    required this.onUnlockWithBiometrics,
+    required this.onToggleBiometrics,
     required this.onLockWallet,
   });
 
@@ -1070,12 +1163,16 @@ class _WalletTab extends StatelessWidget {
   final Map<String, ChainTip?> tips;
   final bool walletExists;
   final bool backupConfirmed;
+  final bool biometricsAvailable;
+  final bool biometricsEnabled;
   final String? walletWords;
   final Map<String, String> addresses;
   final VoidCallback onCreateWallet;
   final VoidCallback onRestoreWallet;
   final VoidCallback onConfirmBackup;
   final VoidCallback onUnlockWallet;
+  final VoidCallback onUnlockWithBiometrics;
+  final ValueChanged<bool> onToggleBiometrics;
   final VoidCallback onLockWallet;
 
   String _subtitleFor(String ticker) {
@@ -1296,10 +1393,28 @@ class _WalletTab extends StatelessWidget {
         else if (walletWords == null && walletExists)
           Padding(
             padding: const EdgeInsets.only(bottom: 16),
-            child: FilledButton.icon(
-              onPressed: onUnlockWallet,
-              icon: const Icon(Icons.lock_open_rounded),
-              label: const Text('Unlock wallet'),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (biometricsEnabled) ...[
+                  FilledButton.icon(
+                    onPressed: onUnlockWithBiometrics,
+                    icon: const Icon(Icons.fingerprint_rounded),
+                    label: const Text('Unlock with biometrics'),
+                  ),
+                  const SizedBox(height: 8),
+                  OutlinedButton.icon(
+                    onPressed: onUnlockWallet,
+                    icon: const Icon(Icons.password_rounded),
+                    label: const Text('Use password'),
+                  ),
+                ] else
+                  FilledButton.icon(
+                    onPressed: onUnlockWallet,
+                    icon: const Icon(Icons.lock_open_rounded),
+                    label: const Text('Unlock wallet'),
+                  ),
+              ],
             ),
           )
         else
@@ -1378,6 +1493,18 @@ class _WalletTab extends StatelessWidget {
                           style: textTheme.bodySmall?.copyWith(color: Colors.green.shade700),
                         ),
                       ],
+                    ),
+                  ],
+                  if (biometricsAvailable || biometricsEnabled) ...[
+                    const Divider(height: 20),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      dense: true,
+                      secondary: const Icon(Icons.fingerprint_rounded),
+                      title: const Text('Unlock with biometrics'),
+                      subtitle: const Text('Protected by Android Keystore'),
+                      value: biometricsEnabled,
+                      onChanged: onToggleBiometrics,
                     ),
                   ],
                 ],
