@@ -4,8 +4,9 @@
 //! market updates with minimal per-client overhead, and serves verified script-index queries and
 //! watchtower status.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -65,6 +66,10 @@ pub struct GatewayState {
     pub tip_cache: RwLock<BTreeMap<CoinId, Value>>,
     /// Optional `redb`-backed persistence for `ScriptIndex` (`<datadir>/index.redb`).
     pub index_store: Option<crate::index_store::IndexStore>,
+    /// When `true` (`--watch-only`), persist only UTXOs/history matching `watched_scripts` (~100x smaller).
+    pub watch_only: AtomicBool,
+    /// Per-coin watched `script_pubkey`s registered via `chain.watch`, `chain.utxos`, or `chain.history`.
+    pub watched_scripts: RwLock<BTreeMap<CoinId, HashSet<Vec<u8>>>>,
 }
 
 impl GatewayState {
@@ -102,6 +107,16 @@ impl GatewayState {
                     }
                 }
             }
+            if let Ok(watched) = store.load_watched_scripts(&coins)
+                && let Ok(mut map) = state.watched_scripts.write()
+            {
+                for (coin, set) in watched {
+                    if !set.is_empty() {
+                        tracing::info!(coin = coin.ticker(), count = set.len(), "loaded watched scripts from index.redb");
+                    }
+                    map.insert(coin, set);
+                }
+            }
         }
         Ok(state)
     }
@@ -132,7 +147,36 @@ impl GatewayState {
             start_checkpoints: RwLock::new(BTreeMap::new()),
             tip_cache: RwLock::new(BTreeMap::new()),
             index_store,
+            watch_only: AtomicBool::new(false),
+            watched_scripts: RwLock::new(BTreeMap::new()),
         })
+    }
+
+    /// Enables or disables `--watch-only` mode (only persists UTXOs/history for watched scripts).
+    pub fn set_watch_only(&self, enabled: bool) {
+        self.watch_only.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Registers `scripts` as watched for `coin` (persisted to `index.redb` when enabled).
+    pub fn register_watched_scripts(&self, coin: CoinId, scripts: &[&[u8]]) -> usize {
+        let mut newly_added = Vec::new();
+        if let Ok(mut map) = self.watched_scripts.write() {
+            let set = map.entry(coin).or_default();
+            for s in scripts {
+                if set.insert((*s).to_vec()) {
+                    newly_added.push((*s).to_vec());
+                }
+            }
+        }
+        if !newly_added.is_empty()
+            && let Some(ref store) = self.index_store
+        {
+            let refs: Vec<&[u8]> = newly_added.iter().map(Vec::as_slice).collect();
+            if let Err(e) = store.add_watched_scripts(coin, &refs) {
+                tracing::warn!(coin = coin.ticker(), error = %e, "failed to persist watched scripts");
+            }
+        }
+        newly_added.len()
     }
 
     /// Configures a starting checkpoint `(height, block_hash)` used when `coin` has no indexed blocks yet.
@@ -189,11 +233,18 @@ impl GatewayState {
         height: u32,
         block: &Block,
     ) -> Result<(Vec<WatchAction>, crate::index_store::BlockDelta), IndexError> {
-        let delta = {
+        let mut delta = {
             let mut indexes = self.indexes.write().expect("index lock");
             let idx = indexes.get_mut(&coin).ok_or(IndexError::DisconnectedBlock)?;
             let delta = idx.apply_block_with_delta(height, block)?;
-            let keep_blocks = if self.index_store.is_some() { 64 } else { crate::index::DEFAULT_MAX_REORG_BLOCKS };
+            let watch_only = self.watch_only.load(Ordering::Relaxed);
+            let keep_blocks = if watch_only {
+                16
+            } else if self.index_store.is_some() {
+                64
+            } else {
+                crate::index::DEFAULT_MAX_REORG_BLOCKS
+            };
             if idx.undo_len() > keep_blocks + 16 {
                 idx.prune_with_mode(keep_blocks, self.index_store.is_some());
             }
@@ -210,6 +261,19 @@ impl GatewayState {
             }
             delta
         };
+        if self.watch_only.load(Ordering::Relaxed)
+            && let Ok(map) = self.watched_scripts.read()
+        {
+            let watched = map.get(&coin);
+            delta.created_utxos.retain(|u| {
+                watched.is_some_and(|set| set.contains(&u.script_pubkey))
+            });
+            let kept: HashSet<Txid> = delta.created_utxos.iter().map(|u| u.outpoint.txid).collect();
+            delta.proofs.retain(|(txid, _)| kept.contains(txid));
+            delta.history_entries.retain(|h| {
+                watched.is_some_and(|set| set.contains(&h.script_pubkey))
+            });
+        }
 
         let mut actions = Vec::new();
         let Some(refund_params) = params(coin, self.network) else {
@@ -528,6 +592,9 @@ pub fn build_module(state: Arc<GatewayState>) -> Result<RpcModule<Arc<GatewaySta
                 decoded.push(hex::decode(s).map_err(|_| bad_params("script must be valid hex"))?);
             }
             let refs: Vec<&[u8]> = decoded.iter().map(Vec::as_slice).collect();
+            if ctx.watch_only.load(Ordering::Relaxed) {
+                ctx.register_watched_scripts(coin, &refs);
+            }
             let indexes = ctx.indexes.read().map_err(|_| ErrorObjectOwned::owned(1500, "index lock poisoned", None::<()>))?;
             let Some(idx) = indexes.get(&coin) else {
                 return Err(bad_params(format!("coin {} is not served on this gateway", coin.ticker())));
@@ -547,7 +614,12 @@ pub fn build_module(state: Arc<GatewayState>) -> Result<RpcModule<Arc<GatewaySta
                             "height": u.height,
                             "confirmations": tip_h.saturating_sub(u.height).saturating_add(1),
                             "coinbase": u.coinbase,
-                            "proof": idx.tx_proof(&u.outpoint.txid).map(proof_json),
+                            "proof": idx
+                                .tx_proof(&u.outpoint.txid)
+                                .cloned()
+                                .or_else(|| store.tx_proof(coin, &u.outpoint.txid).ok().flatten())
+                                .as_ref()
+                                .map(proof_json),
                         })
                     })
                     .collect()
@@ -584,6 +656,9 @@ pub fn build_module(state: Arc<GatewayState>) -> Result<RpcModule<Arc<GatewaySta
                 decoded.push(hex::decode(s).map_err(|_| bad_params("script must be valid hex"))?);
             }
             let refs: Vec<&[u8]> = decoded.iter().map(Vec::as_slice).collect();
+            if ctx.watch_only.load(Ordering::Relaxed) {
+                ctx.register_watched_scripts(coin, &refs);
+            }
             let limit = p.limit.clamp(1, 200);
             let indexes = ctx.indexes.read().map_err(|_| ErrorObjectOwned::owned(1500, "index lock poisoned", None::<()>))?;
             let Some(idx) = indexes.get(&coin) else {
@@ -620,6 +695,23 @@ pub fn build_module(state: Arc<GatewayState>) -> Result<RpcModule<Arc<GatewaySta
                     .collect()
             };
             Ok::<Value, ErrorObjectOwned>(json!({ "history": history }))
+        })
+        .map_err(std::io::Error::other)?;
+
+    module
+        .register_method("chain.watch", |params, ctx, _| {
+            let p: UtxosParam = params.parse().map_err(|e| bad_params(e.to_string()))?;
+            let coin = parse_coin(&p.coin)?;
+            if p.scripts.len() > MAX_SCRIPTS_PER_CALL {
+                return Err(bad_params(format!("too many scripts (max {MAX_SCRIPTS_PER_CALL})")));
+            }
+            let mut decoded = Vec::with_capacity(p.scripts.len());
+            for s in &p.scripts {
+                decoded.push(hex::decode(s).map_err(|_| bad_params("script must be valid hex"))?);
+            }
+            let refs: Vec<&[u8]> = decoded.iter().map(Vec::as_slice).collect();
+            let added = ctx.register_watched_scripts(coin, &refs);
+            Ok::<Value, ErrorObjectOwned>(json!({ "added": added, "total_scripts": refs.len() }))
         })
         .map_err(std::io::Error::other)?;
 
@@ -801,7 +893,7 @@ pub fn build_module(state: Arc<GatewayState>) -> Result<RpcModule<Arc<GatewaySta
 struct ClientKey(String);
 
 #[derive(Clone)]
-struct ClientKeyLayer;
+pub(crate) struct ClientKeyLayer;
 
 impl<S> tower::Layer<S> for ClientKeyLayer {
     type Service = ClientKeyService<S>;
@@ -812,7 +904,7 @@ impl<S> tower::Layer<S> for ClientKeyLayer {
 }
 
 #[derive(Clone)]
-struct ClientKeyService<S> {
+pub(crate) struct ClientKeyService<S> {
     inner: S,
 }
 
@@ -928,6 +1020,37 @@ mod tests {
         assert_eq!(utxos["result"]["utxos"][0]["confirmations"], 1);
         assert!(utxos["result"]["utxos"][0]["proof"]["tx_raw"].is_string());
 
+        handle.stop().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_restarted_gateway_still_proves_older_coins() {
+        let dir = tempfile::tempdir().unwrap();
+        let ltc = params(CoinId::Ltc, Network::Regtest).unwrap();
+        let script = ScriptBuf::from_bytes(vec![0x51, 0x01, 0xbb]);
+        let tx = Tx {
+            version: 1,
+            time: None,
+            inputs: vec![TxIn { prev: OutPoint { txid: Txid([0; 32]), vout: u32::MAX }, script_sig: ScriptBuf::from_bytes(vec![0x01, 0x03]), sequence: u32::MAX, witness: Vec::new() }],
+            outputs: vec![TxOut { value: Amount(900), script_pubkey: script.clone() }],
+            lock_time: 0,
+        };
+        let root = merkle_root(&[tx.txid(ltc).0]).unwrap();
+        let block = Block {
+            header: BlockHeader { version: 1, prev: [0; 32], merkle_root: root, time: 1_700_000_000, bits: 0x207fffff, nonce: 0, accumulator: None },
+            txs: vec![tx],
+            trailer: Vec::new(),
+        };
+        {
+            let state = GatewayState::open(Network::Regtest, dir.path()).unwrap();
+            let (_, delta) = state.apply_block_with_delta(CoinId::Ltc, 1, &block).unwrap();
+            state.persist_deltas(CoinId::Ltc, &[delta]);
+        }
+        let state = GatewayState::open(Network::Regtest, dir.path()).unwrap();
+        let (handle, addr) = serve(state, "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let req = json!({ "jsonrpc": "2.0", "id": 1, "method": "chain.utxos", "params": { "coin": "LTC", "scripts": [hex::encode(script.as_bytes())] } });
+        let res = rpc_call(addr, &req.to_string()).await;
+        assert!(res["result"]["utxos"][0]["proof"]["tx_raw"].is_string(), "{res}");
         handle.stop().unwrap();
     }
 

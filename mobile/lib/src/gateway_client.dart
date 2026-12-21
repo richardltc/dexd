@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
+
 /// Summary returned by `dex-gateway`'s `gateway.info` RPC method.
 class GatewayInfo {
   const GatewayInfo({
@@ -67,6 +69,8 @@ class GatewayUtxo {
     required this.confirmations,
     required this.coinbase,
     this.prevTxRaw = '',
+    this.txIndex = 0,
+    this.merkleBranch = const [],
   });
 
   final String txid;
@@ -79,6 +83,34 @@ class GatewayUtxo {
 
   /// The transaction that created this output; the Rust core reads the value from it.
   final String prevTxRaw;
+
+  /// Where the gateway says that transaction is in its block, to be checked on the phone.
+  final int txIndex;
+  final List<String> merkleBranch;
+
+  /// The same coin with the value and confirmations the phone worked out for itself.
+  GatewayUtxo checked(BigInt value, int confirmationsSeen) => GatewayUtxo(
+    txid: txid,
+    vout: vout,
+    valueUnits: value,
+    scriptPubkeyHex: scriptPubkeyHex,
+    height: height,
+    confirmations: confirmationsSeen,
+    coinbase: coinbase,
+    prevTxRaw: prevTxRaw,
+    txIndex: txIndex,
+    merkleBranch: merkleBranch,
+  );
+
+  /// What the Rust core needs to check this coin.
+  Map<String, dynamic> toCheck() => {
+    'txid': txid,
+    'vout': vout,
+    'tx_raw': prevTxRaw,
+    'height': height,
+    'tx_index': txIndex,
+    'merkle_branch': merkleBranch,
+  };
 
   factory GatewayUtxo.fromJson(Map<String, dynamic> json) {
     final rawVal = json['value'];
@@ -94,6 +126,11 @@ class GatewayUtxo {
       confirmations: (json['confirmations'] as num?)?.toInt() ?? 0,
       coinbase: json['coinbase'] as bool? ?? false,
       prevTxRaw: (json['proof'] as Map<String, dynamic>?)?['tx_raw'] as String? ?? '',
+      txIndex: ((json['proof'] as Map<String, dynamic>?)?['tx_index'] as num?)?.toInt() ?? 0,
+      merkleBranch: [
+        for (final h in ((json['proof'] as Map<String, dynamic>?)?['merkle_branch'] as List<dynamic>? ?? const []))
+          h.toString(),
+      ],
     );
   }
 }
@@ -182,12 +219,54 @@ bool gatewayUrlAllowed(Uri uri) {
   return uri.scheme == 'http' && const ['127.0.0.1', 'localhost', '::1'].contains(uri.host);
 }
 
+/// The fingerprint as 64 lower-case hex digits, however it was pasted (colons, spaces), or null.
+String? normalizePin(String pin) {
+  final hex = pin.replaceAll(RegExp(r'[\s:]'), '').toLowerCase();
+  return RegExp(r'^[0-9a-f]{64}$').hasMatch(hex) ? hex : null;
+}
+
+const pinRule = 'The certificate fingerprint must be 64 hex digits, as the gateway prints it.';
+const pinMismatch =
+    'The gateway showed a different certificate from the one you pinned. Do not use it unless you replaced the certificate yourself.';
+
 const gatewayUrlRule = 'The gateway address must start with https://';
 
 /// Lightweight JSON-RPC 2.0 client for talking to a `dex-gateway` instance.
 class GatewayClient {
-  GatewayClient({required this.endpoint, HttpClient? httpClient})
-    : _http = httpClient ?? HttpClient();
+  /// With a `pin`, only the certificate with that SHA-256 fingerprint is accepted, whoever signed
+  /// it: that is how a gateway reached by IP address, with its own certificate, is trusted.
+  GatewayClient({required this.endpoint, String pin = '', HttpClient? httpClient})
+    : _http = httpClient ?? _client(pin);
+
+  static HttpClient _client(String pin) {
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
+    if (pin.trim().isEmpty) return client;
+    final wanted = normalizePin(pin);
+    client.connectionFactory = (uri, proxyHost, proxyPort) async {
+      if (wanted == null) throw StateError(pinRule);
+      // no authority is trusted here: the pin alone decides
+      final connecting = await SecureSocket.startConnect(
+        uri.host,
+        uri.port,
+        context: SecurityContext(withTrustedRoots: false),
+        onBadCertificate: (_) => true,
+      );
+      return ConnectionTask.fromSocket(
+        connecting.socket.then((socket) {
+          // Checked on the server's own certificate, after the handshake proved it holds the key,
+          // and before a single byte of a request is sent.
+          final cert = socket.peerCertificate;
+          if (cert == null || sha256.convert(cert.der).toString() != wanted) {
+            socket.destroy();
+            throw const HandshakeException(pinMismatch);
+          }
+          return socket;
+        }),
+        connecting.cancel,
+      );
+    };
+    return client;
+  }
 
   final Uri endpoint;
   final HttpClient _http;

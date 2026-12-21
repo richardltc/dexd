@@ -162,7 +162,33 @@ impl SyncHandle {
         }
         // same order as `track`: the chain, then the scan
         lock(&self.shared.scan).reset();
+        // nothing on the new chain is verified yet: the old height must not vouch for its headers
+        {
+            let mut status = lock(&self.shared.status);
+            status.verified_height = height;
+            status.tip_height = chain.tip_height();
+            status.state = "syncing";
+        }
         height
+    }
+
+    /// Saves the headers now instead of at the next 20-second look, for a program about to stop following.
+    pub fn save(&self) {
+        let Some(path) = self.shared.cfg.cache_path.clone() else { return };
+        let (base, headers) = {
+            let c = lock(&self.shared.chain);
+            (c.base_hash(), c.best_headers())
+        };
+        if !headers.is_empty()
+            && let Err(e) = crate::cache::save(&path, &base, &headers)
+        {
+            tracing::warn!("{}: cannot save headers: {e}", self.params.coin.ticker());
+        }
+    }
+
+    /// The height of the checkpoint the header chain starts from.
+    pub fn base_height(&self) -> u32 {
+        lock(&self.shared.chain).base_height()
     }
 
     /// Watched scripts that blocks read so far have paid.

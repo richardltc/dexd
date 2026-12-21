@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
+import 'dart:isolate';
 
 typedef _StringFnNative = Pointer<Uint8> Function();
 typedef _StringFnDart = Pointer<Uint8> Function();
@@ -40,6 +41,8 @@ typedef _AddressScriptDart =
     Pointer<Uint8> Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>);
 typedef _BuildPaymentNative = Pointer<Uint8> Function(Pointer<Uint8>);
 typedef _BuildPaymentDart = Pointer<Uint8> Function(Pointer<Uint8>);
+typedef _ValidateTwoNative = Int32 Function(Pointer<Uint8>, Pointer<Uint8>);
+typedef _ValidateTwoDart = int Function(Pointer<Uint8>, Pointer<Uint8>);
 typedef _QrRowsNative = Pointer<Uint8> Function(Pointer<Uint8>);
 typedef _QrRowsDart = Pointer<Uint8> Function(Pointer<Uint8>);
 typedef _AllocNative = Pointer<Uint8> Function(IntPtr);
@@ -102,6 +105,10 @@ class DexRustCore {
     this._addressScriptHex,
     this._buildSignedPaymentJson,
     this._qrRowsJson,
+    this._chainsInit,
+    this._chainsStop,
+    this._checkCoinsJson,
+    this._walletScriptsJson,
     this._alloc,
     this._dealloc,
     this._free,
@@ -119,6 +126,10 @@ class DexRustCore {
   final _AddressScriptDart _addressScriptHex;
   final _BuildPaymentDart _buildSignedPaymentJson;
   final _QrRowsDart _qrRowsJson;
+  final _ValidateTwoDart _chainsInit;
+  final void Function() _chainsStop;
+  final _QrRowsDart _checkCoinsJson;
+  final _QrRowsDart _walletScriptsJson;
   final _AllocDart _alloc;
   final _DeallocDart _dealloc;
   final _FreeFnDart _free;
@@ -171,6 +182,18 @@ class DexRustCore {
             .asFunction<_BuildPaymentDart>(),
         lib
             .lookup<NativeFunction<_QrRowsNative>>('dex_qr_rows_json')
+            .asFunction<_QrRowsDart>(),
+        lib
+            .lookup<NativeFunction<_ValidateTwoNative>>('dex_chains_init')
+            .asFunction<_ValidateTwoDart>(),
+        lib
+            .lookup<NativeFunction<Void Function()>>('dex_chains_stop')
+            .asFunction<void Function()>(),
+        lib
+            .lookup<NativeFunction<_QrRowsNative>>('dex_check_coins_json')
+            .asFunction<_QrRowsDart>(),
+        lib
+            .lookup<NativeFunction<_QrRowsNative>>('dex_wallet_scripts_json')
             .asFunction<_QrRowsDart>(),
         lib
             .lookup<NativeFunction<_AllocNative>>('dex_alloc')
@@ -346,6 +369,26 @@ class DexRustCore {
     });
   }
 
+  /// Says where the phone keeps the block headers it checks coins against.
+  bool chainsInit(String dir, {String network = 'mainnet'}) => _withCString(
+    dir,
+    (dPtr) => _withCString(network, (nPtr) => _chainsInit(dPtr, nPtr) != 0),
+  );
+
+  void chainsStop() => _chainsStop();
+
+  Map<String, dynamic>? _json(_QrRowsDart call, String request) {
+    return _withCString(request, (reqPtr) {
+      final ptr = call(reqPtr);
+      if (ptr == nullptr) return null;
+      return jsonDecode(_readAndFreeCString(ptr, _free)) as Map<String, dynamic>;
+    });
+  }
+
+  Map<String, dynamic>? checkCoins(String request) => _json(_checkCoinsJson, request);
+
+  Map<String, dynamic>? walletScripts(String request) => _json(_walletScriptsJson, request);
+
   List<String> qrRows(String text) {
     return _withCString(text, (tPtr) {
       final ptr = _qrRowsJson(tPtr);
@@ -356,3 +399,15 @@ class DexRustCore {
     });
   }
 }
+
+// Top-level, so that only the request string travels to the background isolate. The work is slow
+// enough to drop frames if it ran on the UI thread.
+
+Future<Map<String, dynamic>?> checkCoinsInBackground(String request) =>
+    Isolate.run(() => DexRustCore.tryOpen()?.checkCoins(request));
+
+Future<void> chainsStopInBackground() =>
+    Isolate.run(() => DexRustCore.tryOpen()?.chainsStop());
+
+Future<Map<String, dynamic>?> walletScriptsInBackground(String request) =>
+    Isolate.run(() => DexRustCore.tryOpen()?.walletScripts(request));

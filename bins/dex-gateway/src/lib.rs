@@ -12,5 +12,6 @@ pub mod market;
 pub mod push;
 pub mod relay;
 pub mod server;
+pub mod tls;
 pub mod sync;
 pub mod watchtower;

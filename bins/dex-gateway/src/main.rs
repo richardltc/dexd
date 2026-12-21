@@ -22,6 +22,10 @@ struct Args {
     /// Listen address for HTTPS/WSS clients (use 127.0.0.1:7660 behind Caddy, or 0.0.0.0:7660 standalone).
     #[arg(long, default_value = "0.0.0.0:7660")]
     listen: SocketAddr,
+    /// Serve HTTPS with the gateway's own certificate, made on first start and kept in `--datadir`.
+    /// For a gateway reached by IP address: apps pin the fingerprint it logs at each start.
+    #[arg(long, requires = "datadir")]
+    tls: bool,
     /// Directory for persistent gateway state (watchtower jobs, script index).
     #[arg(long)]
     datadir: Option<PathBuf>,
@@ -36,6 +40,10 @@ struct Args {
     /// When omitted, `--auto-peers` syncs every supported coin.
     #[arg(long = "sync-coin")]
     sync_coins: Vec<String>,
+    /// Lean mode: persist only UTXOs and history matching watched scripts (registered via
+    /// `chain.watch`, `chain.utxos`, or `chain.history`). Keeps disk usage under ~20 MB even with BTC.
+    #[arg(long = "watch-only")]
+    watch_only: bool,
     /// Optional repeatable starting checkpoint so sync skips historical blocks, e.g.
     /// `--start-height LTC=2850000:<64-hex-block-hash>`.
     #[arg(long = "start-height")]
@@ -46,6 +54,22 @@ struct Args {
     /// Path to `dexd`'s `rpc.cookie` bearer token file (used with `--dexd-rpc`).
     #[arg(long = "dexd-cookie")]
     dexd_cookie: Option<PathBuf>,
+}
+
+/// Ctrl+C, or the SIGTERM a service manager sends. Ending without closing the index makes the next
+/// start repair it, which takes minutes on a large one.
+async fn stop_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate())?;
+        tokio::select! {
+            r = tokio::signal::ctrl_c() => r,
+            _ = term.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
 }
 
 fn parse_peer_arg(raw: &str) -> Result<(CoinId, SocketAddr), String> {
@@ -100,6 +124,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         None => dex_gateway::server::GatewayState::new(network),
     };
+
+    if args.watch_only {
+        tracing::info!("watch-only mode enabled: persisting only watched script UTXOs and history");
+        state.set_watch_only(true);
+    }
 
     for (coin, height, hash) in start_heights {
         tracing::info!(coin = coin.ticker(), height, hash = %hex::encode(hash), "setting P2P sync start checkpoint");
@@ -194,9 +223,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    let (handle, local) = dex_gateway::server::serve(state, args.listen).await?;
-    tracing::info!(%network, listen = %local, "dex-gateway listening");
-    tokio::signal::ctrl_c().await?;
+    let (handle, local) = match args.datadir.as_ref().filter(|_| args.tls) {
+        Some(dir) => {
+            let identity = dex_gateway::tls::load_or_create(dir)?;
+            let served = dex_gateway::tls::serve(state, args.listen, &identity).await?;
+            // not through the log: the owner needs this whatever the log level
+            eprintln!("HTTPS certificate fingerprint (enter it in the app): {}", identity.fingerprint);
+            served
+        }
+        None => dex_gateway::server::serve(state, args.listen).await?,
+    };
+    tracing::info!(%network, listen = %local, tls = args.tls, "dex-gateway listening");
+    stop_signal().await?;
     tracing::info!("shutdown signal received");
     let _ = handle.stop();
     handle.stopped().await;

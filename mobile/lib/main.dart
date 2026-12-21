@@ -94,6 +94,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
   String? _settingsPath;
   String _gatewayUrl = 'http://127.0.0.1:7660';
   String _webhookUrl = '';
+  String _gatewayPin = '';
   bool _singleHomeGateway = false;
   bool _walletExists = false;
   bool _backupConfirmed = false;
@@ -103,8 +104,15 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
   DateTime? _pausedAt;
   Map<String, int> _addressIndexes = const {};
   String? _walletWords;
-  /// Scripts of the change addresses per coin, derived once per unlock.
-  final Map<String, List<String>> _changeScripts = {};
+  /// Scripts of the receive and change addresses per coin, derived once per unlock.
+  final Map<String, (List<String>, List<String>)> _scripts = {};
+  /// Per coin, what could not be checked and why.
+  Map<String, String> _checkNotes = const {};
+  Timer? _recheck;
+  /// Grows while headers are still arriving, so waiting does not hammer the gateway.
+  int _recheckSecs = 3;
+  Timer? _stopChains;
+  bool _inBackground = false;
   Map<String, String> _addresses = const {};
   Map<String, BigInt> _confirmedBalances = const {};
   Map<String, BigInt> _pendingBalances = const {};
@@ -128,6 +136,8 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _balanceTimer?.cancel();
+    _recheck?.cancel();
+    _stopChains?.cancel();
     super.dispose();
   }
 
@@ -135,7 +145,21 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.paused || state == AppLifecycleState.inactive) {
       _pausedAt ??= DateTime.now();
+    }
+    if (state == AppLifecycleState.paused) {
+      // In the background nothing is polled. Header connections are kept for a short while, so that
+      // switching to another app and back costs nothing.
+      _inBackground = true;
+      _recheck?.cancel();
+      _stopChains?.cancel();
+      _stopChains = Timer(const Duration(minutes: 2), chainsStopInBackground);
     } else if (state == AppLifecycleState.resumed) {
+      _stopChains?.cancel();
+      if (_inBackground) {
+        _inBackground = false;
+        _recheckSecs = 3;
+        unawaited(_refreshBalances());
+      }
       final pausedAt = _pausedAt;
       _pausedAt = null;
       if (pausedAt != null && _walletWords != null && _autoLockMinutes > 0) {
@@ -152,9 +176,11 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       final dir = await _appChannel.invokeMethod<String>('getFilesDir');
       if (dir == null || dir.isEmpty) return;
       final walletPath = '$dir/wallet.dexw';
+      core?.chainsInit(dir);
       final settingsPath = '$dir/settings.json';
       String savedUrl = _gatewayUrl;
       String savedWebhook = _webhookUrl;
+      String savedPin = _gatewayPin;
       bool savedHome = _singleHomeGateway;
       int savedAutoLock = _autoLockMinutes;
       final savedIndexes = <String, int>{};
@@ -166,6 +192,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
             ? (map['gateway_url'] as String).trim()
             : savedUrl;
         savedWebhook = (map['push_webhook'] as String?) ?? '';
+        savedPin = (map['gateway_pin'] as String?) ?? '';
         savedHome = (map['single_home_gateway'] as bool?) ?? false;
         savedAutoLock = (map['auto_lock_mins'] as num?)?.toInt() ?? 5;
         final rawIdx = map['address_indexes'];
@@ -188,6 +215,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
         _settingsPath = settingsPath;
         _gatewayUrl = savedUrl;
         _webhookUrl = savedWebhook;
+        _gatewayPin = savedPin;
         _singleHomeGateway = savedHome;
         _autoLockMinutes = savedAutoLock;
         _addressIndexes = savedIndexes;
@@ -201,7 +229,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       if (savedUrl.isNotEmpty && savedUrl != 'http://127.0.0.1:7660') {
         final uri = Uri.tryParse(savedUrl);
         if (uri != null && uri.hasScheme && uri.host.isNotEmpty) {
-          final client = GatewayClient(endpoint: uri);
+          final client = GatewayClient(endpoint: uri, pin: _gatewayPin);
           try {
             final info = await client.info();
             final tips = <String, ChainTip?>{};
@@ -234,6 +262,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       await File(path).writeAsString(jsonEncode({
         'gateway_url': _gatewayUrl,
         'push_webhook': _webhookUrl,
+        'gateway_pin': _gatewayPin,
         'single_home_gateway': _singleHomeGateway,
         'auto_lock_mins': _autoLockMinutes,
         'address_indexes': _addressIndexes,
@@ -244,11 +273,13 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
   Future<void> _saveSettings({
     required String gatewayUrl,
     required String webhookUrl,
+    required String gatewayPin,
     required bool singleHomeGateway,
   }) async {
     setState(() {
       _gatewayUrl = gatewayUrl;
       _webhookUrl = webhookUrl;
+      _gatewayPin = gatewayPin;
       _singleHomeGateway = singleHomeGateway;
     });
     await _persistSettings();
@@ -275,7 +306,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
   }
 
   Future<void> _refreshBalances({bool rescan = false}) async {
-    if (_syncingBalances) return;
+    if (_syncingBalances || _inBackground) return;
     final uri = Uri.tryParse(_gatewayUrl.trim());
     if (uri == null || !uri.hasScheme || uri.host.isEmpty) return;
     final words = _walletWords;
@@ -284,7 +315,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
     if (mounted) {
       setState(() => _syncingBalances = true);
     }
-    final client = GatewayClient(endpoint: uri);
+    final client = GatewayClient(endpoint: uri, pin: _gatewayPin);
     final nextTips = Map<String, ChainTip?>.from(_tips);
     final nextConfirmed = Map<String, BigInt>.from(_confirmedBalances);
     final nextPending = Map<String, BigInt>.from(_pendingBalances);
@@ -292,6 +323,8 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
     final nextHistory = <GatewayTxHistoryItem>[];
     final nextIndexes = Map<String, int>.from(_addressIndexes);
     final nextAddresses = Map<String, String>.from(_addresses);
+    final nextNotes = Map<String, String>.from(_checkNotes);
+    var waitingForHeaders = false;
     var discoveredNew = false;
     try {
       for (final (ticker, _) in _supportedCoins) {
@@ -301,38 +334,65 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
         if (!canScanWallet) continue;
         final currentIdx = nextIndexes[ticker] ?? 0;
         final maxIdx = rescan ? currentIdx + 5 : currentIdx;
-        final scripts = <String>[];
-        final scriptToIdx = <String, int>{};
-        for (var i = 0; i <= maxIdx; i++) {
-          final addr = core.receiveAddress(words: words, coin: ticker, index: i);
-          if (addr.isEmpty) continue;
-          final scriptHex = core.addressScriptHex(coin: ticker, address: addr);
-          if (scriptHex == null || scriptHex.isEmpty) continue;
-          scripts.add(scriptHex);
-          scriptToIdx[scriptHex] = i;
+        // Receive addresses, and the change addresses that payments leave change on.
+        var derived = _scripts[ticker];
+        if (derived == null || derived.$1.length <= maxIdx) {
+          final reply = await walletScriptsInBackground(jsonEncode({
+            'words': words,
+            'coin': ticker,
+            'network': 'mainnet',
+            'receive': maxIdx + 1,
+            'change': _changeAddressCount,
+          }));
+          // the wallet may have been locked while this ran
+          if (reply == null || _walletWords != words) continue;
+          derived = (
+            (reply['receive'] as List<dynamic>).cast<String>(),
+            (reply['change'] as List<dynamic>).cast<String>(),
+          );
+          _scripts[ticker] = derived;
         }
+        final scriptToIdx = <String, int>{
+          for (var i = 0; i <= maxIdx; i++) derived.$1[i]: i,
+        };
+        final scripts = <String>[...scriptToIdx.keys, ...derived.$2];
         if (scripts.isEmpty) continue;
-        // change from payments lands on the change addresses, so they are watched too
-        final changeScripts = _changeScripts.putIfAbsent(ticker, () {
-          final out = <String>[];
-          for (var i = 0; i < _changeAddressCount; i++) {
-            final addr = core.changeAddress(words: words, coin: ticker, index: i);
-            final hex = addr.isEmpty ? null : core.addressScriptHex(coin: ticker, address: addr);
-            if (hex != null && hex.isNotEmpty) out.add(hex);
-          }
-          return out;
-        });
-        scripts.addAll(changeScripts);
         try {
           final utxos = await client.chainUtxos(ticker, scripts);
           var confirmed = BigInt.zero;
           var pending = BigInt.zero;
           final confirmedList = <GatewayUtxo>[];
           var highestUsed = currentIdx;
+          // only coins this phone has checked against the block headers can be spent
+          final check = utxos.isEmpty
+              ? null
+              : await checkCoinsInBackground(jsonEncode({
+                  'coin': ticker,
+                  'coins': [for (final u in utxos) u.toCheck()],
+                }));
+          final checked = <String, Map<String, dynamic>>{
+            for (final c in (check?['checked'] as List<dynamic>? ?? const []))
+              '${c['txid']}:${c['vout']}': c as Map<String, dynamic>,
+          };
+          final rejected = (check?['rejected'] as num?)?.toInt() ?? 0;
+          final waiting = (check?['waiting'] as num?)?.toInt() ?? (check == null ? utxos.length : 0);
+          final tooOld = (check?['too_old'] as num?)?.toInt() ?? 0;
+          final noProof = (check?['no_proof'] as num?)?.toInt() ?? 0;
+          waitingForHeaders = waitingForHeaders || waiting > 0;
+          final notes = [
+            if (waiting > 0) 'Still checking $waiting of ${utxos.length} coins against the $ticker network.',
+            if (rejected > 0) 'Warning: your gateway sent $rejected coin(s) that are not on the $ticker chain. Do not trust it.',
+            if (noProof > 0) 'Your gateway has no proof for $noProof coin(s), so they cannot be checked or spent here.',
+            if (tooOld > 0) '$tooOld coin(s) are too old for this app to check. Spend them with dexd on a computer.',
+          ];
+          nextNotes[ticker] = notes.join(' ');
           for (final u in utxos) {
-            if (u.confirmations >= 1) {
-              confirmed += u.valueUnits;
-              confirmedList.add(u);
+            final ok = checked['${u.txid}:${u.vout}'];
+            if (ok != null) {
+              final value = BigInt.parse(ok['value_units'] as String);
+              final depth = (ok['confirmations'] as num).toInt();
+              confirmed += value;
+              confirmedList.add(u.checked(value, depth));
             } else {
               pending += u.valueUnits;
             }
@@ -369,6 +429,13 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       });
     } finally {
       client.close();
+      _recheck?.cancel();
+      if (waitingForHeaders && mounted && _walletWords != null && !_inBackground) {
+        _recheck = Timer(Duration(seconds: _recheckSecs), _refreshBalances);
+        _recheckSecs = _recheckSecs >= 15 ? 30 : _recheckSecs * 2;
+      } else if (!waitingForHeaders) {
+        _recheckSecs = 3;
+      }
       if (discoveredNew) {
         await _persistSettings();
       }
@@ -378,6 +445,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
           if (canScanWallet) {
             _confirmedBalances = nextConfirmed;
             _pendingBalances = nextPending;
+            _checkNotes = nextNotes;
             _confirmedUtxos = nextUtxos;
             _txHistory = nextHistory;
             _addressIndexes = nextIndexes;
@@ -830,7 +898,9 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
   void _lockWallet() {
     setState(() {
       _walletWords = null;
-      _changeScripts.clear();
+      _scripts.clear();
+      _checkNotes = const {};
+      _recheck?.cancel();
       _addresses = const {};
       _confirmedBalances = const {};
       _pendingBalances = const {};
@@ -844,7 +914,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
     if (uri == null || !uri.hasScheme || uri.host.isEmpty) {
       throw StateError('Configure a valid gateway URL in Settings first.');
     }
-    final client = GatewayClient(endpoint: uri);
+    final client = GatewayClient(endpoint: uri, pin: _gatewayPin);
     try {
       final txid = await client.chainBroadcast(coin, txRawHex);
       unawaited(_refreshBalances());
@@ -876,6 +946,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
         addressIndexes: _addressIndexes,
         confirmedBalances: _confirmedBalances,
         pendingBalances: _pendingBalances,
+        checkNotes: _checkNotes,
         confirmedUtxos: _confirmedUtxos,
         txHistory: _txHistory,
         syncingBalances: _syncingBalances,
@@ -896,6 +967,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       _SettingsTab(
         initialUrl: _gatewayUrl,
         initialWebhook: _webhookUrl,
+        initialPin: _gatewayPin,
         initialSingleHomeGateway: _singleHomeGateway,
         initialConnected: _gatewayInfo != null,
         onSaveSettings: _saveSettings,
@@ -1430,6 +1502,7 @@ class _WalletTab extends StatelessWidget {
     required this.addressIndexes,
     required this.confirmedBalances,
     required this.pendingBalances,
+    required this.checkNotes,
     required this.confirmedUtxos,
     required this.txHistory,
     required this.syncingBalances,
@@ -1459,6 +1532,7 @@ class _WalletTab extends StatelessWidget {
   final Map<String, int> addressIndexes;
   final Map<String, BigInt> confirmedBalances;
   final Map<String, BigInt> pendingBalances;
+  final Map<String, String> checkNotes;
   final Map<String, List<GatewayUtxo>> confirmedUtxos;
   final List<GatewayTxHistoryItem> txHistory;
   final bool syncingBalances;
@@ -1835,7 +1909,7 @@ class _WalletTab extends StatelessWidget {
         ),
         const SizedBox(height: 4),
         Text(
-          'Keys stay encrypted on this device. Balances come from your gateway and are not independently checked.',
+          'Keys stay encrypted on this device. Each coin is checked against block headers this phone gets from the coin\'s own network. History and offers come from your gateway.',
           style: textTheme.bodyMedium?.copyWith(
             color: Theme.of(context).colorScheme.onSurfaceVariant,
           ),
@@ -2060,7 +2134,7 @@ class _WalletTab extends StatelessWidget {
                         ),
                         if ((pendingBalances[ticker] ?? BigInt.zero) > BigInt.zero)
                           Text(
-                            '+${formatUnits(pendingBalances[ticker]!)} pending',
+                            '+${formatUnits(pendingBalances[ticker]!)} not checked yet',
                             style: textTheme.bodySmall?.copyWith(
                               color: Theme.of(context).colorScheme.primary,
                               fontSize: 11,
@@ -2070,6 +2144,8 @@ class _WalletTab extends StatelessWidget {
                       ],
                     ),
                   ),
+                  if ((checkNotes[ticker] ?? '').isNotEmpty)
+                    Text(checkNotes[ticker]!, style: textTheme.bodySmall),
                   const SizedBox(height: 6),
                   Row(
                     children: [
@@ -2456,6 +2532,7 @@ class _SettingsTab extends StatefulWidget {
   const _SettingsTab({
     required this.initialUrl,
     required this.initialWebhook,
+    required this.initialPin,
     required this.initialSingleHomeGateway,
     required this.initialConnected,
     required this.onSaveSettings,
@@ -2464,11 +2541,13 @@ class _SettingsTab extends StatefulWidget {
 
   final String initialUrl;
   final String initialWebhook;
+  final String initialPin;
   final bool initialSingleHomeGateway;
   final bool initialConnected;
   final Future<void> Function({
     required String gatewayUrl,
     required String webhookUrl,
+    required String gatewayPin,
     required bool singleHomeGateway,
   }) onSaveSettings;
   final void Function(
@@ -2484,6 +2563,7 @@ class _SettingsTab extends StatefulWidget {
 class _SettingsTabState extends State<_SettingsTab> {
   late final TextEditingController _urlController;
   late final TextEditingController _webhookController;
+  late final TextEditingController _pinController;
   late bool _singleHomeGateway;
   late _ConnState _connState;
   String? _status;
@@ -2494,6 +2574,7 @@ class _SettingsTabState extends State<_SettingsTab> {
     super.initState();
     _urlController = TextEditingController(text: widget.initialUrl);
     _webhookController = TextEditingController(text: widget.initialWebhook);
+    _pinController = TextEditingController(text: widget.initialPin);
     _singleHomeGateway = widget.initialSingleHomeGateway;
     _connState = widget.initialConnected ? _ConnState.connected : _ConnState.needsCheck;
   }
@@ -2508,12 +2589,14 @@ class _SettingsTabState extends State<_SettingsTab> {
   void dispose() {
     _urlController.dispose();
     _webhookController.dispose();
+    _pinController.dispose();
     super.dispose();
   }
 
   Future<void> _persist() => widget.onSaveSettings(
         gatewayUrl: _urlController.text.trim(),
         webhookUrl: _webhookController.text.trim(),
+        gatewayPin: _pinController.text.trim(),
         singleHomeGateway: _singleHomeGateway,
       );
 
@@ -2530,8 +2613,16 @@ class _SettingsTabState extends State<_SettingsTab> {
       });
       return;
     }
+    final pin = _pinController.text.trim();
+    if (pin.isNotEmpty && normalizePin(pin) == null) {
+      setState(() {
+        _connState = _ConnState.failed;
+        _status = pinRule;
+      });
+      return;
+    }
     await _persist();
-    final client = GatewayClient(endpoint: uri);
+    final client = GatewayClient(endpoint: uri, pin: _pinController.text.trim());
     try {
       final info = await client.info();
       final tips = <String, ChainTip?>{};
@@ -2566,7 +2657,9 @@ class _SettingsTabState extends State<_SettingsTab> {
       widget.onConnected(null, const {}, const []);
       setState(() {
         _connState = _ConnState.failed;
-        _status = 'Could not reach gateway: $e';
+        _status = e is HandshakeException && pin.isEmpty
+            ? 'This gateway uses its own certificate. Enter its fingerprint below, as the gateway prints it.'
+            : 'Could not reach gateway: $e';
       });
     } finally {
       client.close();
@@ -2582,7 +2675,7 @@ class _SettingsTabState extends State<_SettingsTab> {
         Text('Gateways', style: textTheme.headlineSmall),
         const SizedBox(height: 4),
         Text(
-          'The app uses one gateway and trusts what it reports about balances and offers. Use one you trust, over https://.',
+          'The phone checks that your coins are on the chain. It still relies on the gateway to list all of them, to say they are unspent, and for history and offers.',
           style: textTheme.bodyMedium?.copyWith(
             color: Theme.of(context).colorScheme.onSurfaceVariant,
           ),
@@ -2593,6 +2686,21 @@ class _SettingsTabState extends State<_SettingsTab> {
           onChanged: (_) => _markNeedsCheck(),
           decoration: const InputDecoration(
             labelText: 'Gateway URL',
+            border: OutlineInputBorder(),
+          ),
+        ),
+        const SizedBox(height: 8),
+        TextField(
+          controller: _pinController,
+          onChanged: (_) => _markNeedsCheck(),
+          autocorrect: false,
+          enableSuggestions: false,
+          maxLines: 2,
+          minLines: 1,
+          decoration: const InputDecoration(
+            labelText: 'Certificate fingerprint',
+            helperText: 'Required for a gateway reached by IP address. Leave empty only if it has a domain name with a normal certificate.',
+            helperMaxLines: 3,
             border: OutlineInputBorder(),
           ),
         ),

@@ -56,7 +56,21 @@ Use standalone mode for:
 
 ---
 
+## Standalone with HTTPS by IP address (no domain, no proxy)
+
+Add `--tls` (needs `--datadir`):
+
+```bash
+./target/release/dex-gateway --network mainnet --listen 0.0.0.0:7660 --datadir /var/lib/dex-gateway --tls
+```
+
+On first start the gateway makes its own certificate (`gateway-cert.der`, `gateway-key.der`, the key owner-only) and logs its SHA-256 fingerprint at every start. In the app enter `https://<ip>:7660` and that fingerprint. The app then trusts that certificate only.
+
+Copy the fingerprint from the server's own log, over SSH or another channel you trust, not from what a browser shows. The gateway never replaces the certificate by itself: keep the two files with your backups, or every app has to be given the new fingerprint.
+
 ## Quick health check
+
+With `--tls`, use `curl -k https://…`.
 
 ```bash
 curl -s http://127.0.0.1:7660/ \

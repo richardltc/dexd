@@ -4,10 +4,11 @@
 //! using compact binary encodings so gateway restarts resume from the exact last committed block
 //! in milliseconds instead of re-syncing from an older checkpoint.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use dex_chain::OutPoint;
+use crate::index::TxProof;
 use dex_chain::params::Hash32;
 use dex_chain::tx::Txid;
 use dex_spv::header::BlockHeader;
@@ -19,6 +20,10 @@ const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("index_met
 const UTXOS_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("index_utxos");
 const SCRIPT_UTXOS_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("index_script_utxos");
 const HISTORY_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("index_history");
+const WATCHED_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("index_watched");
+/// Coin tag and txid to the transaction and its Merkle branch, for transactions with unspent outputs.
+/// Phones check every coin against this, long after the block has left memory.
+const PROOFS_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("index_proofs");
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -54,6 +59,7 @@ pub struct BlockDelta {
     pub created_utxos: Vec<StoredUtxo>,
     pub spent_outpoints: Vec<OutPoint>,
     pub history_entries: Vec<StoredHistory>,
+    pub proofs: Vec<(Txid, TxProof)>,
 }
 
 /// Snapshot loaded from `index.redb` on gateway startup for one coin.
@@ -72,6 +78,34 @@ fn coin_tag(coin: CoinId) -> u8 {
         CoinId::Divi => 4,
         CoinId::Pec => 5,
     }
+}
+
+fn proof_key(coin: CoinId, txid: &Txid) -> [u8; 33] {
+    let mut k = [0u8; 33];
+    k[0] = coin_tag(coin);
+    k[1..].copy_from_slice(&txid.0);
+    k
+}
+
+/// height, tx_index, branch length, branch, transaction.
+fn encode_proof(p: &TxProof) -> Vec<u8> {
+    let mut v = Vec::with_capacity(12 + 32 * p.merkle_branch.len() + p.tx_raw.len());
+    v.extend_from_slice(&p.height.to_le_bytes());
+    v.extend_from_slice(&p.tx_index.to_le_bytes());
+    v.extend_from_slice(&(p.merkle_branch.len() as u32).to_le_bytes());
+    for h in &p.merkle_branch {
+        v.extend_from_slice(h);
+    }
+    v.extend_from_slice(&p.tx_raw);
+    v
+}
+
+fn decode_proof(v: &[u8]) -> Option<TxProof> {
+    let word = |i: usize| v.get(i..i + 4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes);
+    let (height, tx_index, n) = (word(0)?, word(4)?, word(8)? as usize);
+    let end = 12usize.checked_add(n.checked_mul(32)?)?;
+    let merkle_branch = v.get(12..end)?.chunks_exact(32).filter_map(|c| c.try_into().ok()).collect();
+    Some(TxProof { tx_raw: v[end..].to_vec(), height, tx_index, merkle_branch })
 }
 
 fn utxo_key(coin: CoinId, outpoint: &OutPoint) -> [u8; 37] {
@@ -250,8 +284,58 @@ impl IndexStore {
         let _ = txn.open_table(UTXOS_TABLE).map_err(|e| StoreError::Storage(e.to_string()))?;
         let _ = txn.open_table(SCRIPT_UTXOS_TABLE).map_err(|e| StoreError::Storage(e.to_string()))?;
         let _ = txn.open_table(HISTORY_TABLE).map_err(|e| StoreError::Storage(e.to_string()))?;
+        let _ = txn.open_table(WATCHED_TABLE).map_err(|e| StoreError::Storage(e.to_string()))?;
+        let _ = txn.open_table(PROOFS_TABLE).map_err(|e| StoreError::Storage(e.to_string()))?;
         txn.commit().map_err(|e| StoreError::Storage(e.to_string()))?;
         Ok(Self { db })
+    }
+
+    /// Persists watched script pubkeys for `coin` (used by `--watch-only` mode).
+    pub fn add_watched_scripts(&self, coin: CoinId, scripts: &[&[u8]]) -> Result<(), StoreError> {
+        if scripts.is_empty() {
+            return Ok(());
+        }
+        let tag = coin_tag(coin);
+        let txn = self.db.begin_write().map_err(|e| StoreError::Storage(e.to_string()))?;
+        {
+            let mut watched = txn
+                .open_table(WATCHED_TABLE)
+                .map_err(|e| StoreError::Storage(e.to_string()))?;
+            for script in scripts {
+                let mut key = Vec::with_capacity(1 + script.len());
+                key.push(tag);
+                key.extend_from_slice(script);
+                watched
+                    .insert(key.as_slice(), &[][..])
+                    .map_err(|e| StoreError::Storage(e.to_string()))?;
+            }
+        }
+        txn.commit().map_err(|e| StoreError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Loads all persisted watched script pubkeys grouped by coin.
+    pub fn load_watched_scripts(&self, coins: &[CoinId]) -> Result<HashMap<CoinId, HashSet<Vec<u8>>>, StoreError> {
+        let mut tag_to_coin = HashMap::new();
+        let mut out = HashMap::new();
+        for &coin in coins {
+            tag_to_coin.insert(coin_tag(coin), coin);
+            out.insert(coin, HashSet::new());
+        }
+        let txn = self.db.begin_read().map_err(|e| StoreError::Storage(e.to_string()))?;
+        let watched = txn
+            .open_table(WATCHED_TABLE)
+            .map_err(|e| StoreError::Storage(e.to_string()))?;
+        for row in watched.iter().map_err(|e| StoreError::Storage(e.to_string()))? {
+            let (k, _) = row.map_err(|e| StoreError::Storage(e.to_string()))?;
+            let kb = k.value();
+            if let Some(&coin) = kb.first().and_then(|t| tag_to_coin.get(t))
+                && let Some(set) = out.get_mut(&coin)
+            {
+                set.insert(kb[1..].to_vec());
+            }
+        }
+        Ok(out)
     }
 
     /// Loads only the tiny per-coin tip headers (~117 bytes each) — zero UTXO/history RAM bloat.
@@ -299,6 +383,14 @@ impl IndexStore {
             }
         }
         Ok(out)
+    }
+
+    /// The stored proof for `txid`, while it has an unspent output.
+    pub fn tx_proof(&self, coin: CoinId, txid: &Txid) -> Result<Option<TxProof>, StoreError> {
+        let txn = self.db.begin_read().map_err(|e| StoreError::Storage(e.to_string()))?;
+        let table = txn.open_table(PROOFS_TABLE).map_err(|e| StoreError::Storage(e.to_string()))?;
+        let row = table.get(proof_key(coin, txid).as_slice()).map_err(|e| StoreError::Storage(e.to_string()))?;
+        Ok(row.and_then(|v| decode_proof(v.value())))
     }
 
     /// Range-queries confirmed history entries matching `scripts` directly from `redb` (~0 RAM).
@@ -394,8 +486,14 @@ impl IndexStore {
                 .open_table(SCRIPT_UTXOS_TABLE)
                 .map_err(|e| StoreError::Storage(e.to_string()))?;
             let mut history = txn.open_table(HISTORY_TABLE).map_err(|e| StoreError::Storage(e.to_string()))?;
+            let mut proofs = txn.open_table(PROOFS_TABLE).map_err(|e| StoreError::Storage(e.to_string()))?;
 
             for d in deltas {
+                for (txid, proof) in &d.proofs {
+                    proofs
+                        .insert(proof_key(coin, txid).as_slice(), encode_proof(proof).as_slice())
+                        .map_err(|e| StoreError::Storage(e.to_string()))?;
+                }
                 for op in &d.spent_outpoints {
                     let k = utxo_key(coin, op);
                     if let Some(prev) = utxos.remove(k.as_slice()).map_err(|e| StoreError::Storage(e.to_string()))?
@@ -425,6 +523,20 @@ impl IndexStore {
                     history
                         .insert(k.as_slice(), v.as_slice())
                         .map_err(|e| StoreError::Storage(e.to_string()))?;
+                }
+                for op in &d.spent_outpoints {
+                    let first = utxo_key(coin, &OutPoint { txid: op.txid, vout: 0 });
+                    let last = utxo_key(coin, &OutPoint { txid: op.txid, vout: u32::MAX });
+                    let unspent_left = utxos
+                        .range(first.as_slice()..=last.as_slice())
+                        .map_err(|e| StoreError::Storage(e.to_string()))?
+                        .next()
+                        .is_some();
+                    if !unspent_left {
+                        proofs
+                            .remove(proof_key(coin, &op.txid).as_slice())
+                            .map_err(|e| StoreError::Storage(e.to_string()))?;
+                    }
                 }
                 if let Some(ref hdr) = d.header {
                     let v = encode_meta(d.height, hdr);
@@ -536,6 +648,7 @@ mod tests {
                 .commit_deltas(
                     CoinId::Divi,
                     &[BlockDelta {
+                        proofs: Vec::new(),
                         height: 100,
                         header: Some(hdr.clone()),
                         created_utxos: vec![utxo.clone()],
@@ -552,5 +665,24 @@ mod tests {
         assert_eq!(snap.tip, Some((100, hdr)));
         assert_eq!(snap.utxos, vec![utxo]);
         assert_eq!(snap.history, vec![hist]);
+    }
+
+    #[test]
+    fn a_proof_is_kept_until_the_last_output_of_its_transaction_is_spent() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = IndexStore::open(&dir.path().join("index.redb")).unwrap();
+        let txid = Txid([4; 32]);
+        let out = |vout| StoredUtxo { outpoint: OutPoint { txid, vout }, value: Amount(5), height: 9, coinbase: false, script_pubkey: vec![0x51] };
+        let proof = TxProof { tx_raw: vec![1, 2, 3], height: 9, tx_index: 1, merkle_branch: vec![[7; 32], [8; 32]] };
+        let created = BlockDelta { height: 9, created_utxos: vec![out(0), out(1)], proofs: vec![(txid, proof.clone())], ..Default::default() };
+        store.commit_deltas(CoinId::Ltc, &[created]).unwrap();
+        assert_eq!(store.tx_proof(CoinId::Ltc, &txid).unwrap().map(|p| (p.tx_raw, p.height, p.tx_index, p.merkle_branch)), Some((proof.tx_raw, 9, 1, proof.merkle_branch)));
+        assert!(store.tx_proof(CoinId::Rdd, &txid).unwrap().is_none());
+
+        let spend = |vout| BlockDelta { height: 10, spent_outpoints: vec![OutPoint { txid, vout }], ..Default::default() };
+        store.commit_deltas(CoinId::Ltc, &[spend(0)]).unwrap();
+        assert!(store.tx_proof(CoinId::Ltc, &txid).unwrap().is_some(), "one output is still unspent");
+        store.commit_deltas(CoinId::Ltc, &[spend(1)]).unwrap();
+        assert!(store.tx_proof(CoinId::Ltc, &txid).unwrap().is_none());
     }
 }

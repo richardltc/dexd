@@ -134,4 +134,50 @@ void main() {
     }
   });
 
+
+  group('certificate pinning', () {
+    Future<HttpServer> server(String name, List<String> seen) async {
+      final context = SecurityContext()
+        ..useCertificateChain('test/certs/$name.crt')
+        ..usePrivateKey('test/certs/$name.key');
+      final s = await HttpServer.bindSecure('127.0.0.1', 0, context);
+      s.listen((request) async {
+        seen.add(await utf8.decoder.bind(request).join());
+        request.response.write(jsonEncode({'jsonrpc': '2.0', 'id': 1, 'result': {'pairs': []}}));
+        await request.response.close();
+      });
+      addTearDown(() => s.close(force: true));
+      return s;
+    }
+
+    // test/certs/pinned.crt
+    const pin = 'A578C6BF1D70594F4C3612179460EED50032ECE255D367878FEDE7A8ECA0E09F';
+
+    test('the pinned certificate is accepted, colons and all', () async {
+      final seen = <String>[];
+      final s = await server('pinned', seen);
+      final spaced = [for (var i = 0; i < pin.length; i += 2) pin.substring(i, i + 2)].join(':');
+      final client = GatewayClient(endpoint: Uri.parse('https://127.0.0.1:${s.port}'), pin: spaced);
+      expect(await client.marketPairs(), isEmpty);
+      expect(seen, hasLength(1));
+      client.close();
+    });
+
+    test('any other certificate is refused before anything is sent', () async {
+      final seen = <String>[];
+      final s = await server('other', seen);
+      final client = GatewayClient(endpoint: Uri.parse('https://127.0.0.1:${s.port}'), pin: pin);
+      await expectLater(client.marketPairs(), throwsA(isA<HandshakeException>()));
+      expect(seen, isEmpty);
+      client.close();
+    });
+
+    test('without a pin a self-signed certificate is refused', () async {
+      final s = await server('pinned', []);
+      final client = GatewayClient(endpoint: Uri.parse('https://127.0.0.1:${s.port}'));
+      await expectLater(client.marketPairs(), throwsA(isA<HandshakeException>()));
+      client.close();
+    });
+  });
+
 }

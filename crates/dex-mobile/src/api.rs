@@ -104,6 +104,18 @@ pub fn derive_change_address(words: &str, coin: &str, network: &str, index: u32)
     wallet.change_address(c, n, index).map_err(|e| e.to_string())
 }
 
+/// The scripts of the first `receive` receive and `change` change addresses, derived in one pass:
+/// turning the words into keys is slow, so it is done once and not per address.
+pub fn wallet_scripts(words: &str, coin: &str, network: &str, receive: u32, change: u32) -> Result<(Vec<String>, Vec<String>), String> {
+    let c: CoinId = coin.parse().map_err(|e: dex_types::UnknownCoin| e.to_string())?;
+    let n: Network = network.parse().map_err(|e: dex_types::UnknownNetwork| e.to_string())?;
+    let wallet = Wallet::from_words(words).map_err(|e| e.to_string())?;
+    let script = |address: String| address_script_hex(coin, network, &address);
+    let receive = (0..receive.min(200)).map(|i| script(wallet.receive_address(c, n, i).map_err(|e| e.to_string())?)).collect::<Result<_, _>>()?;
+    let change = (0..change.min(200)).map(|i| script(wallet.change_address(c, n, i).map_err(|e| e.to_string())?)).collect::<Result<_, _>>()?;
+    Ok((receive, change))
+}
+
 /// Returns `true` if an encrypted wallet file already exists at `path`.
 pub fn wallet_exists(path: &str) -> bool {
     Keystore::new(path, KdfParams::default()).exists()

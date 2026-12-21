@@ -276,6 +276,7 @@ impl ScriptIndex {
             }
 
             self.tx_proofs.insert(txid, proofs[i].clone());
+            delta.proofs.push((txid, proofs[i].clone()));
         }
 
         self.headers.insert(height, block.header.clone());
