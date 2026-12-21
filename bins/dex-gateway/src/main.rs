@@ -31,6 +31,10 @@ struct Args {
     /// any supported coin without an explicit `--peer` flag.
     #[arg(long = "auto-peers")]
     auto_peers: bool,
+    /// Optional repeatable coin filter for `--auto-peers` (e.g. `--sync-coin DIVI --sync-coin LTC`).
+    /// When omitted, `--auto-peers` syncs every supported coin.
+    #[arg(long = "sync-coin")]
+    sync_coins: Vec<String>,
     /// Optional repeatable starting checkpoint so sync skips historical blocks, e.g.
     /// `--start-height LTC=2850000:<64-hex-block-hash>`.
     #[arg(long = "start-height")]
@@ -121,9 +125,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    let mut allowed_auto_coins = std::collections::BTreeSet::new();
+    for raw in &args.sync_coins {
+        let coin: CoinId = raw.parse()?;
+        allowed_auto_coins.insert(coin);
+    }
+
     if args.auto_peers {
         for coin in state.coins() {
             if explicit_coins.contains(&coin) {
+                continue;
+            }
+            if !allowed_auto_coins.is_empty() && !allowed_auto_coins.contains(&coin) {
                 continue;
             }
             let st = state.clone();
