@@ -148,6 +148,9 @@ impl GatewayState {
             let mut indexes = self.indexes.write().expect("index lock");
             let idx = indexes.get_mut(&coin).ok_or(IndexError::DisconnectedBlock)?;
             idx.apply_block(height, block)?;
+            if idx.undo_len() > crate::index::DEFAULT_MAX_REORG_BLOCKS + 16 {
+                idx.prune(crate::index::DEFAULT_MAX_REORG_BLOCKS);
+            }
             if let Ok(mut cache) = self.tip_cache.write() {
                 cache.insert(
                     coin,

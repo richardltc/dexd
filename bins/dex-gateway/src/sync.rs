@@ -18,7 +18,7 @@ use crate::watchtower::WatchAction;
 
 const CONNECT_WAIT: Duration = Duration::from_secs(10);
 const SEED_LOOKUP_WAIT: Duration = Duration::from_secs(5);
-const BLOCK_BATCH: usize = 16;
+const BLOCK_BATCH: usize = 8;
 
 /// Resolves P2P peer addresses from `coin`'s built-in `dns_seeds` (handling both hostnames and
 /// literal IP addresses). Returns unique socket addresses.

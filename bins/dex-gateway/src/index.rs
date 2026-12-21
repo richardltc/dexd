@@ -4,7 +4,7 @@
 //! so thousands of mobile clients can query balances and verify funding/claim transactions without
 //! Electrum or external coin daemons.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use dex_chain::params::Hash32;
 use dex_chain::{ChainParams, OutPoint, Tx, Txid};
@@ -12,6 +12,13 @@ use dex_spv::header::{Block, BlockHeader, merkle_branch, merkle_root, merkle_roo
 use dex_types::Amount;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+/// Default number of recent blocks retained with full reorg undo data and spend records.
+/// Keeps `dex-gateway` lean on small VPS hosts while safely handling real chain reorgs.
+pub const DEFAULT_MAX_REORG_BLOCKS: usize = 144;
+
+/// Maximum confirmed history entries retained per script (bounds hot/faucet addresses).
+const MAX_HISTORY_PER_SCRIPT: usize = 100;
 
 #[derive(Debug, Error)]
 pub enum IndexError {
@@ -119,7 +126,7 @@ pub struct ScriptIndex {
     by_script: HashMap<Vec<u8>, HashSet<OutPoint>>,
     history_by_script: HashMap<Vec<u8>, Vec<ScriptTxEntry>>,
     spends: HashMap<OutPoint, Txid>,
-    undo: Vec<BlockUndo>,
+    undo: VecDeque<BlockUndo>,
 }
 
 impl ScriptIndex {
@@ -132,7 +139,7 @@ impl ScriptIndex {
             by_script: HashMap::new(),
             history_by_script: HashMap::new(),
             spends: HashMap::new(),
-            undo: Vec::new(),
+            undo: VecDeque::new(),
         }
     }
 
@@ -224,12 +231,17 @@ impl ScriptIndex {
             }
 
             for (script, delta_units) in tx_deltas {
-                self.history_by_script.entry(script.clone()).or_default().push(ScriptTxEntry {
+                let entries = self.history_by_script.entry(script.clone()).or_default();
+                entries.push(ScriptTxEntry {
                     txid,
                     height,
                     delta_units,
                     timestamp: block_time,
                 });
+                if entries.len() > MAX_HISTORY_PER_SCRIPT {
+                    let excess = entries.len() - MAX_HISTORY_PER_SCRIPT;
+                    entries.drain(0..excess);
+                }
                 history_scripts.push(script);
             }
 
@@ -237,7 +249,7 @@ impl ScriptIndex {
         }
 
         self.headers.insert(height, block.header.clone());
-        self.undo.push(BlockUndo {
+        self.undo.push_back(BlockUndo {
             height,
             header_hash: block.header.hash(),
             txids,
@@ -246,6 +258,45 @@ impl ScriptIndex {
             history_scripts,
         });
         Ok(())
+    }
+
+    /// Drops undo history, spent transaction proofs, and spent-outpoint records older than
+    /// `max_reorg_blocks` so long-running mainnet sync stays bounded in RAM.
+    ///
+    /// Returns the number of pruned blocks.
+    pub fn prune(&mut self, max_reorg_blocks: usize) -> usize {
+        if self.undo.len() <= max_reorg_blocks {
+            return 0;
+        }
+        let mut pruned = 0usize;
+        let mut candidate_txids = Vec::new();
+        while self.undo.len() > max_reorg_blocks {
+            let Some(oldest) = self.undo.pop_front() else { break };
+            for spent in oldest.spent_outpoints {
+                self.spends.remove(&spent.outpoint);
+            }
+            candidate_txids.extend(oldest.txids);
+            pruned += 1;
+        }
+        if !candidate_txids.is_empty() {
+            let live_txids: HashSet<Txid> = self.utxos.keys().map(|op| op.txid).collect();
+            for txid in candidate_txids {
+                if !live_txids.contains(&txid) {
+                    self.tx_proofs.remove(&txid);
+                }
+            }
+        }
+        if pruned > 0 {
+            self.tx_proofs.shrink_to_fit();
+            self.spends.shrink_to_fit();
+            self.undo.shrink_to_fit();
+        }
+        pruned
+    }
+
+    /// Number of blocks currently retained with full reorg undo data.
+    pub fn undo_len(&self) -> usize {
+        self.undo.len()
     }
 
     /// Rewinds the index cleanly back to `fork_height`, removing blocks above it and restoring
@@ -258,11 +309,11 @@ impl ScriptIndex {
             return Err(IndexError::InvalidReorgHeight { fork_height, tip: tip_h });
         }
         let mut removed_hashes = Vec::new();
-        while let Some(top) = self.undo.last() {
+        while let Some(top) = self.undo.back() {
             if top.height <= fork_height {
                 break;
             }
-            let block_undo = self.undo.pop().expect("checked non-empty above");
+            let block_undo = self.undo.pop_back().expect("checked non-empty above");
             removed_hashes.push(block_undo.header_hash);
             self.headers.remove(&block_undo.height);
 
@@ -530,5 +581,34 @@ mod tests {
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].txid, cb1.txid(params));
         assert_eq!(after[0].confirmations, 1);
+    }
+
+    #[test]
+    fn prune_bounds_undo_and_drops_spent_proofs() {
+        let params = test_params();
+        let mut idx = ScriptIndex::new(params);
+        let script_a = ScriptBuf::from_bytes(vec![0x51, 0x01, 0x0a]);
+        let script_b = ScriptBuf::from_bytes(vec![0x51, 0x01, 0x0b]);
+
+        let cb1 = coinbase(script_a.clone(), 100_000, 1);
+        let cb1_out = OutPoint { txid: cb1.txid(params), vout: 0 };
+        let blk1 = make_block(params, [0; 32], vec![cb1]);
+        idx.apply_block(1, &blk1).expect("apply block 1");
+
+        let cb2 = coinbase(script_b.clone(), 100_000, 2);
+        let tx2 = spend(cb1_out, script_b.clone(), 99_000);
+        let blk2 = make_block(params, blk1.header.hash(), vec![cb2, tx2]);
+        idx.apply_block(2, &blk2).expect("apply block 2");
+
+        let cb3 = coinbase(script_b.clone(), 100_000, 3);
+        let blk3 = make_block(params, blk2.header.hash(), vec![cb3]);
+        idx.apply_block(3, &blk3).expect("apply block 3");
+
+        assert_eq!(idx.undo_len(), 3);
+        let pruned = idx.prune(2);
+        assert_eq!(pruned, 1);
+        assert_eq!(idx.undo_len(), 2);
+        // Unspent outputs from recent blocks stay intact.
+        assert_eq!(idx.utxos_with_proofs(&[script_b.as_bytes()]).len(), 3);
     }
 }
