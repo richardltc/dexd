@@ -104,6 +104,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
   Map<String, BigInt> _confirmedBalances = const {};
   Map<String, BigInt> _pendingBalances = const {};
   Map<String, List<GatewayUtxo>> _confirmedUtxos = const {};
+  List<GatewayTxHistoryItem> _txHistory = const [];
   bool _syncingBalances = false;
   Timer? _balanceTimer;
 
@@ -269,24 +270,30 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
   }
 
   Future<void> _refreshBalances({bool rescan = false}) async {
-    final words = _walletWords;
-    if (_syncingBalances || _addresses.isEmpty || words == null) return;
+    if (_syncingBalances) return;
     final uri = Uri.tryParse(_gatewayUrl.trim());
     if (uri == null || !uri.hasScheme || uri.host.isEmpty) return;
+    final words = _walletWords;
     final core = DexRustCore.tryOpen();
-    if (core == null) return;
+    final canScanWallet = words != null && _addresses.isNotEmpty && core != null;
     if (mounted) {
       setState(() => _syncingBalances = true);
     }
     final client = GatewayClient(endpoint: uri);
+    final nextTips = Map<String, ChainTip?>.from(_tips);
     final nextConfirmed = Map<String, BigInt>.from(_confirmedBalances);
     final nextPending = Map<String, BigInt>.from(_pendingBalances);
     final nextUtxos = Map<String, List<GatewayUtxo>>.from(_confirmedUtxos);
+    final nextHistory = <GatewayTxHistoryItem>[];
     final nextIndexes = Map<String, int>.from(_addressIndexes);
     final nextAddresses = Map<String, String>.from(_addresses);
     var discoveredNew = false;
     try {
       for (final (ticker, _) in _supportedCoins) {
+        try {
+          nextTips[ticker] = await client.chainTip(ticker);
+        } catch (_) {}
+        if (!canScanWallet) continue;
         final currentIdx = nextIndexes[ticker] ?? 0;
         final maxIdx = rescan ? currentIdx + 5 : currentIdx;
         final scripts = <String>[];
@@ -333,7 +340,17 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
         } catch (_) {
           // Coin may not have an active chain indexer on this gateway yet.
         }
+        try {
+          nextHistory.addAll(await client.chainHistory(ticker, scripts, limit: 25));
+        } catch (_) {
+          // Older gateways may not expose chain.history yet.
+        }
       }
+      nextHistory.sort((a, b) {
+        final tsCmp = b.timestamp.compareTo(a.timestamp);
+        if (tsCmp != 0) return tsCmp;
+        return b.height.compareTo(a.height);
+      });
     } finally {
       client.close();
       if (discoveredNew) {
@@ -341,11 +358,15 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       }
       if (mounted) {
         setState(() {
-          _confirmedBalances = nextConfirmed;
-          _pendingBalances = nextPending;
-          _confirmedUtxos = nextUtxos;
-          _addressIndexes = nextIndexes;
-          _addresses = nextAddresses;
+          _tips = nextTips;
+          if (canScanWallet) {
+            _confirmedBalances = nextConfirmed;
+            _pendingBalances = nextPending;
+            _confirmedUtxos = nextUtxos;
+            _txHistory = nextHistory;
+            _addressIndexes = nextIndexes;
+            _addresses = nextAddresses;
+          }
           _syncingBalances = false;
         });
       }
@@ -797,6 +818,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       _confirmedBalances = const {};
       _pendingBalances = const {};
       _confirmedUtxos = const {};
+      _txHistory = const [];
     });
   }
 
@@ -838,6 +860,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
         confirmedBalances: _confirmedBalances,
         pendingBalances: _pendingBalances,
         confirmedUtxos: _confirmedUtxos,
+        txHistory: _txHistory,
         syncingBalances: _syncingBalances,
         onRefreshBalances: () => _refreshBalances(rescan: false),
         onRescanBalances: () => _refreshBalances(rescan: true),
@@ -1391,6 +1414,7 @@ class _WalletTab extends StatelessWidget {
     required this.confirmedBalances,
     required this.pendingBalances,
     required this.confirmedUtxos,
+    required this.txHistory,
     required this.syncingBalances,
     required this.onRefreshBalances,
     required this.onRescanBalances,
@@ -1419,6 +1443,7 @@ class _WalletTab extends StatelessWidget {
   final Map<String, BigInt> confirmedBalances;
   final Map<String, BigInt> pendingBalances;
   final Map<String, List<GatewayUtxo>> confirmedUtxos;
+  final List<GatewayTxHistoryItem> txHistory;
   final bool syncingBalances;
   final Future<void> Function() onRefreshBalances;
   final Future<void> Function() onRescanBalances;
@@ -1433,13 +1458,21 @@ class _WalletTab extends StatelessWidget {
   final ValueChanged<bool> onToggleBiometrics;
   final VoidCallback onLockWallet;
 
-  String _subtitleFor(String ticker) {
-    final addr = addresses[ticker];
-    if (addr != null && addr.isNotEmpty) return addr;
-    if (gatewayInfo == null) return 'Waiting for gateway headers';
+  String _syncLabelFor(String ticker) {
+    if (gatewayInfo == null) return 'Waiting for gateway connection';
     final tip = tips[ticker];
-    if (tip == null) return 'Connected · no blocks indexed yet';
-    return 'Tip height ${tip.height}';
+    if (tip == null) return 'Syncing · waiting for first block';
+    final nowSecs = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final ageSecs = nowSecs - tip.time;
+    if (tip.time <= 0) return 'Block #${tip.height}';
+    if (ageSecs < 900) return 'Block #${tip.height} · synced';
+    if (ageSecs < 3600) {
+      return 'Block #${tip.height} · catching up (${ageSecs ~/ 60}m behind)';
+    }
+    if (ageSecs < 86400) {
+      return 'Block #${tip.height} · catching up (${ageSecs ~/ 3600}h behind)';
+    }
+    return 'Block #${tip.height} · catching up (${ageSecs ~/ 86400}d behind)';
   }
 
   void _showReceiveSheet(BuildContext context, String ticker, String name) {
@@ -1971,11 +2004,30 @@ class _WalletTab extends StatelessWidget {
                     contentPadding: EdgeInsets.zero,
                     leading: _CoinIcon(ticker: ticker, size: 32),
                     title: Text(name, style: const TextStyle(fontWeight: FontWeight.w600)),
-                    subtitle: Text(
-                      _subtitleFor(ticker),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+                    subtitle: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (addresses[ticker]?.isNotEmpty == true)
+                          Text(
+                            addresses[ticker]!,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+                          ),
+                        Text(
+                          _syncLabelFor(ticker),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: textTheme.bodySmall?.copyWith(
+                            fontSize: 11,
+                            color: tips[ticker] != null
+                                ? Colors.green.shade700
+                                : Theme.of(context).colorScheme.onSurfaceVariant,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ],
                     ),
                     trailing: Column(
                       mainAxisAlignment: MainAxisAlignment.center,
@@ -2024,6 +2076,43 @@ class _WalletTab extends StatelessWidget {
               ),
             ),
           ),
+        if (walletWords != null) ...[
+          const SizedBox(height: 8),
+          Text('Recent transactions', style: textTheme.titleMedium),
+          const SizedBox(height: 8),
+          if (txHistory.isEmpty)
+            const Card(
+              child: ListTile(
+                leading: Icon(Icons.history_rounded),
+                title: Text('No transactions yet'),
+                subtitle: Text('Confirmed sends and receives will appear here once indexed by your gateway.'),
+              ),
+            )
+          else
+            for (final tx in txHistory)
+              Card(
+                margin: const EdgeInsets.only(bottom: 8),
+                child: ListTile(
+                  leading: _CoinIcon(ticker: tx.coin, size: 28),
+                  title: Text(
+                    tx.deltaUnits > BigInt.zero
+                        ? 'Received ${formatUnits(tx.deltaUnits)} ${tx.coin}'
+                        : tx.deltaUnits < BigInt.zero
+                            ? 'Sent ${formatUnits(-tx.deltaUnits)} ${tx.coin}'
+                            : 'Self-transfer ${tx.coin}',
+                    style: TextStyle(
+                      fontWeight: FontWeight.w600,
+                      color: tx.deltaUnits > BigInt.zero ? Colors.green.shade700 : null,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                  subtitle: Text(
+                    '${tx.txid.length > 12 ? tx.txid.substring(0, 12) : tx.txid}… · ${tx.confirmations} ${tx.confirmations == 1 ? 'conf' : 'confs'}',
+                    style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+                  ),
+                ),
+              ),
+        ],
       ],
       ),
     );

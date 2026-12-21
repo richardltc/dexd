@@ -93,6 +93,36 @@ class GatewayUtxo {
   }
 }
 
+/// Confirmed transaction history entry returned by `chain.history`.
+class GatewayTxHistoryItem {
+  const GatewayTxHistoryItem({
+    required this.coin,
+    required this.txid,
+    required this.height,
+    required this.confirmations,
+    required this.deltaUnits,
+    required this.timestamp,
+  });
+
+  final String coin;
+  final String txid;
+  final int height;
+  final int confirmations;
+  final BigInt deltaUnits;
+  final int timestamp;
+
+  factory GatewayTxHistoryItem.fromJson(String coin, Map<String, dynamic> json) {
+    return GatewayTxHistoryItem(
+      coin: coin,
+      txid: json['txid'] as String? ?? '',
+      height: (json['height'] as num?)?.toInt() ?? 0,
+      confirmations: (json['confirmations'] as num?)?.toInt() ?? 0,
+      deltaUnits: BigInt.tryParse(json['delta_units']?.toString() ?? '0') ?? BigInt.zero,
+      timestamp: (json['timestamp'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
 /// Live signed offer returned by `market.book` in integer `give → get` units.
 class MarketOrder {
   const MarketOrder({
@@ -210,6 +240,22 @@ class GatewayClient {
       throw StateError('Gateway rejected the transaction.');
     }
     return txid;
+  }
+
+  Future<List<GatewayTxHistoryItem>> chainHistory(
+    String coin,
+    List<String> scriptsHex, {
+    int limit = 50,
+  }) async {
+    final result = await _call('chain.history', {
+      'coin': coin,
+      'scripts': scriptsHex,
+      'limit': limit,
+    }) as Map<String, dynamic>? ?? const {};
+    final list = result['history'] as List<dynamic>? ?? const [];
+    return list
+        .map((e) => GatewayTxHistoryItem.fromJson(coin, e as Map<String, dynamic>))
+        .toList(growable: false);
   }
 
   Future<bool> registerPushWebhook({
