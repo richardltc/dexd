@@ -115,14 +115,29 @@ pub async fn sync_coin_once(
     for chunk in headers.chunks(BLOCK_BATCH) {
         let hashes: Vec<[u8; 32]> = chunk.iter().map(|h| h.hash()).collect();
         let blocks = peer.get_blocks(&hashes).await?;
-        for block in blocks {
-            let actions = state
-                .apply_block(coin, next_height, &block)
-                .map_err(|e| SpvError::Invalid(e.to_string()))?;
-            all_actions.extend(actions);
-            indexed += 1;
-            next_height = next_height.saturating_add(1);
-        }
+        let st = state.clone();
+        let start_height = next_height;
+        let (count, batch_actions) = tokio::task::spawn_blocking(move || {
+            let mut n = 0usize;
+            let mut acts = Vec::new();
+            let mut h = start_height;
+            for block in blocks {
+                let actions = st
+                    .apply_block(coin, h, &block)
+                    .map_err(|e| SpvError::Invalid(e.to_string()))?;
+                acts.extend(actions);
+                n += 1;
+                h = h.saturating_add(1);
+            }
+            Ok::<(usize, Vec<WatchAction>), SpvError>((n, acts))
+        })
+        .await
+        .map_err(|e| SpvError::Invalid(e.to_string()))??;
+        all_actions.extend(batch_actions);
+        indexed += count;
+        next_height = next_height.saturating_add(count as u32);
+        // Yield briefly between batches so HTTP/WS RPC requests stay snappy during catch-up.
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
     // Drain and announce all outbound transactions queued for `coin` (including claims triggered
