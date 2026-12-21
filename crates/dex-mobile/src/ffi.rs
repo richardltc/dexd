@@ -5,8 +5,9 @@ use std::ffi::{CStr, CString, c_char};
 use std::ptr;
 
 use crate::api::{
-    check_tips_json, core_version, derive_receive_address, encode_qr_rows, generate_wallet_words,
-    supported_coins, validate_address, wallet_exists, wallet_save_new, wallet_unlock_words,
+    address_script_hex, check_tips_json, core_version, derive_receive_address, encode_qr_rows,
+    generate_wallet_words, supported_coins, validate_address, wallet_exists, wallet_save_new,
+    wallet_unlock_words,
 };
 
 fn into_c_string(s: String) -> *mut c_char {
@@ -120,6 +121,27 @@ pub unsafe extern "C" fn dex_wallet_unlock_words(
     };
     match wallet_unlock_words(&p, &pw) {
         Ok(words) => into_c_string(words),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// Returns the lowercase hex `script_pubkey` for `address` (or null on failure).
+/// Caller must free with `dex_string_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dex_address_script_hex(
+    coin: *const c_char,
+    network: *const c_char,
+    address: *const c_char,
+) -> *mut c_char {
+    let (Some(c), Some(n), Some(a)) = (
+        unsafe { from_c_str(coin) },
+        unsafe { from_c_str(network) },
+        unsafe { from_c_str(address) },
+    ) else {
+        return ptr::null_mut();
+    };
+    match address_script_hex(&c, &n, &a) {
+        Ok(hex_script) => into_c_string(hex_script),
         Err(_) => ptr::null_mut(),
     }
 }

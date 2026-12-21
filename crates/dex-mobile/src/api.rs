@@ -51,6 +51,16 @@ pub fn validate_address(coin: String, network: String, address: String) -> bool 
     Address::parse(&address, p).is_ok()
 }
 
+/// Returns the lowercase hex `script_pubkey` for `address` on `coin`/`network`, ready for
+/// `chain.utxos`.
+pub fn address_script_hex(coin: &str, network: &str, address: &str) -> Result<String, String> {
+    let c: CoinId = coin.parse().map_err(|e: dex_types::UnknownCoin| e.to_string())?;
+    let n: Network = network.parse().map_err(|e: dex_types::UnknownNetwork| e.to_string())?;
+    let p = params(c, n).ok_or_else(|| format!("unsupported network {network} for {coin}"))?;
+    let parsed = Address::parse(address, p).map_err(|e| e.to_string())?;
+    Ok(hex::encode(parsed.script_pubkey().as_bytes()))
+}
+
 /// Evaluates tip agreement across JSON-encoded `GatewayTip` entries.
 pub fn check_tips_json(tips_json: String, single_home_gateway: bool, max_skew: u32) -> TipCheckResult {
     let tips: Vec<GatewayTip> = match serde_json::from_str(&tips_json) {
@@ -206,7 +216,10 @@ mod tests {
 
         for coin in ["BTC", "LTC", "RDD", "DIVI"] {
             let addr = derive_receive_address(&words, coin, "mainnet", 0).expect("derive receive address");
-            assert!(validate_address(coin.into(), "mainnet".into(), addr));
+            assert!(validate_address(coin.into(), "mainnet".into(), addr.clone()));
+            let script = address_script_hex(coin, "mainnet", &addr).expect("script pubkey hex");
+            assert!(!script.is_empty());
+            assert!(hex::decode(&script).is_ok());
         }
     }
 

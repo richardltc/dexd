@@ -34,6 +34,10 @@ typedef _ValidateAddrNative =
     Int32 Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>);
 typedef _ValidateAddrDart =
     int Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>);
+typedef _AddressScriptNative =
+    Pointer<Uint8> Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>);
+typedef _AddressScriptDart =
+    Pointer<Uint8> Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>);
 typedef _QrRowsNative = Pointer<Uint8> Function(Pointer<Uint8>);
 typedef _QrRowsDart = Pointer<Uint8> Function(Pointer<Uint8>);
 typedef _AllocNative = Pointer<Uint8> Function(IntPtr);
@@ -73,6 +77,7 @@ class DexRustCore {
     this._walletSaveNew,
     this._walletUnlockWords,
     this._validateAddress,
+    this._addressScriptHex,
     this._qrRowsJson,
     this._alloc,
     this._dealloc,
@@ -87,6 +92,7 @@ class DexRustCore {
   final _WalletSaveDart _walletSaveNew;
   final _WalletUnlockDart _walletUnlockWords;
   final _ValidateAddrDart _validateAddress;
+  final _AddressScriptDart _addressScriptHex;
   final _QrRowsDart _qrRowsJson;
   final _AllocDart _alloc;
   final _DeallocDart _dealloc;
@@ -125,6 +131,11 @@ class DexRustCore {
         lib
             .lookup<NativeFunction<_ValidateAddrNative>>('dex_validate_address')
             .asFunction<_ValidateAddrDart>(),
+        lib
+            .lookup<NativeFunction<_AddressScriptNative>>(
+              'dex_address_script_hex',
+            )
+            .asFunction<_AddressScriptDart>(),
         lib
             .lookup<NativeFunction<_QrRowsNative>>('dex_qr_rows_json')
             .asFunction<_QrRowsDart>(),
@@ -221,6 +232,23 @@ class DexRustCore {
       return _withCString(network, (nPtr) {
         return _withCString(address, (aPtr) {
           return _validateAddress(cPtr, nPtr, aPtr) != 0;
+        });
+      });
+    });
+  }
+
+  String? addressScriptHex({
+    required String coin,
+    required String address,
+    String network = 'mainnet',
+  }) {
+    return _withCString(coin, (cPtr) {
+      return _withCString(network, (nPtr) {
+        return _withCString(address, (aPtr) {
+          final ptr = _addressScriptHex(cPtr, nPtr, aPtr);
+          if (ptr == nullptr) return null;
+          final hexStr = _readAndFreeCString(ptr, _free);
+          return hexStr.isEmpty ? null : hexStr;
         });
       });
     });
