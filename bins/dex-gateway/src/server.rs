@@ -59,6 +59,8 @@ pub struct GatewayState {
     pub mirrored_offers: RwLock<BTreeMap<String, Vec<Value>>>,
     /// Recently seen mobile clients (sliding window of `ACTIVE_CLIENT_WINDOW`).
     pub active_clients: std::sync::Mutex<HashMap<String, Instant>>,
+    /// Optional per-coin starting checkpoint `(height, block_hash)` so P2P sync skips historical blocks.
+    pub start_checkpoints: RwLock<BTreeMap<CoinId, (u32, [u8; 32])>>,
 }
 
 impl GatewayState {
@@ -92,7 +94,15 @@ impl GatewayState {
             order_book: RwLock::new(OrderBook::new()),
             mirrored_offers: RwLock::new(BTreeMap::new()),
             active_clients: std::sync::Mutex::new(HashMap::new()),
+            start_checkpoints: RwLock::new(BTreeMap::new()),
         })
+    }
+
+    /// Configures a starting checkpoint `(height, block_hash)` used when `coin` has no indexed blocks yet.
+    pub fn set_start_checkpoint(&self, coin: CoinId, height: u32, hash: [u8; 32]) {
+        if let Ok(mut map) = self.start_checkpoints.write() {
+            map.insert(coin, (height, hash));
+        }
     }
 
     /// Records a mobile client check-in and returns the count of active clients in the last 5 minutes.
@@ -455,6 +465,7 @@ pub fn build_module(state: Arc<GatewayState>) -> Result<RpcModule<Arc<GatewaySta
                 return Err(bad_params("transaction has trailing bytes"));
             }
             let txid = tx.txid(coin_params);
+            ctx.enqueue_outbound(coin, tx);
             Ok::<Value, ErrorObjectOwned>(json!({ "txid": hex::encode(txid.0), "accepted": true }))
         })
         .map_err(std::io::Error::other)?;

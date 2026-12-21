@@ -19,6 +19,22 @@ use crate::watchtower::WatchAction;
 const CONNECT_WAIT: Duration = Duration::from_secs(10);
 const BLOCK_BATCH: usize = 16;
 
+/// Computes the `(base_height, locator_hashes)` to start `get_headers` from.
+/// Prefers the live index tip, then an operator-configured `--start-height` checkpoint, then genesis.
+pub fn sync_locator(
+    tip: Option<(u32, [u8; 32])>,
+    checkpoint: Option<(u32, [u8; 32])>,
+    genesis_hash: [u8; 32],
+) -> (u32, Vec<[u8; 32]>) {
+    if let Some((h, hash)) = tip {
+        (h, vec![hash])
+    } else if let Some((h, hash)) = checkpoint {
+        (h, vec![hash])
+    } else {
+        (0, vec![genesis_hash])
+    }
+}
+
 /// Pulls new blocks from `peer_addr` for `coin`, indexes them into `state` (which automatically
 /// enqueues any triggered cross-chain watchtower transactions), and announces all queued outbound
 /// transactions for `coin` back onto the peer network. Failed broadcasts are re-queued to retry.
@@ -32,10 +48,9 @@ pub async fn sync_coin_once(
 
     let (tip_height, locator) = {
         let indexes = state.indexes.read().map_err(|_| SpvError::Invalid("index lock poisoned".into()))?;
-        match indexes.get(&coin).and_then(|idx| idx.tip()) {
-            Some((h, hdr)) => (h, vec![hdr.hash()]),
-            None => (0, vec![coin_params.genesis_hash]),
-        }
+        let tip = indexes.get(&coin).and_then(|idx| idx.tip()).map(|(h, hdr)| (h, hdr.hash()));
+        let checkpoint = state.start_checkpoints.read().ok().and_then(|m| m.get(&coin).copied());
+        sync_locator(tip, checkpoint, coin_params.genesis_hash)
     };
 
     let mut peer = Peer::connect(peer_addr, coin_params, CONNECT_WAIT).await?;
@@ -67,4 +82,20 @@ pub async fn sync_coin_once(
     }
 
     Ok((indexed, all_actions))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_locator_prefers_tip_then_checkpoint_then_genesis() {
+        let genesis = [0xAA; 32];
+        let cp = (2_850_000, [0xBB; 32]);
+        let tip = (2_850_010, [0xCC; 32]);
+
+        assert_eq!(sync_locator(None, None, genesis), (0, vec![genesis]));
+        assert_eq!(sync_locator(None, Some(cp), genesis), (2_850_000, vec![cp.1]));
+        assert_eq!(sync_locator(Some(tip), Some(cp), genesis), (2_850_010, vec![tip.1]));
+    }
 }

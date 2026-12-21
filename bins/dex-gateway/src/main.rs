@@ -27,6 +27,10 @@ struct Args {
     /// Repeatable coin P2P peer to sync from, e.g. `--peer LTC=127.0.0.1:9333`.
     #[arg(long = "peer")]
     peers: Vec<String>,
+    /// Optional repeatable starting checkpoint so sync skips historical blocks, e.g.
+    /// `--start-height LTC=2850000:<64-hex-block-hash>`.
+    #[arg(long = "start-height")]
+    start_heights: Vec<String>,
     /// Optional local `dexd` RPC address to mirror live offers from, e.g. `127.0.0.1:7650`.
     #[arg(long = "dexd-rpc")]
     dexd_rpc: Option<SocketAddr>,
@@ -46,6 +50,25 @@ fn parse_peer_arg(raw: &str) -> Result<(CoinId, SocketAddr), String> {
     Ok((coin, addr))
 }
 
+fn parse_start_height_arg(raw: &str) -> Result<(CoinId, u32, [u8; 32]), String> {
+    let (coin_str, rest) = raw
+        .split_once('=')
+        .ok_or_else(|| format!("invalid --start-height '{raw}': expected COIN=HEIGHT:HASH"))?;
+    let (height_str, hash_str) = rest
+        .split_once(':')
+        .ok_or_else(|| format!("invalid --start-height '{raw}': expected COIN=HEIGHT:HASH"))?;
+    let coin: CoinId = coin_str.parse().map_err(|e: dex_types::UnknownCoin| e.to_string())?;
+    let height: u32 = height_str
+        .parse()
+        .map_err(|e| format!("invalid height '{height_str}': {e}"))?;
+    let bytes = hex::decode(hash_str)
+        .map_err(|_| format!("invalid block hash hex '{hash_str}'"))?;
+    let hash: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| "block hash must be exactly 32 bytes (64 hex chars)".to_string())?;
+    Ok((coin, height, hash))
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();
@@ -56,6 +79,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     for raw in &args.peers {
         peers.push(parse_peer_arg(raw)?);
     }
+    let mut start_heights = Vec::with_capacity(args.start_heights.len());
+    for raw in &args.start_heights {
+        start_heights.push(parse_start_height_arg(raw)?);
+    }
 
     let state = match &args.datadir {
         Some(dir) => {
@@ -64,6 +91,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         None => dex_gateway::server::GatewayState::new(network),
     };
+
+    for (coin, height, hash) in start_heights {
+        tracing::info!(coin = coin.ticker(), height, hash = %hex::encode(hash), "setting P2P sync start checkpoint");
+        state.set_start_checkpoint(coin, height, hash);
+    }
 
     for (coin, addr) in peers {
         let st = state.clone();
@@ -131,5 +163,17 @@ mod tests {
         assert_eq!(addr, "127.0.0.1:9333".parse::<SocketAddr>().unwrap());
         assert!(parse_peer_arg("LTC:9333").is_err());
         assert!(parse_peer_arg("NOPE=127.0.0.1:9333").is_err());
+    }
+
+    #[test]
+    fn parses_valid_and_rejects_invalid_start_height_args() {
+        let h = "11".repeat(32);
+        let (coin, height, hash) = parse_start_height_arg(&format!("LTC=2850000:{h}")).unwrap();
+        assert_eq!(coin, CoinId::Ltc);
+        assert_eq!(height, 2_850_000);
+        assert_eq!(hash, [0x11; 32]);
+        assert!(parse_start_height_arg("LTC=2850000").is_err());
+        assert!(parse_start_height_arg("LTC=notanumber:abcd").is_err());
+        assert!(parse_start_height_arg("LTC=100:abcd").is_err());
     }
 }
