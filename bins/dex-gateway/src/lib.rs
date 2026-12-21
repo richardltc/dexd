@@ -7,6 +7,7 @@
 
 pub mod dexd_bridge;
 pub mod index;
+pub mod index_store;
 pub mod market;
 pub mod push;
 pub mod relay;

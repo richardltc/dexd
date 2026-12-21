@@ -1,0 +1,409 @@
+//! Crash-safe `redb` persistence for `ScriptIndex`.
+//!
+//! Stores per-coin tips, unspent outputs, and bounded transaction history in `<datadir>/index.redb`
+//! using compact binary encodings so gateway restarts resume from the exact last committed block
+//! in milliseconds instead of re-syncing from an older checkpoint.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use dex_chain::OutPoint;
+use dex_chain::params::Hash32;
+use dex_chain::tx::Txid;
+use dex_spv::header::BlockHeader;
+use dex_types::{Amount, CoinId};
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use thiserror::Error;
+
+const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("index_meta");
+const UTXOS_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("index_utxos");
+const HISTORY_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("index_history");
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("index storage error: {0}")]
+    Storage(String),
+}
+
+/// Compact UTXO row persisted to `redb`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredUtxo {
+    pub outpoint: OutPoint,
+    pub value: Amount,
+    pub height: u32,
+    pub coinbase: bool,
+    pub script_pubkey: Vec<u8>,
+}
+
+/// Compact history row persisted to `redb`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredHistory {
+    pub script_pubkey: Vec<u8>,
+    pub txid: Txid,
+    pub height: u32,
+    pub delta_units: i128,
+    pub timestamp: u32,
+}
+
+/// Incremental changes produced by applying one block, flushed in a single `redb` transaction.
+#[derive(Clone, Debug, Default)]
+pub struct BlockDelta {
+    pub height: u32,
+    pub header: Option<BlockHeader>,
+    pub created_utxos: Vec<StoredUtxo>,
+    pub spent_outpoints: Vec<OutPoint>,
+    pub history_entries: Vec<StoredHistory>,
+}
+
+/// Snapshot loaded from `index.redb` on gateway startup for one coin.
+#[derive(Clone, Debug, Default)]
+pub struct CoinSnapshot {
+    pub tip: Option<(u32, BlockHeader)>,
+    pub utxos: Vec<StoredUtxo>,
+    pub history: Vec<StoredHistory>,
+}
+
+fn coin_tag(coin: CoinId) -> u8 {
+    match coin {
+        CoinId::Btc => 1,
+        CoinId::Ltc => 2,
+        CoinId::Rdd => 3,
+        CoinId::Divi => 4,
+        CoinId::Pec => 5,
+    }
+}
+
+fn utxo_key(coin: CoinId, outpoint: &OutPoint) -> [u8; 37] {
+    let mut k = [0u8; 37];
+    k[0] = coin_tag(coin);
+    k[1..33].copy_from_slice(&outpoint.txid.0);
+    k[33..37].copy_from_slice(&outpoint.vout.to_be_bytes());
+    k
+}
+
+fn encode_utxo(u: &StoredUtxo) -> Vec<u8> {
+    let mut v = Vec::with_capacity(13 + u.script_pubkey.len());
+    v.extend_from_slice(&u.value.0.to_le_bytes());
+    v.extend_from_slice(&u.height.to_le_bytes());
+    v.push(u8::from(u.coinbase));
+    v.extend_from_slice(&u.script_pubkey);
+    v
+}
+
+fn decode_utxo(key: &[u8], val: &[u8]) -> Option<StoredUtxo> {
+    if key.len() != 37 || val.len() < 13 {
+        return None;
+    }
+    let txid: [u8; 32] = key[1..33].try_into().ok()?;
+    let vout = u32::from_be_bytes(key[33..37].try_into().ok()?);
+    let value = u64::from_le_bytes(val[0..8].try_into().ok()?);
+    let height = u32::from_le_bytes(val[8..12].try_into().ok()?);
+    let coinbase = val[12] != 0;
+    let script_pubkey = val[13..].to_vec();
+    Some(StoredUtxo {
+        outpoint: OutPoint { txid: Txid(txid), vout },
+        value: Amount(value),
+        height,
+        coinbase,
+        script_pubkey,
+    })
+}
+
+fn history_key(coin: CoinId, h: &StoredHistory) -> Vec<u8> {
+    let mut k = Vec::with_capacity(1 + 2 + h.script_pubkey.len() + 4 + 32);
+    k.push(coin_tag(coin));
+    let slen = u16::try_from(h.script_pubkey.len()).unwrap_or(u16::MAX);
+    k.extend_from_slice(&slen.to_be_bytes());
+    k.extend_from_slice(&h.script_pubkey[..slen as usize]);
+    k.extend_from_slice(&h.height.to_be_bytes());
+    k.extend_from_slice(&h.txid.0);
+    k
+}
+
+fn encode_history(h: &StoredHistory) -> [u8; 20] {
+    let mut v = [0u8; 20];
+    v[0..16].copy_from_slice(&h.delta_units.to_le_bytes());
+    v[16..20].copy_from_slice(&h.timestamp.to_le_bytes());
+    v
+}
+
+fn decode_history(key: &[u8], val: &[u8]) -> Option<StoredHistory> {
+    if key.len() < 3 + 4 + 32 || val.len() != 20 {
+        return None;
+    }
+    let slen = u16::from_be_bytes(key[1..3].try_into().ok()?) as usize;
+    if key.len() != 3 + slen + 4 + 32 {
+        return None;
+    }
+    let script_pubkey = key[3..3 + slen].to_vec();
+    let height = u32::from_be_bytes(key[3 + slen..3 + slen + 4].try_into().ok()?);
+    let txid: [u8; 32] = key[3 + slen + 4..3 + slen + 36].try_into().ok()?;
+    let delta_units = i128::from_le_bytes(val[0..16].try_into().ok()?);
+    let timestamp = u32::from_le_bytes(val[16..20].try_into().ok()?);
+    Some(StoredHistory {
+        script_pubkey,
+        txid: Txid(txid),
+        height,
+        delta_units,
+        timestamp,
+    })
+}
+
+fn encode_meta(height: u32, header: &BlockHeader) -> Vec<u8> {
+    let mut v = Vec::with_capacity(4 + 80 + 32);
+    v.extend_from_slice(&height.to_le_bytes());
+    v.extend_from_slice(&header.version.to_le_bytes());
+    v.extend_from_slice(&header.prev);
+    v.extend_from_slice(&header.merkle_root);
+    v.extend_from_slice(&header.time.to_le_bytes());
+    v.extend_from_slice(&header.bits.to_le_bytes());
+    v.extend_from_slice(&header.nonce.to_le_bytes());
+    v.extend_from_slice(&header.accumulator.unwrap_or([0u8; 32]));
+    v.push(u8::from(header.accumulator.is_some()));
+    v
+}
+
+fn decode_meta(val: &[u8]) -> Option<(u32, BlockHeader)> {
+    if val.len() != 117 {
+        return None;
+    }
+    let height = u32::from_le_bytes(val[0..4].try_into().ok()?);
+    let version = i32::from_le_bytes(val[4..8].try_into().ok()?);
+    let prev: Hash32 = val[8..40].try_into().ok()?;
+    let merkle_root: Hash32 = val[40..72].try_into().ok()?;
+    let time = u32::from_le_bytes(val[72..76].try_into().ok()?);
+    let bits = u32::from_le_bytes(val[76..80].try_into().ok()?);
+    let nonce = u32::from_le_bytes(val[80..84].try_into().ok()?);
+    let acc: Hash32 = val[84..116].try_into().ok()?;
+    let has_acc = val[116] != 0;
+    Some((
+        height,
+        BlockHeader {
+            version,
+            prev,
+            merkle_root,
+            time,
+            bits,
+            nonce,
+            accumulator: has_acc.then_some(acc),
+        },
+    ))
+}
+
+/// Persistent `redb`-backed store for all coins' script indexes.
+pub struct IndexStore {
+    db: Database,
+}
+
+impl IndexStore {
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        let db = Database::create(path).map_err(|e| StoreError::Storage(e.to_string()))?;
+        let txn = db.begin_write().map_err(|e| StoreError::Storage(e.to_string()))?;
+        let _ = txn.open_table(META_TABLE).map_err(|e| StoreError::Storage(e.to_string()))?;
+        let _ = txn.open_table(UTXOS_TABLE).map_err(|e| StoreError::Storage(e.to_string()))?;
+        let _ = txn.open_table(HISTORY_TABLE).map_err(|e| StoreError::Storage(e.to_string()))?;
+        txn.commit().map_err(|e| StoreError::Storage(e.to_string()))?;
+        Ok(Self { db })
+    }
+
+    /// Loads the persisted snapshot for every coin in `coins`.
+    pub fn load_all(&self, coins: &[CoinId]) -> Result<HashMap<CoinId, CoinSnapshot>, StoreError> {
+        let txn = self.db.begin_read().map_err(|e| StoreError::Storage(e.to_string()))?;
+        let meta = txn.open_table(META_TABLE).map_err(|e| StoreError::Storage(e.to_string()))?;
+        let utxos = txn.open_table(UTXOS_TABLE).map_err(|e| StoreError::Storage(e.to_string()))?;
+        let history = txn.open_table(HISTORY_TABLE).map_err(|e| StoreError::Storage(e.to_string()))?;
+
+        let mut tag_to_coin = HashMap::new();
+        let mut out = HashMap::new();
+        for &coin in coins {
+            tag_to_coin.insert(coin_tag(coin), coin);
+            let tip = meta
+                .get(coin.ticker())
+                .map_err(|e| StoreError::Storage(e.to_string()))?
+                .and_then(|v| decode_meta(v.value()));
+            out.insert(coin, CoinSnapshot { tip, utxos: Vec::new(), history: Vec::new() });
+        }
+
+        for row in utxos.iter().map_err(|e| StoreError::Storage(e.to_string()))? {
+            let (k, v) = row.map_err(|e| StoreError::Storage(e.to_string()))?;
+            let kb = k.value();
+            if let Some(&coin) = kb.first().and_then(|t| tag_to_coin.get(t))
+                && let Some(u) = decode_utxo(kb, v.value())
+                && let Some(snap) = out.get_mut(&coin)
+            {
+                snap.utxos.push(u);
+            }
+        }
+
+        for row in history.iter().map_err(|e| StoreError::Storage(e.to_string()))? {
+            let (k, v) = row.map_err(|e| StoreError::Storage(e.to_string()))?;
+            let kb = k.value();
+            if let Some(&coin) = kb.first().and_then(|t| tag_to_coin.get(t))
+                && let Some(h) = decode_history(kb, v.value())
+                && let Some(snap) = out.get_mut(&coin)
+            {
+                snap.history.push(h);
+            }
+        }
+
+        Ok(out)
+    }
+
+    /// Atomically commits a batch of block deltas for `coin` in a single write transaction.
+    pub fn commit_deltas(&self, coin: CoinId, deltas: &[BlockDelta]) -> Result<(), StoreError> {
+        if deltas.is_empty() {
+            return Ok(());
+        }
+        let txn = self.db.begin_write().map_err(|e| StoreError::Storage(e.to_string()))?;
+        {
+            let mut meta = txn.open_table(META_TABLE).map_err(|e| StoreError::Storage(e.to_string()))?;
+            let mut utxos = txn.open_table(UTXOS_TABLE).map_err(|e| StoreError::Storage(e.to_string()))?;
+            let mut history = txn.open_table(HISTORY_TABLE).map_err(|e| StoreError::Storage(e.to_string()))?;
+
+            for d in deltas {
+                for op in &d.spent_outpoints {
+                    let k = utxo_key(coin, op);
+                    utxos.remove(k.as_slice()).map_err(|e| StoreError::Storage(e.to_string()))?;
+                }
+                for u in &d.created_utxos {
+                    let k = utxo_key(coin, &u.outpoint);
+                    let v = encode_utxo(u);
+                    utxos
+                        .insert(k.as_slice(), v.as_slice())
+                        .map_err(|e| StoreError::Storage(e.to_string()))?;
+                }
+                for h in &d.history_entries {
+                    let k = history_key(coin, h);
+                    let v = encode_history(h);
+                    history
+                        .insert(k.as_slice(), v.as_slice())
+                        .map_err(|e| StoreError::Storage(e.to_string()))?;
+                }
+                if let Some(ref hdr) = d.header {
+                    let v = encode_meta(d.height, hdr);
+                    meta.insert(coin.ticker(), v.as_slice())
+                        .map_err(|e| StoreError::Storage(e.to_string()))?;
+                }
+            }
+        }
+        txn.commit().map_err(|e| StoreError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Replaces all persisted rows for `coin` with `snapshot` (used after rare reorgs).
+    pub fn replace_coin(&self, coin: CoinId, snapshot: &CoinSnapshot) -> Result<(), StoreError> {
+        let tag = coin_tag(coin);
+        let txn = self.db.begin_write().map_err(|e| StoreError::Storage(e.to_string()))?;
+        {
+            let mut meta = txn.open_table(META_TABLE).map_err(|e| StoreError::Storage(e.to_string()))?;
+            let mut utxos = txn.open_table(UTXOS_TABLE).map_err(|e| StoreError::Storage(e.to_string()))?;
+            let mut history = txn.open_table(HISTORY_TABLE).map_err(|e| StoreError::Storage(e.to_string()))?;
+
+            let old_utxos: Vec<Vec<u8>> = utxos
+                .iter()
+                .map_err(|e| StoreError::Storage(e.to_string()))?
+                .filter_map(|r| r.ok())
+                .filter(|(k, _)| k.value().first() == Some(&tag))
+                .map(|(k, _)| k.value().to_vec())
+                .collect();
+            for k in old_utxos {
+                utxos.remove(k.as_slice()).map_err(|e| StoreError::Storage(e.to_string()))?;
+            }
+            let old_hist: Vec<Vec<u8>> = history
+                .iter()
+                .map_err(|e| StoreError::Storage(e.to_string()))?
+                .filter_map(|r| r.ok())
+                .filter(|(k, _)| k.value().first() == Some(&tag))
+                .map(|(k, _)| k.value().to_vec())
+                .collect();
+            for k in old_hist {
+                history.remove(k.as_slice()).map_err(|e| StoreError::Storage(e.to_string()))?;
+            }
+
+            match &snapshot.tip {
+                Some((h, hdr)) => {
+                    let v = encode_meta(*h, hdr);
+                    meta.insert(coin.ticker(), v.as_slice())
+                        .map_err(|e| StoreError::Storage(e.to_string()))?;
+                }
+                None => {
+                    meta.remove(coin.ticker()).map_err(|e| StoreError::Storage(e.to_string()))?;
+                }
+            }
+            for u in &snapshot.utxos {
+                let k = utxo_key(coin, &u.outpoint);
+                let v = encode_utxo(u);
+                utxos
+                    .insert(k.as_slice(), v.as_slice())
+                    .map_err(|e| StoreError::Storage(e.to_string()))?;
+            }
+            for h in &snapshot.history {
+                let k = history_key(coin, h);
+                let v = encode_history(h);
+                history
+                    .insert(k.as_slice(), v.as_slice())
+                    .map_err(|e| StoreError::Storage(e.to_string()))?;
+            }
+        }
+        txn.commit().map_err(|e| StoreError::Storage(e.to_string()))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persists_and_reloads_tip_utxos_and_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.redb");
+        let hdr = BlockHeader {
+            version: 4,
+            prev: [1; 32],
+            merkle_root: [2; 32],
+            time: 1_700_000_000,
+            bits: 0x1d00ffff,
+            nonce: 42,
+            accumulator: Some([3; 32]),
+        };
+        let op = OutPoint { txid: Txid([9; 32]), vout: 1 };
+        let utxo = StoredUtxo {
+            outpoint: op,
+            value: Amount(123_456),
+            height: 100,
+            coinbase: false,
+            script_pubkey: vec![0x76, 0xa9, 0x14],
+        };
+        let hist = StoredHistory {
+            script_pubkey: vec![0x76, 0xa9, 0x14],
+            txid: Txid([9; 32]),
+            height: 100,
+            delta_units: 123_456,
+            timestamp: 1_700_000_000,
+        };
+
+        {
+            let store = IndexStore::open(&path).expect("open store");
+            store
+                .commit_deltas(
+                    CoinId::Divi,
+                    &[BlockDelta {
+                        height: 100,
+                        header: Some(hdr.clone()),
+                        created_utxos: vec![utxo.clone()],
+                        spent_outpoints: vec![],
+                        history_entries: vec![hist.clone()],
+                    }],
+                )
+                .expect("commit");
+        }
+
+        let reopened = IndexStore::open(&path).expect("reopen");
+        let loaded = reopened.load_all(&[CoinId::Divi]).expect("load");
+        let snap = loaded.get(&CoinId::Divi).unwrap();
+        assert_eq!(snap.tip, Some((100, hdr)));
+        assert_eq!(snap.utxos, vec![utxo]);
+        assert_eq!(snap.history, vec![hist]);
+    }
+}
