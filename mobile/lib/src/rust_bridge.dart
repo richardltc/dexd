@@ -38,6 +38,8 @@ typedef _AddressScriptNative =
     Pointer<Uint8> Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>);
 typedef _AddressScriptDart =
     Pointer<Uint8> Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>);
+typedef _BuildPaymentNative = Pointer<Uint8> Function(Pointer<Uint8>);
+typedef _BuildPaymentDart = Pointer<Uint8> Function(Pointer<Uint8>);
 typedef _QrRowsNative = Pointer<Uint8> Function(Pointer<Uint8>);
 typedef _QrRowsDart = Pointer<Uint8> Function(Pointer<Uint8>);
 typedef _AllocNative = Pointer<Uint8> Function(IntPtr);
@@ -64,6 +66,25 @@ String _readAndFreeCString(Pointer<Uint8> ptr, _FreeFnDart free) {
   }
 }
 
+/// Result of building and signing a payment locally in `dex-mobile`.
+class SignedPayment {
+  const SignedPayment({
+    required this.txid,
+    required this.txRaw,
+    required this.feeUnits,
+    required this.amountUnits,
+    required this.changeUnits,
+    required this.vsize,
+  });
+
+  final String txid;
+  final String txRaw;
+  final BigInt feeUnits;
+  final BigInt amountUnits;
+  final BigInt changeUnits;
+  final int vsize;
+}
+
 /// Thin `dart:ffi` binding to `libdex_mobile.so` (zero extra pub dependencies).
 ///
 /// On platforms/tests where the native library isn't present, [tryOpen] returns `null`.
@@ -78,6 +99,7 @@ class DexRustCore {
     this._walletUnlockWords,
     this._validateAddress,
     this._addressScriptHex,
+    this._buildSignedPaymentJson,
     this._qrRowsJson,
     this._alloc,
     this._dealloc,
@@ -93,6 +115,7 @@ class DexRustCore {
   final _WalletUnlockDart _walletUnlockWords;
   final _ValidateAddrDart _validateAddress;
   final _AddressScriptDart _addressScriptHex;
+  final _BuildPaymentDart _buildSignedPaymentJson;
   final _QrRowsDart _qrRowsJson;
   final _AllocDart _alloc;
   final _DeallocDart _dealloc;
@@ -136,6 +159,11 @@ class DexRustCore {
               'dex_address_script_hex',
             )
             .asFunction<_AddressScriptDart>(),
+        lib
+            .lookup<NativeFunction<_BuildPaymentNative>>(
+              'dex_build_signed_payment_json',
+            )
+            .asFunction<_BuildPaymentDart>(),
         lib
             .lookup<NativeFunction<_QrRowsNative>>('dex_qr_rows_json')
             .asFunction<_QrRowsDart>(),
@@ -251,6 +279,47 @@ class DexRustCore {
           return hexStr.isEmpty ? null : hexStr;
         });
       });
+    });
+  }
+
+  /// Builds and signs a payment transaction locally. Returns `(payment, error)`.
+  (SignedPayment?, String?) buildSignedPayment({
+    required String words,
+    required String coin,
+    required String toAddress,
+    required BigInt amountUnits,
+    required List<Map<String, dynamic>> utxos,
+    int maxReceiveIndex = 0,
+    String network = 'mainnet',
+  }) {
+    final payload = jsonEncode({
+      'words': words,
+      'coin': coin,
+      'network': network,
+      'to_address': toAddress,
+      'amount_units': amountUnits.toString(),
+      'utxos': utxos,
+      'max_receive_index': maxReceiveIndex,
+    });
+    return _withCString(payload, (reqPtr) {
+      final ptr = _buildSignedPaymentJson(reqPtr);
+      if (ptr == nullptr) return (null, 'Could not build transaction.');
+      final raw = _readAndFreeCString(ptr, _free);
+      final map = jsonDecode(raw) as Map<String, dynamic>;
+      if (map['ok'] != true) {
+        return (null, map['error']?.toString() ?? 'Could not build transaction.');
+      }
+      return (
+        SignedPayment(
+          txid: map['txid'] as String,
+          txRaw: map['tx_raw'] as String,
+          feeUnits: BigInt.parse(map['fee_units'].toString()),
+          amountUnits: BigInt.parse(map['amount_units'].toString()),
+          changeUnits: BigInt.parse(map['change_units'].toString()),
+          vsize: (map['vsize'] as num).toInt(),
+        ),
+        null,
+      );
     });
   }
 

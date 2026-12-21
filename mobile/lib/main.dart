@@ -103,6 +103,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
   Map<String, String> _addresses = const {};
   Map<String, BigInt> _confirmedBalances = const {};
   Map<String, BigInt> _pendingBalances = const {};
+  Map<String, List<GatewayUtxo>> _confirmedUtxos = const {};
   bool _syncingBalances = false;
   Timer? _balanceTimer;
 
@@ -280,6 +281,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
     final client = GatewayClient(endpoint: uri);
     final nextConfirmed = Map<String, BigInt>.from(_confirmedBalances);
     final nextPending = Map<String, BigInt>.from(_pendingBalances);
+    final nextUtxos = Map<String, List<GatewayUtxo>>.from(_confirmedUtxos);
     final nextIndexes = Map<String, int>.from(_addressIndexes);
     final nextAddresses = Map<String, String>.from(_addresses);
     var discoveredNew = false;
@@ -302,10 +304,12 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
           final utxos = await client.chainUtxos(ticker, scripts);
           var confirmed = BigInt.zero;
           var pending = BigInt.zero;
+          final confirmedList = <GatewayUtxo>[];
           var highestUsed = currentIdx;
           for (final u in utxos) {
             if (u.confirmations >= 1) {
               confirmed += u.valueUnits;
+              confirmedList.add(u);
             } else {
               pending += u.valueUnits;
             }
@@ -316,6 +320,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
           }
           nextConfirmed[ticker] = confirmed;
           nextPending[ticker] = pending;
+          nextUtxos[ticker] = confirmedList;
           if (rescan && highestUsed > currentIdx) {
             nextIndexes[ticker] = highestUsed;
             nextAddresses[ticker] = core.receiveAddress(
@@ -338,6 +343,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
         setState(() {
           _confirmedBalances = nextConfirmed;
           _pendingBalances = nextPending;
+          _confirmedUtxos = nextUtxos;
           _addressIndexes = nextIndexes;
           _addresses = nextAddresses;
           _syncingBalances = false;
@@ -790,7 +796,23 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       _addresses = const {};
       _confirmedBalances = const {};
       _pendingBalances = const {};
+      _confirmedUtxos = const {};
     });
+  }
+
+  Future<String> _broadcastTx(String coin, String txRawHex) async {
+    final uri = Uri.tryParse(_gatewayUrl.trim());
+    if (uri == null || !uri.hasScheme || uri.host.isEmpty) {
+      throw StateError('Configure a valid gateway URL in Settings first.');
+    }
+    final client = GatewayClient(endpoint: uri);
+    try {
+      final txid = await client.chainBroadcast(coin, txRawHex);
+      unawaited(_refreshBalances());
+      return txid;
+    } finally {
+      client.close();
+    }
   }
 
   @override
@@ -815,10 +837,12 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
         addressIndexes: _addressIndexes,
         confirmedBalances: _confirmedBalances,
         pendingBalances: _pendingBalances,
+        confirmedUtxos: _confirmedUtxos,
         syncingBalances: _syncingBalances,
         onRefreshBalances: () => _refreshBalances(rescan: false),
         onRescanBalances: () => _refreshBalances(rescan: true),
         onNewAddress: _newReceiveAddress,
+        onBroadcastTx: _broadcastTx,
         onAutoLockChanged: _setAutoLockMinutes,
         onCreateWallet: _createWallet,
         onRestoreWallet: _restoreWallet,
@@ -1366,10 +1390,12 @@ class _WalletTab extends StatelessWidget {
     required this.addressIndexes,
     required this.confirmedBalances,
     required this.pendingBalances,
+    required this.confirmedUtxos,
     required this.syncingBalances,
     required this.onRefreshBalances,
     required this.onRescanBalances,
     required this.onNewAddress,
+    required this.onBroadcastTx,
     required this.onAutoLockChanged,
     required this.onCreateWallet,
     required this.onRestoreWallet,
@@ -1392,10 +1418,12 @@ class _WalletTab extends StatelessWidget {
   final Map<String, int> addressIndexes;
   final Map<String, BigInt> confirmedBalances;
   final Map<String, BigInt> pendingBalances;
+  final Map<String, List<GatewayUtxo>> confirmedUtxos;
   final bool syncingBalances;
   final Future<void> Function() onRefreshBalances;
   final Future<void> Function() onRescanBalances;
   final Future<void> Function(String ticker) onNewAddress;
+  final Future<String> Function(String coin, String txRawHex) onBroadcastTx;
   final ValueChanged<int> onAutoLockChanged;
   final VoidCallback onCreateWallet;
   final VoidCallback onRestoreWallet;
@@ -1527,6 +1555,19 @@ class _WalletTab extends StatelessWidget {
     final addrCtrl = TextEditingController();
     final amtCtrl = TextEditingController();
     String? errorText;
+    SignedPayment? preview;
+    bool broadcasting = false;
+
+    BigInt? parseUnits(String raw) {
+      final cleaned = raw.trim();
+      if (!RegExp(r'^\d+(\.\d{0,8})?$').hasMatch(cleaned)) return null;
+      final parts = cleaned.split('.');
+      final whole = BigInt.parse(parts[0]);
+      final fracStr = parts.length > 1 ? parts[1].padRight(8, '0') : '00000000';
+      final units = whole * BigInt.from(100000000) + BigInt.parse(fracStr);
+      return units > BigInt.zero ? units : null;
+    }
+
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -1554,50 +1595,156 @@ class _WalletTab extends StatelessWidget {
                   ],
                 ),
                 const SizedBox(height: 14),
-                TextField(
-                  controller: addrCtrl,
-                  decoration: InputDecoration(
-                    labelText: 'Destination $ticker address',
-                    border: const OutlineInputBorder(),
+                if (preview == null) ...[
+                  TextField(
+                    controller: addrCtrl,
+                    decoration: InputDecoration(
+                      labelText: 'Destination $ticker address',
+                      border: const OutlineInputBorder(),
+                    ),
                   ),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: amtCtrl,
-                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                  decoration: InputDecoration(
-                    labelText: 'Amount ($ticker)',
-                    border: const OutlineInputBorder(),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: amtCtrl,
+                    keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                    decoration: InputDecoration(
+                      labelText: 'Amount ($ticker)',
+                      helperText: 'Available: ${formatUnits(confirmedBalances[ticker] ?? BigInt.zero)} $ticker',
+                      border: const OutlineInputBorder(),
+                    ),
                   ),
-                ),
-                if (errorText != null) ...[
-                  const SizedBox(height: 8),
-                  Text(errorText!, style: TextStyle(color: sc.error, fontSize: 13)),
-                ],
-                const SizedBox(height: 14),
-                FilledButton.icon(
-                  onPressed: () {
-                    final dest = addrCtrl.text.trim();
-                    final amt = amtCtrl.text.trim();
-                    if (dest.isEmpty || amt.isEmpty) {
-                      setSheetState(() => errorText = 'Enter both a destination address and an amount.');
-                      return;
-                    }
-                    final core = DexRustCore.tryOpen();
-                    if (core != null && !core.validateAddress(coin: ticker, address: dest)) {
-                      setSheetState(() => errorText = 'That is not a valid $ticker mainnet address.');
-                      return;
-                    }
-                    Navigator.pop(ctx);
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(
-                        content: Text('Valid $ticker address. On-device tx signing will send once live UTXOs sync.'),
+                  if (errorText != null) ...[
+                    const SizedBox(height: 8),
+                    Text(errorText!, style: TextStyle(color: sc.error, fontSize: 13)),
+                  ],
+                  const SizedBox(height: 14),
+                  FilledButton.icon(
+                    onPressed: () {
+                      final dest = addrCtrl.text.trim();
+                      final amtUnits = parseUnits(amtCtrl.text);
+                      if (dest.isEmpty || amtUnits == null) {
+                        setSheetState(() => errorText = 'Enter a valid destination address and amount.');
+                        return;
+                      }
+                      final core = DexRustCore.tryOpen();
+                      if (core == null) {
+                        setSheetState(() => errorText = 'Rust wallet core is only loaded on Android.');
+                        return;
+                      }
+                      if (!core.validateAddress(coin: ticker, address: dest)) {
+                        setSheetState(() => errorText = 'That is not a valid $ticker mainnet address.');
+                        return;
+                      }
+                      final utxos = (confirmedUtxos[ticker] ?? const <GatewayUtxo>[])
+                          .map((u) => {
+                                'txid': u.txid,
+                                'vout': u.vout,
+                                'value_units': u.valueUnits.toString(),
+                                'script_pubkey': u.scriptPubkeyHex,
+                              })
+                          .toList(growable: false);
+                      if (utxos.isEmpty) {
+                        setSheetState(() => errorText = 'No confirmed $ticker outputs available to spend yet.');
+                        return;
+                      }
+                      final (signed, err) = core.buildSignedPayment(
+                        words: walletWords!,
+                        coin: ticker,
+                        toAddress: dest,
+                        amountUnits: amtUnits,
+                        utxos: utxos,
+                        maxReceiveIndex: addressIndexes[ticker] ?? 0,
+                      );
+                      if (signed == null) {
+                        setSheetState(() => errorText = err ?? 'Could not build transaction.');
+                        return;
+                      }
+                      setSheetState(() {
+                        errorText = null;
+                        preview = signed;
+                      });
+                    },
+                    icon: const Icon(Icons.preview_rounded, size: 18),
+                    label: Text('Preview send $ticker'),
+                  ),
+                ] else ...[
+                  Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: sc.surfaceContainerHighest.withValues(alpha: 0.45),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: sc.outlineVariant.withValues(alpha: 0.6)),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text('Amount: ${formatUnits(preview!.amountUnits)} $ticker', style: const TextStyle(fontWeight: FontWeight.w600)),
+                        const SizedBox(height: 4),
+                        Text('Network fee: ${formatUnits(preview!.feeUnits)} $ticker (${preview!.vsize} vB)'),
+                        if (preview!.changeUnits > BigInt.zero) ...[
+                          const SizedBox(height: 4),
+                          Text('Change: ${formatUnits(preview!.changeUnits)} $ticker'),
+                        ],
+                        const SizedBox(height: 6),
+                        Text(
+                          'txid: ${preview!.txid}',
+                          style: const TextStyle(fontFamily: 'monospace', fontSize: 11),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (errorText != null) ...[
+                    const SizedBox(height: 8),
+                    Text(errorText!, style: TextStyle(color: sc.error, fontSize: 13)),
+                  ],
+                  const SizedBox(height: 14),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton(
+                          onPressed: broadcasting ? null : () => setSheetState(() => preview = null),
+                          child: const Text('Back'),
+                        ),
                       ),
-                    );
-                  },
-                  icon: const Icon(Icons.send_rounded, size: 18),
-                  label: Text('Review send $ticker'),
-                ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: FilledButton.icon(
+                          onPressed: broadcasting
+                              ? null
+                              : () async {
+                                  setSheetState(() {
+                                    broadcasting = true;
+                                    errorText = null;
+                                  });
+                                  try {
+                                    final txid = await onBroadcastTx(ticker, preview!.txRaw);
+                                    if (!ctx.mounted) return;
+                                    Navigator.pop(ctx);
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      SnackBar(content: Text('Sent $ticker · txid ${txid.substring(0, 12)}…')),
+                                    );
+                                  } catch (e) {
+                                    setSheetState(() {
+                                      broadcasting = false;
+                                      errorText = e.toString();
+                                    });
+                                  }
+                                },
+                          icon: broadcasting
+                              ? const SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(strokeWidth: 2),
+                                )
+                              : const Icon(Icons.send_rounded, size: 18),
+                          label: const Text('Confirm & send'),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
               ],
             ),
           );

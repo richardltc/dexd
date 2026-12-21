@@ -199,6 +199,19 @@ class GatewayClient {
         .toList(growable: false);
   }
 
+  Future<String> chainBroadcast(String coin, String txRawHex) async {
+    final result = await _call('chain.broadcast', {
+      'coin': coin,
+      'tx_raw': txRawHex,
+    }) as Map<String, dynamic>? ?? const {};
+    final accepted = result['accepted'] as bool? ?? false;
+    final txid = result['txid'] as String? ?? '';
+    if (!accepted || txid.isEmpty) {
+      throw StateError('Gateway rejected the transaction.');
+    }
+    return txid;
+  }
+
   Future<bool> registerPushWebhook({
     required String identity,
     required String webhookUrl,
