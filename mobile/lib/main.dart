@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -81,7 +82,7 @@ class _HomeShell extends StatefulWidget {
   State<_HomeShell> createState() => _HomeShellState();
 }
 
-class _HomeShellState extends State<_HomeShell> {
+class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
   int _tab = 0;
   GatewayInfo? _gatewayInfo;
   Map<String, ChainTip?> _tips = const {};
@@ -95,13 +96,47 @@ class _HomeShellState extends State<_HomeShell> {
   bool _backupConfirmed = false;
   bool _biometricsAvailable = false;
   bool _biometricsEnabled = false;
+  int _autoLockMinutes = 5;
+  DateTime? _pausedAt;
+  Map<String, int> _addressIndexes = const {};
   String? _walletWords;
   Map<String, String> _addresses = const {};
+  Map<String, BigInt> _confirmedBalances = const {};
+  Map<String, BigInt> _pendingBalances = const {};
+  bool _syncingBalances = false;
+  Timer? _balanceTimer;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _initAppState();
+    _balanceTimer = Timer.periodic(
+      const Duration(seconds: 30),
+      (_) => _refreshBalances(),
+    );
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _balanceTimer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused || state == AppLifecycleState.inactive) {
+      _pausedAt ??= DateTime.now();
+    } else if (state == AppLifecycleState.resumed) {
+      final pausedAt = _pausedAt;
+      _pausedAt = null;
+      if (pausedAt != null && _walletWords != null && _autoLockMinutes > 0) {
+        if (DateTime.now().difference(pausedAt) >= Duration(minutes: _autoLockMinutes)) {
+          _lockWallet();
+        }
+      }
+    }
   }
 
   Future<void> _initAppState() async {
@@ -114,6 +149,8 @@ class _HomeShellState extends State<_HomeShell> {
       String savedUrl = _gatewayUrl;
       String savedWebhook = _webhookUrl;
       bool savedHome = _singleHomeGateway;
+      int savedAutoLock = _autoLockMinutes;
+      final savedIndexes = <String, int>{};
       final settingsFile = File(settingsPath);
       if (await settingsFile.exists()) {
         final raw = await settingsFile.readAsString();
@@ -123,6 +160,14 @@ class _HomeShellState extends State<_HomeShell> {
             : savedUrl;
         savedWebhook = (map['push_webhook'] as String?) ?? '';
         savedHome = (map['single_home_gateway'] as bool?) ?? false;
+        savedAutoLock = (map['auto_lock_mins'] as num?)?.toInt() ?? 5;
+        final rawIdx = map['address_indexes'];
+        if (rawIdx is Map) {
+          for (final entry in rawIdx.entries) {
+            final v = entry.value;
+            if (v is num && v >= 0) savedIndexes[entry.key.toString()] = v.toInt();
+          }
+        }
       }
       bool bioAvailable = false;
       bool bioEnabled = false;
@@ -137,6 +182,8 @@ class _HomeShellState extends State<_HomeShell> {
         _gatewayUrl = savedUrl;
         _webhookUrl = savedWebhook;
         _singleHomeGateway = savedHome;
+        _autoLockMinutes = savedAutoLock;
+        _addressIndexes = savedIndexes;
         _biometricsAvailable = bioAvailable;
         _biometricsEnabled = bioEnabled;
         if (core != null) {
@@ -173,6 +220,20 @@ class _HomeShellState extends State<_HomeShell> {
     } catch (_) {}
   }
 
+  Future<void> _persistSettings() async {
+    final path = _settingsPath;
+    if (path == null) return;
+    try {
+      await File(path).writeAsString(jsonEncode({
+        'gateway_url': _gatewayUrl,
+        'push_webhook': _webhookUrl,
+        'single_home_gateway': _singleHomeGateway,
+        'auto_lock_mins': _autoLockMinutes,
+        'address_indexes': _addressIndexes,
+      }));
+    } catch (_) {}
+  }
+
   Future<void> _saveSettings({
     required String gatewayUrl,
     required String webhookUrl,
@@ -183,15 +244,12 @@ class _HomeShellState extends State<_HomeShell> {
       _webhookUrl = webhookUrl;
       _singleHomeGateway = singleHomeGateway;
     });
-    final path = _settingsPath;
-    if (path == null) return;
-    try {
-      await File(path).writeAsString(jsonEncode({
-        'gateway_url': gatewayUrl,
-        'push_webhook': webhookUrl,
-        'single_home_gateway': singleHomeGateway,
-      }));
-    } catch (_) {}
+    await _persistSettings();
+  }
+
+  Future<void> _setAutoLockMinutes(int minutes) async {
+    setState(() => _autoLockMinutes = minutes);
+    await _persistSettings();
   }
 
   void _onGatewayUpdated(
@@ -204,12 +262,110 @@ class _HomeShellState extends State<_HomeShell> {
       _tips = tips;
       _offers = offers;
     });
+    if (info != null && _addresses.isNotEmpty) {
+      unawaited(_refreshBalances());
+    }
+  }
+
+  Future<void> _refreshBalances({bool rescan = false}) async {
+    final words = _walletWords;
+    if (_syncingBalances || _addresses.isEmpty || words == null) return;
+    final uri = Uri.tryParse(_gatewayUrl.trim());
+    if (uri == null || !uri.hasScheme || uri.host.isEmpty) return;
+    final core = DexRustCore.tryOpen();
+    if (core == null) return;
+    if (mounted) {
+      setState(() => _syncingBalances = true);
+    }
+    final client = GatewayClient(endpoint: uri);
+    final nextConfirmed = Map<String, BigInt>.from(_confirmedBalances);
+    final nextPending = Map<String, BigInt>.from(_pendingBalances);
+    final nextIndexes = Map<String, int>.from(_addressIndexes);
+    final nextAddresses = Map<String, String>.from(_addresses);
+    var discoveredNew = false;
+    try {
+      for (final (ticker, _) in _supportedCoins) {
+        final currentIdx = nextIndexes[ticker] ?? 0;
+        final maxIdx = rescan ? currentIdx + 5 : currentIdx;
+        final scripts = <String>[];
+        final scriptToIdx = <String, int>{};
+        for (var i = 0; i <= maxIdx; i++) {
+          final addr = core.receiveAddress(words: words, coin: ticker, index: i);
+          if (addr.isEmpty) continue;
+          final scriptHex = core.addressScriptHex(coin: ticker, address: addr);
+          if (scriptHex == null || scriptHex.isEmpty) continue;
+          scripts.add(scriptHex);
+          scriptToIdx[scriptHex] = i;
+        }
+        if (scripts.isEmpty) continue;
+        try {
+          final utxos = await client.chainUtxos(ticker, scripts);
+          var confirmed = BigInt.zero;
+          var pending = BigInt.zero;
+          var highestUsed = currentIdx;
+          for (final u in utxos) {
+            if (u.confirmations >= 1) {
+              confirmed += u.valueUnits;
+            } else {
+              pending += u.valueUnits;
+            }
+            final hitIdx = scriptToIdx[u.scriptPubkeyHex];
+            if (hitIdx != null && hitIdx > highestUsed) {
+              highestUsed = hitIdx;
+            }
+          }
+          nextConfirmed[ticker] = confirmed;
+          nextPending[ticker] = pending;
+          if (rescan && highestUsed > currentIdx) {
+            nextIndexes[ticker] = highestUsed;
+            nextAddresses[ticker] = core.receiveAddress(
+              words: words,
+              coin: ticker,
+              index: highestUsed,
+            );
+            discoveredNew = true;
+          }
+        } catch (_) {
+          // Coin may not have an active chain indexer on this gateway yet.
+        }
+      }
+    } finally {
+      client.close();
+      if (discoveredNew) {
+        await _persistSettings();
+      }
+      if (mounted) {
+        setState(() {
+          _confirmedBalances = nextConfirmed;
+          _pendingBalances = nextPending;
+          _addressIndexes = nextIndexes;
+          _addresses = nextAddresses;
+          _syncingBalances = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _newReceiveAddress(String ticker) async {
+    final words = _walletWords;
+    final core = DexRustCore.tryOpen();
+    if (words == null || core == null) return;
+    final nextIdx = (_addressIndexes[ticker] ?? 0) + 1;
+    final addr = core.receiveAddress(words: words, coin: ticker, index: nextIdx);
+    if (addr.isEmpty) return;
+    setState(() {
+      _addressIndexes = {..._addressIndexes, ticker: nextIdx};
+      _addresses = {..._addresses, ticker: addr};
+    });
+    await _persistSettings();
+    unawaited(_refreshBalances());
   }
 
   void _applyUnlockedWords(DexRustCore core, String words, {bool markConfirmed = false}) {
     final addrs = <String, String>{};
     for (final (ticker, _) in _supportedCoins) {
-      addrs[ticker] = core.receiveAddress(words: words, coin: ticker);
+      final idx = _addressIndexes[ticker] ?? 0;
+      addrs[ticker] = core.receiveAddress(words: words, coin: ticker, index: idx);
     }
     setState(() {
       _walletExists = true;
@@ -217,6 +373,7 @@ class _HomeShellState extends State<_HomeShell> {
       _addresses = addrs;
       if (markConfirmed) _backupConfirmed = true;
     });
+    unawaited(_refreshBalances());
   }
 
   Future<(String, String)?> _promptRestore() async {
@@ -469,6 +626,38 @@ class _HomeShellState extends State<_HomeShell> {
     return result;
   }
 
+  Future<int?> _promptWordCount() async {
+    int selected = 12;
+    return showDialog<int>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: const Text('Recovery phrase length'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text('Choose how many recovery words to generate for your new wallet.'),
+              const SizedBox(height: 14),
+              SegmentedButton<int>(
+                segments: const [
+                  ButtonSegment<int>(value: 12, label: Text('12 words')),
+                  ButtonSegment<int>(value: 24, label: Text('24 words')),
+                ],
+                selected: {selected},
+                onSelectionChanged: (s) => setDialogState(() => selected = s.first),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+            FilledButton(onPressed: () => Navigator.pop(ctx, selected), child: const Text('Continue')),
+          ],
+        ),
+      ),
+    );
+  }
+
   Future<void> _createWallet() async {
     final core = DexRustCore.tryOpen();
     if (core == null || _walletPath == null) {
@@ -477,6 +666,8 @@ class _HomeShellState extends State<_HomeShell> {
       );
       return;
     }
+    final wordCount = await _promptWordCount();
+    if (wordCount == null || !mounted) return;
     final password = await _promptPassword(
       title: 'Create encrypted wallet',
       action: 'Create',
@@ -490,7 +681,7 @@ class _HomeShellState extends State<_HomeShell> {
       );
       return;
     }
-    final words = core.generateWords(wordCount: 12);
+    final words = core.generateWords(wordCount: wordCount);
     final saved = core.walletSaveNew(path: _walletPath!, words: words, password: password);
     if (!mounted) return;
     if (!saved) {
@@ -597,6 +788,8 @@ class _HomeShellState extends State<_HomeShell> {
     setState(() {
       _walletWords = null;
       _addresses = const {};
+      _confirmedBalances = const {};
+      _pendingBalances = const {};
     });
   }
 
@@ -606,6 +799,7 @@ class _HomeShellState extends State<_HomeShell> {
       _SwapTab(
         gatewayConnected: _gatewayInfo != null,
         offers: _offers,
+        balances: _confirmedBalances,
         onOpenWallet: () => setState(() => _tab = 1),
       ),
       _WalletTab(
@@ -615,8 +809,17 @@ class _HomeShellState extends State<_HomeShell> {
         backupConfirmed: _backupConfirmed,
         biometricsAvailable: _biometricsAvailable,
         biometricsEnabled: _biometricsEnabled,
+        autoLockMinutes: _autoLockMinutes,
         walletWords: _walletWords,
         addresses: _addresses,
+        addressIndexes: _addressIndexes,
+        confirmedBalances: _confirmedBalances,
+        pendingBalances: _pendingBalances,
+        syncingBalances: _syncingBalances,
+        onRefreshBalances: () => _refreshBalances(rescan: false),
+        onRescanBalances: () => _refreshBalances(rescan: true),
+        onNewAddress: _newReceiveAddress,
+        onAutoLockChanged: _setAutoLockMinutes,
         onCreateWallet: _createWallet,
         onRestoreWallet: _restoreWallet,
         onConfirmBackup: _confirmBackup,
@@ -718,11 +921,13 @@ class _SwapTab extends StatefulWidget {
   const _SwapTab({
     required this.gatewayConnected,
     required this.offers,
+    required this.balances,
     required this.onOpenWallet,
   });
 
   final bool gatewayConnected;
   final List<MarketOrder> offers;
+  final Map<String, BigInt> balances;
   final VoidCallback onOpenWallet;
 
   @override
@@ -888,15 +1093,22 @@ class _SwapTabState extends State<_SwapTab> {
       decoration: TextDecoration.underline,
     );
 
+    final fromBalance = widget.balances[_fromCoin] ?? BigInt.zero;
     final Widget fromMetaWidget = Wrap(
       crossAxisAlignment: WrapCrossAlignment.center,
       spacing: 4,
       children: [
-        Text('Your balance: 0 $_fromCoin · Add $_fromCoin to your wallet.', style: smallStyle),
-        InkWell(
-          onTap: widget.onOpenWallet,
-          child: Text('Receive $_fromCoin', style: linkStyle),
+        Text(
+          fromBalance > BigInt.zero
+              ? 'Your balance: ${formatUnits(fromBalance)} $_fromCoin'
+              : 'Your balance: 0 $_fromCoin · Add $_fromCoin to your wallet.',
+          style: smallStyle,
         ),
+        if (fromBalance == BigInt.zero)
+          InkWell(
+            onTap: widget.onOpenWallet,
+            child: Text('Receive $_fromCoin', style: linkStyle),
+          ),
       ],
     );
 
@@ -1148,8 +1360,17 @@ class _WalletTab extends StatelessWidget {
     required this.backupConfirmed,
     required this.biometricsAvailable,
     required this.biometricsEnabled,
+    required this.autoLockMinutes,
     required this.walletWords,
     required this.addresses,
+    required this.addressIndexes,
+    required this.confirmedBalances,
+    required this.pendingBalances,
+    required this.syncingBalances,
+    required this.onRefreshBalances,
+    required this.onRescanBalances,
+    required this.onNewAddress,
+    required this.onAutoLockChanged,
     required this.onCreateWallet,
     required this.onRestoreWallet,
     required this.onConfirmBackup,
@@ -1165,8 +1386,17 @@ class _WalletTab extends StatelessWidget {
   final bool backupConfirmed;
   final bool biometricsAvailable;
   final bool biometricsEnabled;
+  final int autoLockMinutes;
   final String? walletWords;
   final Map<String, String> addresses;
+  final Map<String, int> addressIndexes;
+  final Map<String, BigInt> confirmedBalances;
+  final Map<String, BigInt> pendingBalances;
+  final bool syncingBalances;
+  final Future<void> Function() onRefreshBalances;
+  final Future<void> Function() onRescanBalances;
+  final Future<void> Function(String ticker) onNewAddress;
+  final ValueChanged<int> onAutoLockChanged;
   final VoidCallback onCreateWallet;
   final VoidCallback onRestoreWallet;
   final VoidCallback onConfirmBackup;
@@ -1233,22 +1463,46 @@ class _WalletTab extends StatelessWidget {
                   ),
                 ),
               const SizedBox(height: 14),
+              Text(
+                'Address #${addressIndexes[ticker] ?? 0}',
+                style: tt.bodySmall?.copyWith(color: Theme.of(ctx).colorScheme.onSurfaceVariant),
+              ),
+              const SizedBox(height: 4),
               SelectableText(
                 addr,
                 textAlign: TextAlign.center,
                 style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
               ),
               const SizedBox(height: 14),
-              FilledButton.icon(
-                onPressed: () {
-                  Clipboard.setData(ClipboardData(text: addr));
-                  Navigator.pop(ctx);
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(content: Text('$ticker address copied.')),
-                  );
-                },
-                icon: const Icon(Icons.copy_rounded, size: 18),
-                label: const Text('Copy address'),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  OutlinedButton.icon(
+                    onPressed: () async {
+                      Navigator.pop(ctx);
+                      await onNewAddress(ticker);
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(content: Text('Generated new $ticker receive address.')),
+                        );
+                      }
+                    },
+                    icon: const Icon(Icons.add_rounded, size: 18),
+                    label: const Text('New address'),
+                  ),
+                  const SizedBox(width: 10),
+                  FilledButton.icon(
+                    onPressed: () {
+                      Clipboard.setData(ClipboardData(text: addr));
+                      Navigator.pop(ctx);
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(content: Text('$ticker address copied.')),
+                      );
+                    },
+                    icon: const Icon(Icons.copy_rounded, size: 18),
+                    label: const Text('Copy address'),
+                  ),
+                ],
               ),
             ],
           ),
@@ -1358,10 +1612,28 @@ class _WalletTab extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final textTheme = Theme.of(context).textTheme;
-    return ListView(
+    return RefreshIndicator(
+      onRefresh: onRefreshBalances,
+      child: ListView(
       padding: const EdgeInsets.all(16),
       children: [
-        Text('Wallet', style: textTheme.headlineSmall),
+        Row(
+          children: [
+            Expanded(child: Text('Wallet', style: textTheme.headlineSmall)),
+            if (walletWords != null)
+              IconButton(
+                tooltip: 'Refresh balances',
+                onPressed: syncingBalances ? null : () => onRefreshBalances(),
+                icon: syncingBalances
+                    ? const SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.refresh_rounded),
+              ),
+          ],
+        ),
         const SizedBox(height: 4),
         Text(
           'Keys stay encrypted on this device. Balances are verified against Merkle proofs.',
@@ -1507,6 +1779,36 @@ class _WalletTab extends StatelessWidget {
                       onChanged: onToggleBiometrics,
                     ),
                   ],
+                  const Divider(height: 20),
+                  Row(
+                    children: [
+                      const Icon(Icons.timer_outlined, size: 20),
+                      const SizedBox(width: 10),
+                      const Expanded(child: Text('Auto-lock after leaving app')),
+                      DropdownButton<int>(
+                        value: autoLockMinutes,
+                        underline: const SizedBox.shrink(),
+                        items: const [
+                          DropdownMenuItem(value: 0, child: Text('Off')),
+                          DropdownMenuItem(value: 1, child: Text('1 min')),
+                          DropdownMenuItem(value: 5, child: Text('5 min')),
+                          DropdownMenuItem(value: 15, child: Text('15 min')),
+                        ],
+                        onChanged: (v) {
+                          if (v != null) onAutoLockChanged(v);
+                        },
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: TextButton.icon(
+                      onPressed: syncingBalances ? null : () => onRescanBalances(),
+                      icon: const Icon(Icons.manage_search_rounded, size: 18),
+                      label: const Text('Rescan addresses'),
+                    ),
+                  ),
                 ],
               ),
             ),
@@ -1528,9 +1830,27 @@ class _WalletTab extends StatelessWidget {
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
                     ),
-                    trailing: Text(
-                      '0 $ticker',
-                      style: const TextStyle(fontFeatures: [FontFeature.tabularFigures()]),
+                    trailing: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        Text(
+                          '${formatUnits(confirmedBalances[ticker] ?? BigInt.zero)} $ticker',
+                          style: const TextStyle(
+                            fontWeight: FontWeight.w600,
+                            fontFeatures: [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                        if ((pendingBalances[ticker] ?? BigInt.zero) > BigInt.zero)
+                          Text(
+                            '+${formatUnits(pendingBalances[ticker]!)} pending',
+                            style: textTheme.bodySmall?.copyWith(
+                              color: Theme.of(context).colorScheme.primary,
+                              fontSize: 11,
+                              fontFeatures: const [FontFeature.tabularFigures()],
+                            ),
+                          ),
+                      ],
                     ),
                   ),
                   const SizedBox(height: 6),
@@ -1558,6 +1878,7 @@ class _WalletTab extends StatelessWidget {
             ),
           ),
       ],
+      ),
     );
   }
 }
