@@ -1464,11 +1464,17 @@ class _WalletTab extends StatelessWidget {
     if (tip == null) return 'Syncing · waiting for first block';
     final nowSecs = DateTime.now().millisecondsSinceEpoch ~/ 1000;
     final ageSecs = nowSecs - tip.time;
-    if (tip.time <= 0) return 'Block #${tip.height}';
+    if (tip.time <= 0) return '#${tip.height}';
     if (ageSecs < 900) return '#${tip.height} · synced';
     if (ageSecs < 3600) return '#${tip.height} · ${ageSecs ~/ 60}m behind';
-    if (ageSecs < 86400) return '#${tip.height} · ${ageSecs ~/ 3600}h behind';
-    return '#${tip.height} · ${ageSecs ~/ 86400}d behind';
+    if (ageSecs < 86400) {
+      final h = ageSecs ~/ 3600;
+      final m = (ageSecs % 3600) ~/ 60;
+      return '#${tip.height} · ${h}h ${m}m behind';
+    }
+    final d = ageSecs ~/ 86400;
+    final h = (ageSecs % 86400) ~/ 3600;
+    return '#${tip.height} · ${d}d ${h}h behind';
   }
 
   void _showReceiveSheet(BuildContext context, String ticker, String name) {
