@@ -246,6 +246,18 @@ struct UtxosParam {
     scripts: Vec<String>,
 }
 
+#[derive(Deserialize)]
+struct HistoryParam {
+    coin: String,
+    scripts: Vec<String>,
+    #[serde(default = "default_history_limit")]
+    limit: usize,
+}
+
+fn default_history_limit() -> usize {
+    50
+}
+
 fn parse_pubkey(s: &str) -> Result<PublicKey, ErrorObjectOwned> {
     let bytes = hex::decode(s).map_err(|_| bad_params("expected 33-byte compressed hex pubkey"))?;
     PublicKey::from_slice(&bytes).map_err(|_| bad_params("invalid compressed secp256k1 pubkey"))
@@ -434,6 +446,40 @@ pub fn build_module(state: Arc<GatewayState>) -> Result<RpcModule<Arc<GatewaySta
                 })
                 .collect();
             Ok::<Value, ErrorObjectOwned>(json!({ "utxos": utxos }))
+        })
+        .map_err(std::io::Error::other)?;
+
+    module
+        .register_method("chain.history", |params, ctx, _| {
+            let p: HistoryParam = params.parse().map_err(|e| bad_params(e.to_string()))?;
+            let coin = parse_coin(&p.coin)?;
+            if p.scripts.len() > MAX_SCRIPTS_PER_CALL {
+                return Err(bad_params(format!("too many scripts (max {MAX_SCRIPTS_PER_CALL})")));
+            }
+            let mut decoded = Vec::with_capacity(p.scripts.len());
+            for s in &p.scripts {
+                decoded.push(hex::decode(s).map_err(|_| bad_params("script must be valid hex"))?);
+            }
+            let refs: Vec<&[u8]> = decoded.iter().map(Vec::as_slice).collect();
+            let limit = p.limit.clamp(1, 200);
+            let indexes = ctx.indexes.read().map_err(|_| ErrorObjectOwned::owned(1500, "index lock poisoned", None::<()>))?;
+            let Some(idx) = indexes.get(&coin) else {
+                return Err(bad_params(format!("coin {} is not served on this gateway", coin.ticker())));
+            };
+            let history: Vec<Value> = idx
+                .history(&refs, limit)
+                .into_iter()
+                .map(|h| {
+                    json!({
+                        "txid": hex::encode(h.txid.0),
+                        "height": h.height,
+                        "confirmations": h.confirmations,
+                        "delta_units": h.delta_units.to_string(),
+                        "timestamp": h.timestamp,
+                    })
+                })
+                .collect();
+            Ok::<Value, ErrorObjectOwned>(json!({ "history": history }))
         })
         .map_err(std::io::Error::other)?;
 

@@ -60,6 +60,25 @@ pub struct IndexedUtxo {
     pub proof: TxProof,
 }
 
+/// Confirmed transaction history entry affecting one or more watched scripts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryRecord {
+    pub txid: Txid,
+    pub height: u32,
+    pub confirmations: u32,
+    /// Net value change for the queried script(s) in integer base units (`> 0` received, `< 0` sent).
+    pub delta_units: i128,
+    pub timestamp: u32,
+}
+
+#[derive(Clone, Debug)]
+struct ScriptTxEntry {
+    txid: Txid,
+    height: u32,
+    delta_units: i128,
+    timestamp: u32,
+}
+
 /// Record of a spent output so a reorg can restore it cleanly.
 #[derive(Clone, Debug)]
 struct SpentUndo {
@@ -85,6 +104,7 @@ struct BlockUndo {
     txids: Vec<Txid>,
     created_outpoints: Vec<OutPoint>,
     spent_outpoints: Vec<SpentUndo>,
+    history_scripts: Vec<Vec<u8>>,
 }
 
 /// In-memory script index with exact reorg undo history.
@@ -97,6 +117,7 @@ pub struct ScriptIndex {
     tx_proofs: HashMap<Txid, TxProof>,
     utxos: HashMap<OutPoint, UtxoEntry>,
     by_script: HashMap<Vec<u8>, HashSet<OutPoint>>,
+    history_by_script: HashMap<Vec<u8>, Vec<ScriptTxEntry>>,
     spends: HashMap<OutPoint, Txid>,
     undo: Vec<BlockUndo>,
 }
@@ -109,6 +130,7 @@ impl ScriptIndex {
             tx_proofs: HashMap::new(),
             utxos: HashMap::new(),
             by_script: HashMap::new(),
+            history_by_script: HashMap::new(),
             spends: HashMap::new(),
             undo: Vec::new(),
         }
@@ -156,10 +178,13 @@ impl ScriptIndex {
 
         let mut created_outpoints = Vec::new();
         let mut spent_outpoints = Vec::new();
+        let mut history_scripts = Vec::new();
+        let block_time = block.header.time;
 
         for (i, tx) in block.txs.iter().enumerate() {
             let txid = txids[i];
             let coinbase = i == 0;
+            let mut tx_deltas: HashMap<Vec<u8>, i128> = HashMap::new();
 
             // Record spends first (a later tx in the same block may spend an earlier tx's output).
             if !coinbase {
@@ -172,6 +197,7 @@ impl ScriptIndex {
                                 self.by_script.remove(&prev_utxo.script_pubkey);
                             }
                         }
+                        *tx_deltas.entry(prev_utxo.script_pubkey.clone()).or_insert(0) -= prev_utxo.value.0 as i128;
                         spent_outpoints.push(SpentUndo {
                             outpoint: input.prev,
                             script_pubkey: prev_utxo.script_pubkey,
@@ -188,12 +214,23 @@ impl ScriptIndex {
                 let Ok(vout_u32) = u32::try_from(vout) else { continue };
                 let outpoint = OutPoint { txid, vout: vout_u32 };
                 let script = out.script_pubkey.as_bytes().to_vec();
+                *tx_deltas.entry(script.clone()).or_insert(0) += out.value.0 as i128;
                 self.by_script.entry(script.clone()).or_default().insert(outpoint);
                 self.utxos.insert(
                     outpoint,
                     UtxoEntry { value: out.value, script_pubkey: script, height, coinbase },
                 );
                 created_outpoints.push(outpoint);
+            }
+
+            for (script, delta_units) in tx_deltas {
+                self.history_by_script.entry(script.clone()).or_default().push(ScriptTxEntry {
+                    txid,
+                    height,
+                    delta_units,
+                    timestamp: block_time,
+                });
+                history_scripts.push(script);
             }
 
             self.tx_proofs.insert(txid, proofs[i].clone());
@@ -206,6 +243,7 @@ impl ScriptIndex {
             txids,
             created_outpoints,
             spent_outpoints,
+            history_scripts,
         });
         Ok(())
     }
@@ -255,6 +293,16 @@ impl ScriptIndex {
                 );
             }
 
+            // Drop history entries recorded for this block.
+            for script in block_undo.history_scripts.into_iter().rev() {
+                if let Some(entries) = self.history_by_script.get_mut(&script) {
+                    entries.pop();
+                    if entries.is_empty() {
+                        self.history_by_script.remove(&script);
+                    }
+                }
+            }
+
             // Drop tx proofs and any remaining spend entries from this block's txs.
             let txid_set: HashSet<Txid> = block_undo.txids.into_iter().collect();
             for txid in &txid_set {
@@ -295,6 +343,36 @@ impl ScriptIndex {
     pub fn spend_of_with_proof(&self, outpoint: &OutPoint) -> Option<TxProof> {
         let spender = self.spends.get(outpoint)?;
         self.tx_proofs.get(spender).cloned()
+    }
+
+    /// Returns confirmed transaction history touching any script in `scripts`, newest first.
+    /// When a transaction touches multiple queried scripts (e.g. change back to the same wallet),
+    /// their deltas are summed into one net entry per `txid`.
+    pub fn history(&self, scripts: &[&[u8]], limit: usize) -> Vec<HistoryRecord> {
+        let Some((tip_h, _)) = self.tip() else {
+            return Vec::new();
+        };
+        let mut by_tx: HashMap<Txid, (u32, i128, u32)> = HashMap::new();
+        for script in scripts {
+            let Some(entries) = self.history_by_script.get(*script) else { continue };
+            for e in entries {
+                let agg = by_tx.entry(e.txid).or_insert((e.height, 0, e.timestamp));
+                agg.1 += e.delta_units;
+            }
+        }
+        let mut out: Vec<HistoryRecord> = by_tx
+            .into_iter()
+            .map(|(txid, (height, delta_units, timestamp))| HistoryRecord {
+                txid,
+                height,
+                confirmations: tip_h.saturating_sub(height).saturating_add(1),
+                delta_units,
+                timestamp,
+            })
+            .collect();
+        out.sort_by(|a, b| b.height.cmp(&a.height).then_with(|| b.txid.0.cmp(&a.txid.0)));
+        out.truncate(limit);
+        out
     }
 
     /// Returns `true` if `outpoint` is currently tracked as unspent in the index.
@@ -418,5 +496,39 @@ mod tests {
         assert_eq!(restored[0].outpoint, cb1_out);
         assert!(idx.utxos_with_proofs(&[script_b.as_bytes()]).is_empty());
         assert!(idx.spend_of_with_proof(&cb1_out).is_none());
+    }
+
+    #[test]
+    fn history_tracks_deltas_and_unwinds_on_reorg() {
+        let params = test_params();
+        let mut idx = ScriptIndex::new(params);
+        let script_a = ScriptBuf::from_bytes(vec![0x51, 0x01, 0x0a]);
+        let script_b = ScriptBuf::from_bytes(vec![0x51, 0x01, 0x0b]);
+
+        let cb1 = coinbase(script_a.clone(), 100_000, 1);
+        let cb1_out = OutPoint { txid: cb1.txid(params), vout: 0 };
+        let blk1 = make_block(params, [0; 32], vec![cb1.clone()]);
+        idx.apply_block(1, &blk1).expect("apply block 1");
+
+        let cb2 = coinbase(script_b.clone(), 100_000, 2);
+        let tx2 = spend(cb1_out, script_b.clone(), 99_000);
+        let blk2 = make_block(params, blk1.header.hash(), vec![cb2, tx2.clone()]);
+        idx.apply_block(2, &blk2).expect("apply block 2");
+
+        let hist_a = idx.history(&[script_a.as_bytes()], 10);
+        assert_eq!(hist_a.len(), 2);
+        assert_eq!(hist_a[0].txid, tx2.txid(params));
+        assert_eq!(hist_a[0].delta_units, -100_000);
+        assert_eq!(hist_a[0].confirmations, 1);
+        assert_eq!(hist_a[1].txid, cb1.txid(params));
+        assert_eq!(hist_a[1].delta_units, 100_000);
+        assert_eq!(hist_a[1].confirmations, 2);
+
+        // Reorg back to block 1: tx2 vanishes from script_a's history.
+        idx.reorg_to(1).expect("reorg to 1");
+        let after = idx.history(&[script_a.as_bytes()], 10);
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].txid, cb1.txid(params));
+        assert_eq!(after[0].confirmations, 1);
     }
 }
