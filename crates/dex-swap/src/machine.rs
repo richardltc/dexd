@@ -73,6 +73,8 @@ pub struct SideCtx {
     pub target_secs: u32,
     /// The light client has a warning about this coin (peers disagree, or it is not synced): do nothing irreversible.
     pub paused: bool,
+    /// Every block up to the tip has been read, so a contract that is not seen is really not there.
+    pub caught_up: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -450,6 +452,10 @@ fn advance(st: &mut SwapState, ctx: &StepContext, actions: &mut Vec<Action>) {
                 st.go(Phase::WaitingForB, "our coins are locked on the chain");
             } else if a_refundable {
                 st.go(Phase::WaitingToRefundA, "the refund time came before our funding appeared");
+            } else if !st.broadcast_started && lock_deadline.is_none_or(|d| ctx.act_time(Side::B).saturating_add(ctx.conf_time(Side::A)) >= d) {
+                // the taker would no longer answer in time (the wallet stayed locked, or dexd was off): our coins would
+                // only sit in the contract until the refund time
+                abort(st, actions, "too late to lock our coins: the other side could no longer lock theirs in time", true);
             } else if let Some(raw) = tx {
                 want_broadcast(st, ctx, Side::A, &raw, actions);
             } else {
@@ -517,7 +523,7 @@ fn advance(st: &mut SwapState, ctx: &StepContext, actions: &mut Vec<Action>) {
                 None => {
                     if st.funded(Side::A).is_some() && a_refundable {
                         st.go(Phase::RefundingA { tx: None }, "the refund time has come");
-                    } else if st.a.is_none() && ctx.a.chain_time as u64 >= terms.t1 as u64 + NEVER_FUNDED_GRACE as u64 {
+                    } else if st.a.is_none() && ctx.a.caught_up && ctx.a.chain_time as u64 >= terms.t1 as u64 + NEVER_FUNDED_GRACE as u64 {
                         st.go(Phase::Aborted, "our funding never appeared on the chain");
                     }
                 }
@@ -632,7 +638,7 @@ fn advance(st: &mut SwapState, ctx: &StepContext, actions: &mut Vec<Action>) {
                 (Phase::WaitingToRefundB, None) => {
                     if st.funded(Side::B).is_some() && b_refundable {
                         st.go(Phase::RefundingB { tx: None }, "the refund time has come");
-                    } else if st.b.is_none() && ctx.b.chain_time as u64 >= terms.t2 as u64 + NEVER_FUNDED_GRACE as u64 {
+                    } else if st.b.is_none() && ctx.b.caught_up && ctx.b.chain_time as u64 >= terms.t2 as u64 + NEVER_FUNDED_GRACE as u64 {
                         st.go(Phase::Aborted, "our funding never appeared on the chain");
                     }
                 }

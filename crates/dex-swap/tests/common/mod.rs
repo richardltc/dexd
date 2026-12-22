@@ -21,7 +21,7 @@ pub fn proposal() -> Proposal {
 
 pub fn side_ctx_defaults() -> (SideCtx, SideCtx) {
     // LTC: 6 confirmations x 150 s; RDD: 30 x 60 s
-    (SideCtx { chain_time: T0, min_conf: 6, target_secs: 150, paused: false }, SideCtx { chain_time: T0, min_conf: 30, target_secs: 60, paused: false })
+    (SideCtx { chain_time: T0, min_conf: 6, target_secs: 150, paused: false, caught_up: true }, SideCtx { chain_time: T0, min_conf: 30, target_secs: 60, paused: false, caught_up: true })
 }
 
 pub fn make_terms() -> Terms {

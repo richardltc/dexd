@@ -491,6 +491,134 @@ async fn junk_ahead_of_the_makers_claim_does_not_hide_the_secret() {
     panic!("the maker never claimed");
 }
 
+/// The taker's dexd goes away just after sending its funding (a laptop lid closing) and comes back once the maker has
+/// claimed it. It never saw the funding unspent, and must still find the claim, read the secret and take the maker's coins.
+#[tokio::test]
+async fn a_taker_offline_while_its_funding_is_claimed_still_gets_the_makers_coins() {
+    offline_taker("offline-claim", 0).await;
+}
+
+/// The same, but it comes back days later, past the point where a funding that never appeared is given up on, while its
+/// light client is still reading blocks. Seeing nothing yet must not end the swap.
+#[tokio::test]
+async fn a_taker_back_after_days_does_not_give_up_before_the_blocks_are_read() {
+    offline_taker("offline-days", 3 * 86_400).await;
+}
+
+async fn offline_taker(name: &str, away: u32) {
+    let w = world(name);
+    let n = (w.a.params().min_confirmations, w.b.params().min_confirmations);
+    let mut taker = Swap::propose(w.taker.clone(), new_swap_id().unwrap(), [5; 32], CoinId::Ltc, CoinId::Rdd, AMOUNT_A, AMOUNT_B).await.unwrap();
+    let SwapMessage::Propose(p) = drain(&w.maker_inbox)[0].clone() else { panic!("expected a proposal") };
+    let mut maker = Swap::accept(w.maker.clone(), p, n.0, n.1).await.unwrap();
+    let mut gone = false;
+    for _ in 0..200 {
+        for m in drain(&w.maker_inbox) {
+            maker.on_message(m).await.unwrap();
+        }
+        if !gone {
+            for m in drain(&w.taker_inbox) {
+                taker.on_message(m).await.unwrap();
+            }
+            taker.tick().await.unwrap();
+            gone = taker.rec.state.phase.name() == "funding_b" && taker.rec.state.broadcast_started;
+        }
+        maker.tick().await.unwrap();
+        if maker.rec.state.phase.is_final() {
+            break;
+        }
+        w.pass(300);
+    }
+    assert!(gone, "the taker sent its funding");
+    assert_eq!(maker.rec.state.phase.name(), "completed", "the maker claimed while the taker was away");
+    // the taker comes back, well before the maker's refund time
+    let mut taker = Swap::load(&w.taker, &taker.id()).unwrap().expect("saved");
+    if away > 0 {
+        w.pass(away);
+        w.a.set_behind(true);
+        w.b.set_behind(true);
+        for _ in 0..5 {
+            taker.tick().await.unwrap();
+            assert!(!taker.rec.state.phase.is_final(), "gave up while still reading blocks: {:?}", taker.rec.state.reason);
+            w.pass(300);
+        }
+        w.a.set_behind(false);
+        w.b.set_behind(false);
+    }
+    for _ in 0..40 {
+        taker.tick().await.unwrap();
+        if taker.rec.state.phase.is_final() {
+            break;
+        }
+        w.pass(300);
+    }
+    assert_eq!(taker.rec.state.phase.name(), "completed", "{:?}", taker.rec.state.reason);
+}
+
+/// A maker claims the taker's coins and sends a few pennies to the same contract, hoping the taker watches those
+/// instead and never reads the secret from the claim.
+#[tokio::test]
+async fn pennies_sent_to_the_contract_do_not_hide_the_makers_claim() {
+    let w = world("pennies");
+    let n = (w.a.params().min_confirmations, w.b.params().min_confirmations);
+    let mut taker = Swap::propose(w.taker.clone(), new_swap_id().unwrap(), [5; 32], CoinId::Ltc, CoinId::Rdd, AMOUNT_A, AMOUNT_B).await.unwrap();
+    let SwapMessage::Propose(p) = drain(&w.maker_inbox)[0].clone() else { panic!("expected a proposal") };
+    let mut maker = Swap::accept(w.maker.clone(), p, n.0, n.1).await.unwrap();
+    let mut sent = false;
+    for _ in 0..200 {
+        for m in drain(&w.maker_inbox) {
+            maker.on_message(m).await.unwrap();
+        }
+        for m in drain(&w.taker_inbox) {
+            taker.on_message(m).await.unwrap();
+        }
+        maker.tick().await.unwrap();
+        // the pennies arrive with the claim, before the taker looks again
+        if !sent && maker.rec.state.phase.name() == "claiming_b" && maker.rec.state.broadcast_started {
+            let script = hex_to_bytes(dex_swap::exec::export_json(&maker.rec)["b"]["contract_script_pubkey"].as_str().unwrap());
+            let pennies = Tx {
+                version: 1,
+                time: None,
+                inputs: vec![TxIn { prev: OutPoint { txid: Txid([9; 32]), vout: 0 }, script_sig: ScriptBuf::new(), sequence: u32::MAX, witness: Vec::new() }],
+                outputs: vec![TxOut { value: Amount(1_000), script_pubkey: ScriptBuf::from_bytes(script) }],
+                lock_time: 0,
+            };
+            w.b.mine_with(300, vec![pennies]);
+            sent = true;
+        }
+        taker.tick().await.unwrap();
+        if maker.rec.state.phase.is_final() && taker.rec.state.phase.is_final() {
+            break;
+        }
+        w.pass(300);
+    }
+    assert!(sent, "the maker claimed");
+    assert_eq!(taker.rec.state.phase.name(), "completed", "{:?}", taker.rec.state.reason);
+}
+
+/// The maker's wallet stays locked until the taker could no longer answer: the maker must not lock coins then.
+#[tokio::test]
+async fn a_maker_unlocked_too_late_does_not_lock_its_coins() {
+    let w = world("late-maker");
+    let n = (w.a.params().min_confirmations, w.b.params().min_confirmations);
+    let mut taker = Swap::propose(w.taker.clone(), new_swap_id().unwrap(), [5; 32], CoinId::Ltc, CoinId::Rdd, AMOUNT_A, AMOUNT_B).await.unwrap();
+    let SwapMessage::Propose(p) = drain(&w.maker_inbox)[0].clone() else { panic!("expected a proposal") };
+    let mut maker = Swap::accept(w.maker.clone(), p, n.0, n.1).await.unwrap();
+    for m in drain(&w.taker_inbox) {
+        taker.on_message(m).await.unwrap();
+    }
+    w.wallets[0].locked.store(true, Ordering::SeqCst);
+    for m in drain(&w.maker_inbox) {
+        maker.on_message(m).await.unwrap();
+    }
+    assert_eq!(maker.rec.state.phase.name(), "funding_a");
+    w.pass(7 * 3600);
+    w.wallets[0].locked.store(false, Ordering::SeqCst);
+    maker.tick().await.unwrap();
+    assert_eq!(maker.rec.state.phase.name(), "aborted", "{:?}", maker.rec.state.reason);
+    assert!(w.a.mempool().is_empty(), "nothing was sent");
+}
+
 fn hex_to_bytes(s: &str) -> Vec<u8> {
     (0..s.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap()).collect()
 }

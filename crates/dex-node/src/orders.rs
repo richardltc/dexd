@@ -74,6 +74,10 @@ pub struct OrdersHub {
     rate: Mutex<RateLimiter>,
     /// Orders that were signed again: old id -> (new id, when). So a take of the old id still finds the order.
     replaced: Mutex<HashMap<OrderId, (OrderId, std::time::Instant)>>,
+    /// Held while one of our orders is being replaced (part filled, renewed, restored, cancelled) and while a proposal
+    /// is matched against it. An order is taken out before its successor exists, and a proposal arriving just then
+    /// would match nothing and be left waiting.
+    replacing: tokio::sync::Mutex<()>,
     /// Live notifications for `book.subscribe`.
     pushes: BookPushes,
 }
@@ -665,6 +669,7 @@ impl Node {
             return;
         }
         for id in due {
+            let _turn = self.orders.replacing.lock().await;
             let Some(own) = lock(&self.orders.own).get(&id).cloned() else { continue };
             let Some((base, quote)) = coins_of(&own.order) else { continue };
             let give_coin = if own.order.body.side == Side::Sell { base } else { quote };
@@ -940,6 +945,7 @@ impl Node {
 
     pub async fn orders_cancel(&self, order_id: String) -> Result<String, DexError> {
         let id = parse_order_id(&order_id)?;
+        let _turn = self.orders.replacing.lock().await;
         let own = lock(&self.orders.own).remove(&id).ok_or_else(|| DexError::new(ErrorCode::SwapNotFound, "you have no order with this id"))?;
         self.save_own()?;
         self.publish_cancel(&own.order.body.pair, id).await;
@@ -1000,11 +1006,15 @@ impl Node {
     /// If a proposal fits one of our own orders exactly, accepts it without asking (the order is our standing
     /// consent, limited to its amount and to our balance); the order shrinks by what was taken.
     pub(crate) async fn try_auto_accept(self: &Arc<Self>, p: &Proposal) {
+        let _turn = self.orders.replacing.lock().await;
         // a take that names an order which was just signed again goes to the new one
         let mut moved = p.clone();
         moved.order_id = self.current_order_id(p.order_id);
         let p = &moved;
-        let Some(taken) = self.reserve_for_proposal(p) else { return };
+        let Some(taken) = self.reserve_for_proposal(p) else {
+            tracing::info!("swap {}: it matches none of our orders exactly; it stays waiting for swaps.accept", hex::encode(&p.swap_id[..4]));
+            return;
+        };
         match self.swaps_accept(hex::encode(p.swap_id)).await {
             Ok(_) => {
                 tracing::info!("swap {}: accepted automatically for order {}", hex::encode(&p.swap_id[..4]), hex::encode(&p.order_id[..4]));
@@ -1122,6 +1132,7 @@ impl Node {
         if taken == 0 {
             return;
         }
+        let _turn = self.orders.replacing.lock().await;
         // the live order that descends from it: same pair, side and price (an "until cancelled" one counts even while paused)
         let successor = {
             let own = lock(&self.orders.own);

@@ -730,3 +730,12 @@ Follows `docs/pairing-proposal.md` and the choices of the same day. What exists 
 - **Decision (user, 2026-12-22: "focus on the better design goal of what dex-spv already does"):** the gateway no longer follows chains itself. `dex-spv` decides which blocks are real, by the same rules as in dexd, and the gateway indexes the verified ones (`bins/dex-gateway/src/sync.rs`). When a block it indexed is replaced it takes it back out; `index.redb` keeps what each of the last 1,000 blocks changed. A peer named with `--peer` is trusted alone. Headers are saved in the data folder. A chain with no new block for 45 minutes is logged as an error. (A first fix, a simple two-peer vote of the gateway's own, was replaced the same day.)
 - **Also fixed:** spends of coins indexed before a restart, or more than about 80 blocks earlier, were never recorded, so they stayed in balances. An index built before this is wrong and has no undo records: move `index.redb` aside and let it sync again.
 - **Checked:** replaced blocks and a spend after a restart on regtest `litecoind` and `divid` (`tests/regtest_reorg.rs`). On mainnet, from empty, LTC, RDD and DIVI reached their tips in about 22 minutes (desktop, about 470 MB resident, 2.3 GB index), including a restart on the way.
+
+## 2026-12-22 Swap safety fixes
+
+- **A contract is judged by every payment to it, spent or not.** dexd used to watch whichever payment to a contract was unspent. A taker whose dexd was off while its funding was claimed never found the claim, so never learned the secret and lost its coins; a maker could also hide its claim by sending pennies to the same contract. Now a spend that reveals the secret counts, whichever payment it spends; otherwise a payment of at least the agreed amount is preferred over a smaller one.
+- **"Our funding never appeared" is concluded only after the blocks have been read.** After days off it could be concluded before the light client had caught up.
+- **A maker does not lock coins once the taker could no longer answer** (wallet locked or dexd off for hours); the swap is cancelled instead.
+- **A proposal is matched only while our order is not being replaced.** A part-filled order is taken down before its successor is signed; a take arriving in between matched nothing and stayed waiting, so of several quick takes one could be left hanging.
+- **Accepting or taking waits for a wallet that is busy**, instead of failing. A proposal that was not accepted stayed waiting until accepted by hand.
+

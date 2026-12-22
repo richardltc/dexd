@@ -27,6 +27,7 @@ struct State {
     delay_broadcasts: bool,
     drop_broadcasts: bool,
     watched: Vec<ScriptBuf>,
+    behind: bool,
     nonce: u64,
     peers: usize,
     paused: bool,
@@ -54,7 +55,7 @@ impl MockBackend {
         // regtest params exist for every coin that has chain support; the mock never relies on network-specific values
         let params = dex_chain::params(coin, Network::Regtest).expect("regtest params exist");
         let genesis = MockBlock { hash: make_hash(0, 0), time: start_time, txs: vec![] };
-        let state = State { blocks: vec![genesis], mempool: vec![], delayed: vec![], delay_broadcasts: false, drop_broadcasts: false, watched: vec![], nonce: 1, peers: 8, paused: false };
+        let state = State { blocks: vec![genesis], mempool: vec![], delayed: vec![], delay_broadcasts: false, drop_broadcasts: false, watched: vec![], behind: false, nonce: 1, peers: 8, paused: false };
         MockBackend { params, state: Arc::new(Mutex::new(state)), events: broadcast::channel(256).0 }
     }
 
@@ -149,6 +150,11 @@ impl MockBackend {
 
     /// Pretend this many peers are connected (0 makes `broadcast` fail).
     /// Simulates peers disagreeing about the chain.
+    /// As a light client still reading blocks after a restart: it sees no payments yet and says it is not caught up.
+    pub fn set_behind(&self, on: bool) {
+        self.st().behind = on;
+    }
+
     pub fn set_paused(&self, on: bool) {
         self.st().paused = on;
     }
@@ -196,6 +202,9 @@ impl ChainBackend for MockBackend {
 
     async fn utxos(&self, scripts: &[ScriptBuf]) -> Result<Vec<ChainUtxo>, SpvError> {
         let s = self.st();
+        if s.behind {
+            return Ok(Vec::new());
+        }
         let tip = s.blocks.len() as u32 - 1;
         let mut created: Vec<(OutPoint, Amount, ScriptBuf, Option<u32>)> = Vec::new();
         let mut spent: Vec<OutPoint> = Vec::new();
@@ -225,8 +234,35 @@ impl ChainBackend for MockBackend {
             .collect())
     }
 
+    async fn outputs(&self, scripts: &[ScriptBuf]) -> Result<Vec<ChainUtxo>, SpvError> {
+        let s = self.st();
+        if s.behind {
+            return Ok(Vec::new());
+        }
+        let tip = s.blocks.len() as u32 - 1;
+        let mut out = Vec::new();
+        for (h, b) in s.blocks.iter().enumerate() {
+            for tx in &b.txs {
+                let txid = tx.txid(self.params);
+                for (vout, o) in tx.outputs.iter().enumerate() {
+                    if scripts.contains(&o.script_pubkey) && self.matches(&s, &o.script_pubkey) {
+                        out.push(ChainUtxo { outpoint: OutPoint { txid, vout: vout as u32 }, value: o.value, script_pubkey: o.script_pubkey.clone(), height: Some(h as u32), confirmations: tip - h as u32 + 1, coinbase: false });
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn caught_up(&self) -> bool {
+        !self.st().behind
+    }
+
     async fn spend_of(&self, outpoint: &OutPoint) -> Result<Option<SeenTx>, SpvError> {
         let s = self.st();
+        if s.behind {
+            return Ok(None);
+        }
         let tip = s.blocks.len() as u32 - 1;
         for (h, b) in s.blocks.iter().enumerate() {
             if let Some(t) = b.txs.iter().find(|t| t.inputs.iter().any(|i| i.prev == *outpoint)) {

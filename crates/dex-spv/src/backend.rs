@@ -73,6 +73,15 @@ pub trait ChainBackend: Send + Sync {
     async fn watch(&self, scripts: &[ScriptBuf], from_height: u32) -> Result<(), SpvError>;
     /// Unspent outputs paying any watched script, with confirmation counts.
     async fn utxos(&self, scripts: &[ScriptBuf]) -> Result<Vec<ChainUtxo>, SpvError>;
+    /// Every output in a block that pays one of these watched scripts, **spent or not**. A swap needs the spent ones:
+    /// its contract may have been funded and claimed while nobody was looking.
+    async fn outputs(&self, scripts: &[ScriptBuf]) -> Result<Vec<ChainUtxo>, SpvError> {
+        self.utxos(scripts).await
+    }
+    /// Has every block up to the verified tip been read for the watched scripts? Until then, seeing nothing proves nothing.
+    fn caught_up(&self) -> bool {
+        true
+    }
     /// The confirmed or mempool transaction spending `outpoint`, if seen (used to read a swap secret).
     async fn spend_of(&self, outpoint: &OutPoint) -> Result<Option<SeenTx>, SpvError>;
     /// Every unconfirmed transaction seen spending `outpoint`. Nobody checks them, so there may be several (a peer can
@@ -119,6 +128,14 @@ impl ChainBackend for SpvBackend {
 
     async fn utxos(&self, scripts: &[ScriptBuf]) -> Result<Vec<ChainUtxo>, SpvError> {
         Ok(self.handle.utxos().into_iter().filter(|u| scripts.contains(&u.script_pubkey)).collect())
+    }
+
+    async fn outputs(&self, scripts: &[ScriptBuf]) -> Result<Vec<ChainUtxo>, SpvError> {
+        Ok(self.handle.outputs().into_iter().filter(|u| scripts.contains(&u.script_pubkey)).collect())
+    }
+
+    fn caught_up(&self) -> bool {
+        self.handle.scan_caught_up()
     }
 
     async fn spend_of(&self, outpoint: &OutPoint) -> Result<Option<SeenTx>, SpvError> {

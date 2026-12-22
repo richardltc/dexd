@@ -207,6 +207,15 @@ impl SyncHandle {
             .collect()
     }
 
+    /// Like `utxos`, but with the spent outputs too.
+    pub fn outputs(&self) -> Vec<ChainUtxo> {
+        let tip = self.verified_tip().0;
+        lock(&self.shared.scan)
+            .outputs()
+            .map(|(op, u)| ChainUtxo { outpoint: *op, value: u.value, script_pubkey: u.script.clone(), height: Some(u.height), confirmations: tip.saturating_sub(u.height) + 1, coinbase: u.coinbase })
+            .collect()
+    }
+
     /// Transactions that touched the wallet, oldest first.
     pub fn history(&self) -> Vec<TxRecord> {
         lock(&self.shared.scan).history().to_vec()

@@ -216,6 +216,8 @@ fn purpose_key(p: BuildPurpose) -> &'static str {
 pub struct Swap {
     env: Arc<Env>,
     pub rec: Record,
+    /// Whether each chain had been read to its tip when it was last looked at (not saved: false after a restart).
+    caught_up: [bool; 2],
 }
 
 fn pubkey(sk: &[u8; 32]) -> Result<Key33, DexError> {
@@ -306,7 +308,7 @@ impl Swap {
         let now = (env.clock)();
         let (state, actions) = SwapState::new_maker(proposal, terms, now);
         let rec = Record { state, swap_index: idx, network: env.network, fund_a: None, fund_b: None, watch_from: [ta.height.saturating_sub(6), tb.height.saturating_sub(6)], presigned: BTreeMap::new(), payout: BTreeMap::new() };
-        let mut swap = Swap { env, rec };
+        let mut swap = Swap { env, rec, caught_up: [false; 2] };
         swap.save("created")?;
         swap.run_actions(actions).await?;
         Ok(swap)
@@ -321,7 +323,7 @@ impl Swap {
         let (ta, tb) = (env.a.tip().await.map_err(chain_err)?, env.b.tip().await.map_err(chain_err)?);
         let (state, actions) = SwapState::new_taker(proposal, (env.clock)());
         let rec = Record { state, swap_index: idx, network: env.network, fund_a: None, fund_b: None, watch_from: [ta.height.saturating_sub(6), tb.height.saturating_sub(6)], presigned: BTreeMap::new(), payout: BTreeMap::new() };
-        let mut swap = Swap { env, rec };
+        let mut swap = Swap { env, rec, caught_up: [false; 2] };
         swap.save("created")?;
         swap.run_actions(actions).await?;
         Ok(swap)
@@ -332,7 +334,7 @@ impl Swap {
         let mut out = Vec::new();
         for (_, bytes) in env.store.list_swaps()? {
             match decode_record(&bytes) {
-                Ok(rec) if !rec.state.phase.is_final() => out.push(Swap { env: env.clone(), rec }),
+                Ok(rec) if !rec.state.phase.is_final() => out.push(Swap { env: env.clone(), rec, caught_up: [false; 2] }),
                 Ok(_) => {}
                 // a record we cannot read must never be silently dropped: say so loudly
                 Err(e) => tracing::error!("a saved swap could not be read: {e}"),
@@ -344,7 +346,7 @@ impl Swap {
     pub fn load(env: &Arc<Env>, id: &[u8; 32]) -> Result<Option<Swap>, DexError> {
         match env.store.load_swap(id)? {
             None => Ok(None),
-            Some(b) => Ok(Some(Swap { env: env.clone(), rec: decode_record(&b)? })),
+            Some(b) => Ok(Some(Swap { env: env.clone(), rec: decode_record(&b)?, caught_up: [false; 2] })),
         }
     }
 
@@ -368,28 +370,54 @@ impl Swap {
         let be = self.backend(side);
         let tip = be.tip().await.map_err(chain_err)?;
         let p = params(self.coin(side), self.rec.network)?;
-        Ok(SideCtx { chain_time: tip.chain_time, min_conf: p.min_confirmations, target_secs: p.target_block_secs, paused: be.status().swaps_paused })
+        Ok(SideCtx { chain_time: tip.chain_time, min_conf: p.min_confirmations, target_secs: p.target_block_secs, paused: be.status().swaps_paused, caught_up: self.caught_up[if side == Side::A { 0 } else { 1 }] })
     }
 
     /// Looks at the chain: the HTLC output for each side, or its spend.
+    ///
+    /// Every payment to the contract is looked at, spent or not. It may have been funded and claimed while dexd was not
+    /// running, and anyone can send more to the same contract (a maker could send pennies to it after claiming, so that
+    /// the taker watched those and never read the secret). So, in this order:
+    /// 1. a spend that reveals the secret, whichever payment it spends;
+    /// 2. otherwise the best payment that has a state we can act on: one worth at least the agreed amount before a
+    ///    smaller one, the one seen before ahead of another, then the larger.
     async fn observe_side(&mut self, side: Side) -> Result<Option<HtlcObs>, DexError> {
         let Some(h) = self.htlc(side) else { return Ok(None) };
         let p = params(self.coin(side), self.rec.network)?;
         let script = script_pubkey(p, &h);
         let be = self.backend(side).clone();
-        be.watch(std::slice::from_ref(&script), self.rec.watch_from[if side == Side::A { 0 } else { 1 }]).await.map_err(chain_err)?;
-        let utxos = be.utxos(std::slice::from_ref(&script)).await.map_err(chain_err)?;
-        if let Some(u) = utxos.iter().filter(|u| u.script_pubkey == script).max_by_key(|u| u.value) {
-            let f = Fund { txid: u.outpoint.txid.0, vout: u.outpoint.vout, value: u.value.0, confirmations: u.confirmations };
-            *self.fund_slot(side) = Some(f.clone());
-            return Ok(Some(HtlcObs { txid: f.txid, vout: f.vout, value: f.value, confirmations: f.confirmations, spend: None }));
-        }
+        let i = if side == Side::A { 0 } else { 1 };
+        be.watch(std::slice::from_ref(&script), self.rec.watch_from[i]).await.map_err(chain_err)?;
+        // asked before looking, so it can never vouch for a look made before the blocks were read
+        self.caught_up[i] = be.caught_up();
+        let unspent = be.utxos(std::slice::from_ref(&script)).await.map_err(chain_err)?;
+        let in_blocks = be.outputs(std::slice::from_ref(&script)).await.map_err(chain_err)?;
+
         let known = match side {
             Side::A => self.rec.fund_a.clone(),
             Side::B => self.rec.fund_b.clone(),
         };
-        if let Some(f) = known {
+        let need = if side == Side::A { self.rec.state.proposal.amount_a } else { self.rec.state.proposal.amount_b };
+        // (payment, is it unspent)
+        let mut found: Vec<(Fund, bool)> = Vec::new();
+        let live = unspent.iter().map(|u| (u, true));
+        for (u, is_unspent) in live.chain(in_blocks.iter().map(|u| (u, false))).filter(|(u, _)| u.script_pubkey == script) {
+            if !found.iter().any(|(f, _)| f.txid == u.outpoint.txid.0 && f.vout == u.outpoint.vout) {
+                found.push((Fund { txid: u.outpoint.txid.0, vout: u.outpoint.vout, value: u.value.0, confirmations: u.confirmations }, is_unspent));
+            }
+        }
+        let is_known = |f: &Fund| known.as_ref().is_some_and(|k| k.txid == f.txid && k.vout == f.vout);
+        if let Some(k) = &known
+            && !found.iter().any(|(f, _)| is_known(f))
+        {
+            found.push((k.clone(), false));
+        }
+        found.sort_by_key(|(f, _)| std::cmp::Reverse((f.value >= need, is_known(f), f.value)));
+
+        let mut fallback: Option<(Fund, Option<SpendObs>)> = None;
+        for (f, is_unspent) in found {
             let op = OutPoint { txid: Txid(f.txid), vout: f.vout };
+            let mut state = None;
             if let Some(seen) = be.spend_of(&op).await.map_err(chain_err)? {
                 let mut secret = extract_secret(p, &seen.tx, &op, &h);
                 // Unconfirmed spends are not checked by anyone: a peer can announce junk spending the same output. If
@@ -400,13 +428,25 @@ impl Swap {
                 // An unconfirmed spend can still be replaced or dropped. Only one kind is acted on at once: a claim of B
                 // that shows the secret (the taker can then claim A without waiting for a block). Everything else
                 // waits until it is mined.
-                if seen.height.is_none() && !(side == Side::B && secret.is_some()) {
-                    return Ok(None);
+                if seen.height.is_some() || (side == Side::B && secret.is_some()) {
+                    let spend = SpendObs { confirmations: seen.confirmations, secret };
+                    if secret.is_some() {
+                        if f.value >= need {
+                            *self.fund_slot(side) = Some(f.clone());
+                        }
+                        return Ok(Some(HtlcObs { txid: f.txid, vout: f.vout, value: f.value, confirmations: f.confirmations, spend: Some(spend) }));
+                    }
+                    state = Some(spend);
                 }
-                return Ok(Some(HtlcObs { txid: f.txid, vout: f.vout, value: f.value, confirmations: f.confirmations, spend: Some(SpendObs { confirmations: seen.confirmations, secret }) }));
+            }
+            if fallback.is_none() && (is_unspent || state.is_some()) {
+                fallback = Some((f, state));
             }
         }
-        Ok(None)
+        Ok(fallback.map(|(f, spend)| {
+            *self.fund_slot(side) = Some(f.clone());
+            HtlcObs { txid: f.txid, vout: f.vout, value: f.value, confirmations: f.confirmations, spend }
+        }))
     }
 
     /// The claim and the refund this party can make: the maker claims B and refunds A, the taker claims A and refunds B.

@@ -247,6 +247,11 @@ impl ScanState {
         self.watched.contains(script)
     }
 
+    /// Every output paying a watched script that a block held, spent or not.
+    pub fn outputs(&self) -> impl Iterator<Item = (&OutPoint, &Utxo)> {
+        self.utxos.iter()
+    }
+
     /// Unspent outputs with their heights.
     pub fn unspent(&self) -> impl Iterator<Item = (&OutPoint, &Utxo)> {
         self.utxos.iter().filter(|(_, u)| u.spent.is_none())

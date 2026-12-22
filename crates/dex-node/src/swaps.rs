@@ -337,6 +337,22 @@ fn not_found() -> DexError {
 
 struct NodeWallet(Arc<Node>);
 
+/// Runs `op` again while it fails only because something else holds the wallet for a moment (swaps starting side by
+/// side). Only for steps that have saved nothing when they fail that way.
+async fn when_wallet_free<T, F: std::future::Future<Output = Result<T, DexError>>>(mut op: impl FnMut() -> F) -> Result<T, DexError> {
+    let busy = busy().message;
+    let mut tries = 0;
+    loop {
+        match op().await {
+            Err(e) if e.message == busy && tries < 100 => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
 fn busy() -> DexError {
     DexError::new(ErrorCode::Internal, "the wallet is busy for a moment; retrying")
 }
@@ -581,7 +597,7 @@ impl Node {
             }
             None => {}
         }
-        let swap = Swap::propose(env, swap_id, order_id, coin_a, coin_b, a.0, b.0).await?;
+        let swap = when_wallet_free(|| Swap::propose(env.clone(), swap_id, order_id, coin_a, coin_b, a.0, b.0)).await?;
         let info = info_of(&swap.rec);
         let mut active = self.swaps.active.lock().await;
         active.insert(swap.id(), Arc::new(Mutex::new(swap)));
@@ -689,7 +705,7 @@ impl Node {
         if let Some(peer) = from {
             self.set_swap_peer(&id, peer, None)?;
         }
-        let swap = Swap::accept(env, p, na.min_confirmations, nb.min_confirmations).await?;
+        let swap = when_wallet_free(|| Swap::accept(env.clone(), p.clone(), na.min_confirmations, nb.min_confirmations)).await?;
         self.swaps.proposals.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         let info = info_of(&swap.rec);
         let mut active = self.swaps.active.lock().await;
@@ -1190,5 +1206,49 @@ mod payout_tests {
         assert!(shown_script != one && shown_script != two, "an address a swap uses is never handed out again");
         assert_eq!(shown.index, 2);
         assert_eq!(node.next_index(CoinId::Ltc).unwrap(), 3, "the counter was saved past all three");
+    }
+}
+
+#[cfg(test)]
+mod busy_tests {
+    use super::*;
+    use crate::NodeSettings;
+    use dex_store::Store;
+    use dex_types::Network;
+    use dex_wallet::{KdfParams, Keystore};
+    use std::collections::HashMap;
+
+    const WORDS: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+    /// Several swaps starting at once share one wallet. A proposal that arrives while another holds it must still be
+    /// accepted, not left waiting until someone runs `swaps.accept` by hand.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn accepting_waits_for_a_wallet_that_is_busy_for_a_moment() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("dexd.redb")).unwrap());
+        let keystore = Keystore::new(dir.path().join("wallet.dexw"), KdfParams::insecure_for_tests());
+        let node = Node::new(NodeSettings { data_dir: dir.path().into(), rpc_listen: "127.0.0.1:0".into(), network: Network::Regtest }, keystore, store);
+        let peer = vec![([127, 0, 0, 1], 9).into()];
+        node.start_chains(&[CoinId::Ltc, CoinId::Rdd], &HashMap::from([(CoinId::Ltc, peer.clone()), (CoinId::Rdd, peer)]));
+        node.wallet_restore("a-test-password".into(), WORDS.into()).await.unwrap();
+        let key = dex_swap::Key33(bitcoin::secp256k1::PublicKey::from_secret_key(&bitcoin::secp256k1::Secp256k1::new(), &bitcoin::secp256k1::SecretKey::from_slice(&[7; 32]).unwrap()).serialize());
+        let proposal = dex_swap::Proposal { swap_id: [3; 32], order_id: [0; 32], coin_a: CoinId::Ltc, coin_b: CoinId::Rdd, amount_a: 1_000_000, amount_b: 5_000_000, taker_recipient_pk_a: key, taker_refund_pk_b: key };
+        node.swaps_receive(hex::encode(msg::encode(&SwapMessage::Propose(proposal)).unwrap())).await.unwrap();
+
+        // queue: the accept's own first look at the wallet, then someone who keeps it for a while
+        let first = node.wallet.lock().await;
+        let n = node.clone();
+        let accept = tokio::spawn(async move { n.swaps_accept(hex::encode([3; 32])).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let n = node.clone();
+        let other = tokio::spawn(async move {
+            let _held = n.wallet.lock().await;
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(first);
+        let accepted = accept.await.unwrap();
+        other.await.unwrap();
+        assert!(accepted.is_ok(), "{:?}", accepted.err().map(|e| e.message));
     }
 }
