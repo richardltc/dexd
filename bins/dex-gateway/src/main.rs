@@ -4,13 +4,18 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::Parser;
+use dex_gateway::sync::Follower;
 use dex_types::{CoinId, Network};
 
-const SYNC_POLL: Duration = Duration::from_secs(15);
-const CATCHUP_POLL: Duration = Duration::from_millis(100);
+const SYNC_POLL: Duration = Duration::from_secs(5);
+const CATCHUP_POLL: Duration = Duration::from_millis(50);
+const ERROR_POLL: Duration = Duration::from_secs(5);
+const PROGRESS_LOG: Duration = Duration::from_secs(30);
+/// A chain with no new block for this long is reported.
+const STALLED: Duration = Duration::from_secs(45 * 60);
 const DEXD_BOOK_POLL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Parser)]
@@ -102,6 +107,36 @@ fn parse_start_height_arg(raw: &str) -> Result<(CoinId, u32, [u8; 32]), String> 
     Ok((coin, height, hash))
 }
 
+/// Indexes `coin` for as long as the gateway runs, and says so when it stops moving.
+async fn index_chain(mut follower: Follower, coin: CoinId) {
+    let (mut moved, mut complained) = (Instant::now(), Instant::now());
+    let mut logged = (Instant::now(), 0usize);
+    loop {
+        let (wait, why) = match follower.step().await {
+            Ok(progress) if progress.blocks > 0 => {
+                moved = Instant::now();
+                logged.1 += progress.blocks;
+                if logged.0.elapsed() >= PROGRESS_LOG || !progress.actions.is_empty() {
+                    tracing::info!(coin = coin.ticker(), blocks = logged.1, watch_actions = progress.actions.len(), "synced blocks");
+                    logged = (Instant::now(), 0);
+                }
+                (CATCHUP_POLL, None)
+            }
+            Ok(_) => (SYNC_POLL, None),
+            Err(e) => {
+                tracing::warn!(coin = coin.ticker(), error = %e, "P2P sync error");
+                (ERROR_POLL, Some(e.to_string()))
+            }
+        };
+        if moved.elapsed() >= STALLED && complained.elapsed() >= STALLED {
+            complained = Instant::now();
+            let chain = follower.status();
+            tracing::error!(coin = coin.ticker(), minutes = moved.elapsed().as_secs() / 60, peers = chain.peers, verified = chain.verified_height, why = why.as_deref().unwrap_or(""), "no new block: this chain has stopped moving");
+        }
+        tokio::time::sleep(wait).await;
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();
@@ -135,65 +170,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         state.set_start_checkpoint(coin, height, hash);
     }
 
-    let explicit_coins: std::collections::BTreeSet<CoinId> = peers.iter().map(|(c, _)| *c).collect();
+    // coins with named peers follow those; with --auto-peers every other (or listed) coin discovers its own
+    let mut follow: std::collections::BTreeMap<CoinId, Vec<SocketAddr>> = Default::default();
     for (coin, addr) in peers {
-        let st = state.clone();
-        tracing::info!(coin = coin.ticker(), peer = %addr, "starting P2P block sync loop");
-        tokio::spawn(async move {
-            loop {
-                let mut wait = SYNC_POLL;
-                match dex_gateway::sync::sync_coin_once(st.clone(), coin, addr).await {
-                    Ok((count, actions)) if count > 0 || !actions.is_empty() => {
-                        tracing::info!(coin = coin.ticker(), blocks = count, watch_actions = actions.len(), "synced blocks");
-                        if count > 0 {
-                            wait = CATCHUP_POLL;
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        tracing::warn!(coin = coin.ticker(), peer = %addr, error = %e, "P2P sync error");
-                    }
-                }
-                tokio::time::sleep(wait).await;
-            }
-        });
+        follow.entry(coin).or_default().push(addr);
     }
-
     let mut allowed_auto_coins = std::collections::BTreeSet::new();
     for raw in &args.sync_coins {
         let coin: CoinId = raw.parse()?;
         allowed_auto_coins.insert(coin);
     }
-
     if args.auto_peers {
         for coin in state.coins() {
-            if explicit_coins.contains(&coin) {
-                continue;
+            if allowed_auto_coins.is_empty() || allowed_auto_coins.contains(&coin) {
+                follow.entry(coin).or_default();
             }
-            if !allowed_auto_coins.is_empty() && !allowed_auto_coins.contains(&coin) {
-                continue;
-            }
-            let st = state.clone();
-            tracing::info!(coin = coin.ticker(), "starting DNS-seed auto-discovery P2P sync loop");
-            tokio::spawn(async move {
-                loop {
-                    let mut wait = SYNC_POLL;
-                    match dex_gateway::sync::sync_coin_auto_once(st.clone(), coin).await {
-                        Ok((peer, count, actions)) if count > 0 || !actions.is_empty() => {
-                            tracing::info!(coin = coin.ticker(), %peer, blocks = count, watch_actions = actions.len(), "synced blocks");
-                            if count > 0 {
-                                wait = CATCHUP_POLL;
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(e) => {
-                            tracing::warn!(coin = coin.ticker(), error = %e, "auto P2P sync error");
-                        }
-                    }
-                    tokio::time::sleep(wait).await;
-                }
-            });
         }
+    }
+    for (coin, connect) in follow {
+        tracing::info!(coin = coin.ticker(), peers = ?connect, "following the chain (no peers listed: discovered ones)");
+        let follower = Follower::new(state.clone(), coin, connect)?;
+        tokio::spawn(index_chain(follower, coin));
     }
 
     if let (Some(rpc_addr), Some(cookie_path)) = (args.dexd_rpc, args.dexd_cookie) {

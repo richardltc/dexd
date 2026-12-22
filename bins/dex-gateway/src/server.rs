@@ -14,7 +14,7 @@ use dex_chain::htlc::HtlcParams;
 use dex_chain::params::params;
 use dex_chain::{OutPoint, Tx, Txid};
 use dex_net::book::OrderBook;
-use dex_spv::header::Block;
+use dex_spv::header::{Block, BlockHeader};
 use dex_swap::exec::Presigned;
 use dex_types::{Amount, CoinId, Network};
 use bitcoin::secp256k1::PublicKey;
@@ -45,6 +45,8 @@ const ACTIVE_CLIENT_WINDOW: Duration = Duration::from_secs(300);
 
 /// Shared state across all connected mobile sessions.
 pub struct GatewayState {
+    /// Where state is kept between runs, if anywhere.
+    pub datadir: Option<std::path::PathBuf>,
     pub network: Network,
     pub indexes: RwLock<BTreeMap<CoinId, ScriptIndex>>,
     pub watchtower: RwLock<Watchtower>,
@@ -74,7 +76,7 @@ pub struct GatewayState {
 
 impl GatewayState {
     pub fn new(network: Network) -> Arc<Self> {
-        Self::with_stores(network, Watchtower::new(), None)
+        Self::with_stores(network, Watchtower::new(), None, None)
     }
 
     /// Creates gateway state using persistent `redb`-backed watchtower and script index stores.
@@ -83,7 +85,7 @@ impl GatewayState {
         let wt = Watchtower::open(&datadir.join("watch.redb"))?;
         let idx_store = crate::index_store::IndexStore::open(&datadir.join("index.redb"))
             .map_err(|e| crate::watchtower::WatchError::Storage(e.to_string()))?;
-        let state = Self::with_stores(network, wt, Some(idx_store));
+        let state = Self::with_stores(network, wt, Some(idx_store), Some(datadir.to_path_buf()));
         if let Some(ref store) = state.index_store {
             let coins = state.coins();
             if let Ok(tips) = store.load_tips(&coins) {
@@ -125,6 +127,7 @@ impl GatewayState {
         network: Network,
         watchtower: Watchtower,
         index_store: Option<crate::index_store::IndexStore>,
+        datadir: Option<std::path::PathBuf>,
     ) -> Arc<Self> {
         let mut indexes = BTreeMap::new();
         for coin in SUPPORTED_COINS {
@@ -147,6 +150,7 @@ impl GatewayState {
             start_checkpoints: RwLock::new(BTreeMap::new()),
             tip_cache: RwLock::new(BTreeMap::new()),
             index_store,
+            datadir,
             watch_only: AtomicBool::new(false),
             watched_scripts: RwLock::new(BTreeMap::new()),
         })
@@ -315,56 +319,74 @@ impl GatewayState {
         Ok((actions, delta))
     }
 
-    /// Commits a batch of block deltas to `<datadir>/index.redb`, if persistence is enabled.
-    pub fn persist_deltas(&self, coin: CoinId, deltas: &[crate::index_store::BlockDelta]) {
-        if let Some(ref store) = self.index_store
-            && let Err(e) = store.commit_deltas(coin, deltas)
-        {
-            tracing::warn!(coin = coin.ticker(), error = %e, "failed to persist index deltas");
+    /// Commits a batch of block deltas to `<datadir>/index.redb`, if persistence is enabled. If
+    /// that fails, memory goes back to what is stored, so the blocks are read again.
+    pub fn persist_deltas(&self, coin: CoinId, deltas: &[crate::index_store::BlockDelta]) -> Result<(), String> {
+        let Some(ref store) = self.index_store else { return Ok(()) };
+        store.commit_deltas(coin, deltas).map_err(|e| {
+            let stored = store.load_tips(&[coin]).ok().and_then(|mut t| t.remove(&coin));
+            self.reset_tip(coin, stored);
+            e.to_string()
+        })
+    }
+
+    /// Starts `coin`'s in-memory index again from `tip`; older data is read from the store.
+    fn reset_tip(&self, coin: CoinId, tip: Option<(u32, BlockHeader)>) {
+        let Some(p) = params(coin, self.network) else { return };
+        let mut idx = ScriptIndex::new(p);
+        if let Some((height, hdr)) = tip {
+            idx.load_tip(height, hdr);
+        }
+        if let Ok(mut indexes) = self.indexes.write() {
+            self.cache_tip(coin, &idx);
+            indexes.insert(coin, idx);
         }
     }
 
-    /// Rewinds `coin`'s script index back to `fork_height` and notifies subscribers.
-    pub fn reorg_to(&self, coin: CoinId, fork_height: u32) -> Result<Vec<[u8; 32]>, IndexError> {
-        let removed = {
-            let mut indexes = self.indexes.write().expect("index lock");
-            let idx = indexes.get_mut(&coin).ok_or(IndexError::DisconnectedBlock)?;
-            let removed = idx.reorg_to(fork_height)?;
-            if let Some(ref store) = self.index_store {
-                let snap = idx.export_snapshot();
-                if let Err(e) = store.replace_coin(coin, &snap) {
-                    tracing::warn!(coin = coin.ticker(), error = %e, "failed to persist reorg snapshot");
-                }
+    fn cache_tip(&self, coin: CoinId, idx: &ScriptIndex) {
+        let Ok(mut cache) = self.tip_cache.write() else { return };
+        match idx.tip() {
+            Some((height, hdr)) => {
+                cache.insert(
+                    coin,
+                    json!({
+                        "height": height,
+                        "hash": hex::encode(hdr.hash()),
+                        "merkle_root": hex::encode(hdr.merkle_root),
+                        "time": hdr.time,
+                    }),
+                );
             }
-            if let Ok(mut cache) = self.tip_cache.write() {
-                match idx.tip() {
-                    Some((height, hdr)) => {
-                        cache.insert(
-                            coin,
-                            json!({
-                                "height": height,
-                                "hash": hex::encode(hdr.hash()),
-                                "merkle_root": hex::encode(hdr.merkle_root),
-                                "time": hdr.time,
-                            }),
-                        );
-                    }
-                    None => {
-                        cache.remove(&coin);
-                    }
-                }
+            None => {
+                cache.remove(&coin);
             }
-            removed
-        };
-        if !removed.is_empty() {
-            self.publish_market_update(json!({
-                "kind": "reorg",
-                "coin": coin.ticker(),
-                "fork_height": fork_height,
-                "removed_blocks": removed.len(),
-            }));
         }
-        Ok(removed)
+    }
+
+    /// Takes back `coin`'s newest block, which the network has replaced. `false` if there is no
+    /// record of what it changed, in which case nothing is touched.
+    pub fn rewind_one(&self, coin: CoinId) -> Result<bool, String> {
+        let tip = |s: &Self| s.indexes.read().ok().and_then(|m| m.get(&coin).and_then(|i| i.tip().map(|(h, _)| h)));
+        let Some(height) = tip(self) else { return Ok(false) };
+        if let Some(ref store) = self.index_store {
+            let Some(previous) = store.undo_tip(coin).map_err(|e| e.to_string())? else { return Ok(false) };
+            self.reset_tip(coin, previous);
+        } else {
+            let mut indexes = self.indexes.write().expect("index lock");
+            let Some(idx) = indexes.get_mut(&coin) else { return Ok(false) };
+            if idx.undo_len() == 0 {
+                return Ok(false);
+            }
+            idx.reorg_to(height.saturating_sub(1)).map_err(|e| e.to_string())?;
+            self.cache_tip(coin, idx);
+        }
+        self.publish_market_update(json!({
+            "kind": "reorg",
+            "coin": coin.ticker(),
+            "fork_height": height.saturating_sub(1),
+            "removed_blocks": 1,
+        }));
+        Ok(true)
     }
 }
 
@@ -1044,7 +1066,7 @@ mod tests {
         {
             let state = GatewayState::open(Network::Regtest, dir.path()).unwrap();
             let (_, delta) = state.apply_block_with_delta(CoinId::Ltc, 1, &block).unwrap();
-            state.persist_deltas(CoinId::Ltc, &[delta]);
+            state.persist_deltas(CoinId::Ltc, &[delta]).unwrap();
         }
         let state = GatewayState::open(Network::Regtest, dir.path()).unwrap();
         let (handle, addr) = serve(state, "127.0.0.1:0".parse().unwrap()).await.unwrap();
@@ -1235,7 +1257,7 @@ mod tests {
     }
 
     #[test]
-    fn reorg_to_rewinds_index_and_broadcasts_reorg_event() {
+    fn rewind_one_takes_back_a_block_and_broadcasts_reorg_event() {
         let state = GatewayState::new(Network::Regtest);
         let ltc = params(CoinId::Ltc, Network::Regtest).unwrap();
         let mut rx = state.market_tx.subscribe();
@@ -1268,8 +1290,7 @@ mod tests {
         };
         state.apply_block(CoinId::Ltc, 2, &blk2).unwrap();
 
-        let removed = state.reorg_to(CoinId::Ltc, 1).expect("reorg succeeds");
-        assert_eq!(removed.len(), 1);
+        assert!(state.rewind_one(CoinId::Ltc).expect("rewind succeeds"));
         assert_eq!(state.indexes.read().unwrap().get(&CoinId::Ltc).unwrap().tip().unwrap().0, 1);
 
         let evt = rx.try_recv().expect("reorg event broadcast");

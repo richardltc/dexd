@@ -2,9 +2,10 @@
 
 use crate::error::SpvError;
 use crate::header::{Block, BlockHeader, parse_headers};
-use crate::wire::{self, Message, MSG_BLOCK, MSG_TX, NODE_NETWORK, RemoteVersion};
+use crate::wire::{self, Message, MSG_BLOCK, MSG_FILTERED_BLOCK, MSG_TX, NODE_BLOOM, NODE_NETWORK, RemoteVersion};
 use dex_chain::params::Hash32;
 use dex_chain::{ChainParams, Tx};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -40,6 +41,16 @@ pub struct Peer {
     wait: Duration,
     /// The `getheaders`/`inv`/... messages that arrived while we waited for something else.
     pub inbox: Vec<Message>,
+    /// How far this connection has got with asking for blocks without their transactions.
+    filter: Filter,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Filter {
+    NotSent,
+    Loaded,
+    /// The peer did not answer a filtered request: ask it for whole blocks.
+    Unanswered,
 }
 
 /// A whole request (a handshake, headers, a block, a download of blocks) may take this many times the per-message time
@@ -68,6 +79,7 @@ impl Peer {
             info: PeerInfo { addr, version: 0, services: 0, user_agent: String::new(), start_height: 0, time_offset: 0 },
             wait,
             inbox: Vec::new(),
+            filter: Filter::NotSent,
         };
         let mut nonce = [0u8; 8];
         getrandom::fill(&mut nonce).map_err(|e| SpvError::Handshake(format!("no OS randomness: {e}")))?;
@@ -175,7 +187,7 @@ impl Peer {
     }
 
     /// Divi peers ignore `getheaders` (docs/chains/divi.md) and answer `getblocks` with an `inv` of block hashes.
-    /// We then fetch those blocks and keep their headers (at most 500 per round, as the peers send).
+    /// We then fetch those blocks' headers (at most 500 per round, as the peers send).
     async fn get_headers_via_blocks(&mut self, locator: &[Hash32]) -> Result<Vec<BlockHeader>, SpvError> {
         self.send("getblocks", &wire::getheaders_payload(self.params.protocol_version, locator, &[0u8; 32])).await?;
         // Peers also push single-hash `inv`s announcing new blocks, so the reply is the first `inv` with two or
@@ -218,26 +230,7 @@ impl Peer {
         if hashes.is_empty() {
             return Ok(Vec::new());
         }
-        // ask for all the blocks at once, then collect them as they arrive
-        let items: Vec<(u32, Hash32)> = hashes.iter().map(|h| (MSG_BLOCK, *h)).collect();
-        self.send("getdata", &wire::inv_payload(&items)).await?;
-        let mut found: std::collections::HashMap<Hash32, BlockHeader> = std::collections::HashMap::with_capacity(hashes.len());
-        while found.len() < hashes.len() {
-            let m = self.next("block").await?;
-            match m.command.as_str() {
-                "block" => {
-                    let block = Block::parse(&m.payload, self.params)?;
-                    let h = block.header.hash();
-                    if !hashes.contains(&h) {
-                        return Err(SpvError::Invalid("the peer sent a block we did not ask for".into()));
-                    }
-                    found.insert(h, block.header);
-                }
-                "notfound" => return Err(SpvError::Invalid("the peer does not have a block it announced".into())),
-                "inv" => self.keep(m),
-                _ => {}
-            }
-        }
+        let mut found = self.headers_of(&hashes).await?;
         let headers = hashes
             .iter()
             .map(|h| found.remove(h).ok_or_else(|| SpvError::Invalid("the same block was asked for twice".into())))
@@ -247,6 +240,51 @@ impl Peer {
             Some(first) if locator.contains(&first.prev) => Ok(headers),
             _ => Ok(Vec::new()),
         }
+    }
+
+    /// The headers of these blocks. A peer that serves bloom filters sends each as a `merkleblock`, which is the
+    /// header and a hash or two; others, or one that does not answer, send whole blocks.
+    async fn headers_of(&mut self, hashes: &[Hash32]) -> Result<HashMap<Hash32, BlockHeader>, SpvError> {
+        if self.info.services & NODE_BLOOM != 0 && self.filter != Filter::Unanswered {
+            if self.filter == Filter::NotSent {
+                self.send("filterload", &wire::empty_filter_payload()).await?;
+                self.filter = Filter::Loaded;
+            }
+            match self.collect_headers(hashes, MSG_FILTERED_BLOCK, "merkleblock").await {
+                Err(SpvError::Timeout(_)) => self.filter = Filter::Unanswered,
+                other => return other,
+            }
+        }
+        self.collect_headers(hashes, MSG_BLOCK, "block").await
+    }
+
+    /// Asks for all the blocks at once, as `kind`, then collects the `reply` messages as they arrive.
+    async fn collect_headers(&mut self, hashes: &[Hash32], kind: u32, reply: &'static str) -> Result<HashMap<Hash32, BlockHeader>, SpvError> {
+        let items: Vec<(u32, Hash32)> = hashes.iter().map(|h| (kind, *h)).collect();
+        self.send("getdata", &wire::inv_payload(&items)).await?;
+        let mut found = HashMap::with_capacity(hashes.len());
+        while found.len() < hashes.len() {
+            let m = self.next(reply).await?;
+            match m.command.as_str() {
+                c if c == reply => {
+                    // the header is all that is wanted, and its hash shows it is the block asked for
+                    let header = if kind == MSG_BLOCK {
+                        Block::parse(&m.payload, self.params)?.header
+                    } else {
+                        BlockHeader::parse(&mut wire::Cursor::new(&m.payload), self.params)?
+                    };
+                    let h = header.hash();
+                    if !hashes.contains(&h) {
+                        return Err(SpvError::Invalid("the peer sent a block we did not ask for".into()));
+                    }
+                    found.insert(h, header);
+                }
+                "notfound" => return Err(SpvError::Invalid("the peer does not have a block it announced".into())),
+                "inv" => self.keep(m),
+                _ => {}
+            }
+        }
+        Ok(found)
     }
 
     /// Asks for the headers after our genesis block and checks the peer is on this coin's chain. LTC and RDD share

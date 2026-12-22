@@ -262,9 +262,20 @@ fn real_litecoind_p2p_sync_indexes_blocks() {
     let state = dex_gateway::server::GatewayState::new(Network::Regtest);
 
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let (indexed, actions) = rt
-        .block_on(dex_gateway::sync::sync_coin_once(state.clone(), CoinId::Ltc, p2p_addr))
-        .expect("P2P sync succeeds against real litecoind");
+    let (indexed, actions) = rt.block_on(async {
+        let mut follower = dex_gateway::sync::Follower::new(state.clone(), CoinId::Ltc, vec![p2p_addr]).expect("follow");
+        let (mut indexed, mut actions) = (0, Vec::new());
+        for _ in 0..300 {
+            let progress = follower.step().await.expect("P2P sync succeeds against real litecoind");
+            indexed += progress.blocks;
+            actions.extend(progress.actions);
+            if indexed >= 5 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        (indexed, actions)
+    });
 
     assert_eq!(indexed, 5);
     assert!(actions.is_empty());

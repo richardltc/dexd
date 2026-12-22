@@ -212,6 +212,9 @@ impl ScriptIndex {
             if !coinbase {
                 for input in &tx.inputs {
                     self.spends.insert(input.prev, txid);
+                    // Reported whether or not the output is still in memory: after a restart or a
+                    // prune only the store knows it.
+                    delta.spent_outpoints.push((input.prev, txid));
                     if let Some(prev_utxo) = self.utxos.remove(&input.prev) {
                         if let Some(set) = self.by_script.get_mut(&prev_utxo.script_pubkey) {
                             set.remove(&input.prev);
@@ -220,7 +223,6 @@ impl ScriptIndex {
                             }
                         }
                         *tx_deltas.entry(prev_utxo.script_pubkey.clone()).or_insert(0) -= prev_utxo.value.0 as i128;
-                        delta.spent_outpoints.push(input.prev);
                         spent_outpoints.push(SpentUndo {
                             outpoint: input.prev,
                             script_pubkey: prev_utxo.script_pubkey,
@@ -253,6 +255,21 @@ impl ScriptIndex {
                 created_outpoints.push(outpoint);
             }
 
+            // The store is given what was received; it takes off what was spent itself.
+            let mut received: HashMap<&[u8], i128> = HashMap::new();
+            for out in &tx.outputs {
+                *received.entry(out.script_pubkey.as_bytes()).or_insert(0) += out.value.0 as i128;
+            }
+            for (script, delta_units) in received {
+                delta.history_entries.push(crate::index_store::StoredHistory {
+                    script_pubkey: script.to_vec(),
+                    txid,
+                    height,
+                    delta_units,
+                    timestamp: block_time,
+                });
+            }
+
             for (script, delta_units) in tx_deltas {
                 let entries = self.history_by_script.entry(script.clone()).or_default();
                 entries.push(ScriptTxEntry {
@@ -265,13 +282,6 @@ impl ScriptIndex {
                     let excess = entries.len() - MAX_HISTORY_PER_SCRIPT;
                     entries.drain(0..excess);
                 }
-                delta.history_entries.push(crate::index_store::StoredHistory {
-                    script_pubkey: script.clone(),
-                    txid,
-                    height,
-                    delta_units,
-                    timestamp: block_time,
-                });
                 history_scripts.push(script);
             }
 
@@ -324,35 +334,6 @@ impl ScriptIndex {
                 entries.drain(0..excess);
             }
         }
-    }
-
-    /// Exports the current index state for `IndexStore::replace_coin` (used after rare reorgs).
-    pub fn export_snapshot(&self) -> crate::index_store::CoinSnapshot {
-        let tip = self.tip().map(|(h, hdr)| (h, hdr.clone()));
-        let utxos = self
-            .utxos
-            .iter()
-            .map(|(op, e)| crate::index_store::StoredUtxo {
-                outpoint: *op,
-                value: e.value,
-                height: e.height,
-                coinbase: e.coinbase,
-                script_pubkey: e.script_pubkey.clone(),
-            })
-            .collect();
-        let mut history = Vec::new();
-        for (spk, entries) in &self.history_by_script {
-            for e in entries {
-                history.push(crate::index_store::StoredHistory {
-                    script_pubkey: spk.clone(),
-                    txid: e.txid,
-                    height: e.height,
-                    delta_units: e.delta_units,
-                    timestamp: e.timestamp,
-                });
-            }
-        }
-        crate::index_store::CoinSnapshot { tip, utxos, history }
     }
 
     /// Returns the proof for `txid`, if still inside the recent proof window.

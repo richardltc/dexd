@@ -246,6 +246,22 @@ impl SyncHandle {
         lock(&self.shared.scan).utxos.get(outpoint).map(|u| u.height)
     }
 
+    /// A connection of its own to one of the connected peers, to download many blocks over (ask for
+    /// hashes from `header_at`; `Peer::get_blocks` checks each block against its hash). `skip` moves
+    /// on to other peers after one has failed.
+    pub async fn block_peer(&self, skip: usize) -> Result<Peer, SpvError> {
+        let mut addrs: Vec<SocketAddr> = lock(&self.shared.peers).keys().copied().collect();
+        addrs.sort_unstable();
+        let mut last = SpvError::NoPeers(self.params.coin.ticker());
+        for i in 0..addrs.len().min(3) {
+            match Peer::connect(addrs[(skip + i) % addrs.len()], self.params, REQUEST_WAIT).await {
+                Ok(p) => return Ok(p),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
     /// Downloads the best-chain block at `height` from a connected peer (a few are tried). The block is checked against
     /// the header we hold: same hash, and its transactions hash to the header's merkle root.
     pub async fn fetch_block(&self, height: u32) -> Result<crate::Block, SpvError> {

@@ -108,9 +108,10 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
   final Map<String, (List<String>, List<String>)> _scripts = {};
   /// Per coin, what could not be checked and why.
   Map<String, String> _checkNotes = const {};
+  /// Per coin still being checked: the coins not checked yet, and how many coins there are in all.
+  Map<String, (List<GatewayUtxo>, int)> _waiting = const {};
   Timer? _recheck;
-  /// Grows while headers are still arriving, so waiting does not hammer the gateway.
-  int _recheckSecs = 3;
+  bool _rechecking = false;
   Timer? _stopChains;
   bool _inBackground = false;
   Map<String, String> _addresses = const {};
@@ -157,7 +158,6 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       _stopChains?.cancel();
       if (_inBackground) {
         _inBackground = false;
-        _recheckSecs = 3;
         unawaited(_refreshBalances());
       }
       final pausedAt = _pausedAt;
@@ -300,7 +300,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       _tips = tips;
       _offers = offers;
     });
-    if (info != null && _addresses.isNotEmpty) {
+    if (info != null) {
       unawaited(_refreshBalances());
     }
   }
@@ -316,144 +316,181 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       setState(() => _syncingBalances = true);
     }
     final client = GatewayClient(endpoint: uri, pin: _gatewayPin);
-    final nextTips = Map<String, ChainTip?>.from(_tips);
-    final nextConfirmed = Map<String, BigInt>.from(_confirmedBalances);
-    final nextPending = Map<String, BigInt>.from(_pendingBalances);
-    final nextUtxos = Map<String, List<GatewayUtxo>>.from(_confirmedUtxos);
-    final nextHistory = <GatewayTxHistoryItem>[];
-    final nextIndexes = Map<String, int>.from(_addressIndexes);
-    final nextAddresses = Map<String, String>.from(_addresses);
-    final nextNotes = Map<String, String>.from(_checkNotes);
-    var waitingForHeaders = false;
+    final history = <GatewayTxHistoryItem>[];
     var discoveredNew = false;
-    try {
-      for (final (ticker, _) in _supportedCoins) {
-        try {
-          nextTips[ticker] = await client.chainTip(ticker);
-        } catch (_) {}
-        if (!canScanWallet) continue;
-        final currentIdx = nextIndexes[ticker] ?? 0;
-        final maxIdx = rescan ? currentIdx + 5 : currentIdx;
-        // Receive addresses, and the change addresses that payments leave change on.
-        var derived = _scripts[ticker];
-        if (derived == null || derived.$1.length <= maxIdx) {
-          final reply = await walletScriptsInBackground(jsonEncode({
-            'words': words,
-            'coin': ticker,
-            'network': 'mainnet',
-            'receive': maxIdx + 1,
-            'change': _changeAddressCount,
-          }));
-          // the wallet may have been locked while this ran
-          if (reply == null || _walletWords != words) continue;
-          derived = (
-            (reply['receive'] as List<dynamic>).cast<String>(),
-            (reply['change'] as List<dynamic>).cast<String>(),
-          );
-          _scripts[ticker] = derived;
-        }
-        final scriptToIdx = <String, int>{
-          for (var i = 0; i <= maxIdx; i++) derived.$1[i]: i,
-        };
-        final scripts = <String>[...scriptToIdx.keys, ...derived.$2];
-        if (scripts.isEmpty) continue;
-        try {
-          final utxos = await client.chainUtxos(ticker, scripts);
-          var confirmed = BigInt.zero;
-          var pending = BigInt.zero;
-          final confirmedList = <GatewayUtxo>[];
-          var highestUsed = currentIdx;
-          // only coins this phone has checked against the block headers can be spent
-          final check = utxos.isEmpty
-              ? null
-              : await checkCoinsInBackground(jsonEncode({
-                  'coin': ticker,
-                  'coins': [for (final u in utxos) u.toCheck()],
-                }));
-          final checked = <String, Map<String, dynamic>>{
-            for (final c in (check?['checked'] as List<dynamic>? ?? const []))
-              '${c['txid']}:${c['vout']}': c as Map<String, dynamic>,
-          };
-          final rejected = (check?['rejected'] as num?)?.toInt() ?? 0;
-          final waiting = (check?['waiting'] as num?)?.toInt() ?? (check == null ? utxos.length : 0);
-          final tooOld = (check?['too_old'] as num?)?.toInt() ?? 0;
-          final noProof = (check?['no_proof'] as num?)?.toInt() ?? 0;
-          waitingForHeaders = waitingForHeaders || waiting > 0;
-          final notes = [
-            if (waiting > 0) 'Still checking $waiting of ${utxos.length} coins against the $ticker network.',
-            if (rejected > 0) 'Warning: your gateway sent $rejected coin(s) that are not on the $ticker chain. Do not trust it.',
-            if (noProof > 0) 'Your gateway has no proof for $noProof coin(s), so they cannot be checked or spent here.',
-            if (tooOld > 0) '$tooOld coin(s) are too old for this app to check. Spend them with dexd on a computer.',
-          ];
-          nextNotes[ticker] = notes.join(' ');
-          for (final u in utxos) {
-            final ok = checked['${u.txid}:${u.vout}'];
-            if (ok != null) {
-              final value = BigInt.parse(ok['value_units'] as String);
-              final depth = (ok['confirmations'] as num).toInt();
-              confirmed += value;
-              confirmedList.add(u.checked(value, depth));
-            } else {
-              pending += u.valueUnits;
-            }
-            final hitIdx = scriptToIdx[u.scriptPubkeyHex];
-            if (hitIdx != null && hitIdx > highestUsed) {
-              highestUsed = hitIdx;
-            }
+
+    // Each coin is fetched alongside the others and shown as soon as it is ready.
+    Future<void> refreshCoin(String ticker) async {
+      try {
+        final tip = await client.chainTip(ticker);
+        if (mounted) setState(() => _tips = {..._tips, ticker: tip});
+      } catch (_) {}
+      if (!canScanWallet) return;
+      final currentIdx = _addressIndexes[ticker] ?? 0;
+      final maxIdx = rescan ? currentIdx + 5 : currentIdx;
+      // Receive addresses, and the change addresses that payments leave change on.
+      var derived = _scripts[ticker];
+      if (derived == null || derived.$1.length <= maxIdx) {
+        final reply = await walletScriptsInBackground(jsonEncode({
+          'words': words,
+          'coin': ticker,
+          'network': 'mainnet',
+          'receive': maxIdx + 1,
+          'change': _changeAddressCount,
+        }));
+        // the wallet may have been locked while this ran
+        if (reply == null || _walletWords != words) return;
+        derived = (
+          (reply['receive'] as List<dynamic>).cast<String>(),
+          (reply['change'] as List<dynamic>).cast<String>(),
+        );
+        _scripts[ticker] = derived;
+      }
+      final scriptToIdx = <String, int>{
+        for (var i = 0; i <= maxIdx; i++) derived.$1[i]: i,
+      };
+      final scripts = <String>[...scriptToIdx.keys, ...derived.$2];
+      if (scripts.isEmpty) return;
+      try {
+        final utxos = await client.chainUtxos(ticker, scripts);
+        var highestUsed = currentIdx;
+        for (final u in utxos) {
+          final hitIdx = scriptToIdx[u.scriptPubkeyHex];
+          if (hitIdx != null && hitIdx > highestUsed) {
+            highestUsed = hitIdx;
           }
-          nextConfirmed[ticker] = confirmed;
-          nextPending[ticker] = pending;
-          nextUtxos[ticker] = confirmedList;
+        }
+        // only coins this phone has checked against the block headers can be spent
+        final result = await _checkCoins(ticker, utxos, utxos.length);
+        if (!mounted || _walletWords != words) return;
+        setState(() {
+          final waiting = Map.of(_waiting);
+          result.waiting > 0
+              ? waiting[ticker] = (result.unchecked, utxos.length)
+              : waiting.remove(ticker);
+          _waiting = waiting;
+          _checkNotes = {..._checkNotes, ticker: result.note};
+          _confirmedUtxos = {..._confirmedUtxos, ticker: result.checked};
+          _confirmedBalances = {..._confirmedBalances, ticker: _sum(result.checked)};
+          _pendingBalances = {..._pendingBalances, ticker: _sum(result.unchecked)};
           if (rescan && highestUsed > currentIdx) {
-            nextIndexes[ticker] = highestUsed;
-            nextAddresses[ticker] = core.receiveAddress(
-              words: words,
-              coin: ticker,
-              index: highestUsed,
-            );
+            _addressIndexes = {..._addressIndexes, ticker: highestUsed};
+            _addresses = {
+              ..._addresses,
+              ticker: core.receiveAddress(words: words, coin: ticker, index: highestUsed),
+            };
             discoveredNew = true;
           }
-        } catch (_) {
-          // Coin may not have an active chain indexer on this gateway yet.
-        }
-        try {
-          nextHistory.addAll(await client.chainHistory(ticker, scripts, limit: 25));
-        } catch (_) {
-          // Older gateways may not expose chain.history yet.
-        }
+        });
+        _scheduleRecheck();
+      } catch (_) {
+        // Coin may not have an active chain indexer on this gateway yet.
       }
-      nextHistory.sort((a, b) {
-        final tsCmp = b.timestamp.compareTo(a.timestamp);
-        if (tsCmp != 0) return tsCmp;
-        return b.height.compareTo(a.height);
-      });
+      try {
+        history.addAll(await client.chainHistory(ticker, scripts, limit: 25));
+      } catch (_) {
+        // Older gateways may not expose chain.history yet.
+      }
+    }
+
+    try {
+      await Future.wait([for (final (ticker, _) in _supportedCoins) refreshCoin(ticker)]);
     } finally {
       client.close();
-      _recheck?.cancel();
-      if (waitingForHeaders && mounted && _walletWords != null && !_inBackground) {
-        _recheck = Timer(Duration(seconds: _recheckSecs), _refreshBalances);
-        _recheckSecs = _recheckSecs >= 15 ? 30 : _recheckSecs * 2;
-      } else if (!waitingForHeaders) {
-        _recheckSecs = 3;
-      }
       if (discoveredNew) {
         await _persistSettings();
       }
       if (mounted) {
         setState(() {
-          _tips = nextTips;
-          if (canScanWallet) {
-            _confirmedBalances = nextConfirmed;
-            _pendingBalances = nextPending;
-            _checkNotes = nextNotes;
-            _confirmedUtxos = nextUtxos;
-            _txHistory = nextHistory;
-            _addressIndexes = nextIndexes;
-            _addresses = nextAddresses;
+          if (canScanWallet && _walletWords == words) {
+            _txHistory = history
+              ..sort((a, b) {
+                final tsCmp = b.timestamp.compareTo(a.timestamp);
+                if (tsCmp != 0) return tsCmp;
+                return b.height.compareTo(a.height);
+              });
           }
           _syncingBalances = false;
         });
+        // unlocked (or locked) while this ran: do not leave it to the next timer
+        if (_walletWords != words) unawaited(_refreshBalances());
       }
+    }
+  }
+
+  static BigInt _sum(List<GatewayUtxo> utxos) =>
+      utxos.fold(BigInt.zero, (total, u) => total + u.valueUnits);
+
+  /// Checks coins on this phone against the block headers. Nothing is asked of the gateway.
+  Future<({List<GatewayUtxo> checked, List<GatewayUtxo> unchecked, int waiting, String note})>
+      _checkCoins(String ticker, List<GatewayUtxo> utxos, int total) async {
+    final check = utxos.isEmpty
+        ? null
+        : await checkCoinsInBackground(jsonEncode({
+            'coin': ticker,
+            'coins': [for (final u in utxos) u.toCheck()],
+          }));
+    final passed = <String, Map<String, dynamic>>{
+      for (final c in (check?['checked'] as List<dynamic>? ?? const []))
+        '${c['txid']}:${c['vout']}': c as Map<String, dynamic>,
+    };
+    final checked = <GatewayUtxo>[];
+    final unchecked = <GatewayUtxo>[];
+    for (final u in utxos) {
+      final ok = passed['${u.txid}:${u.vout}'];
+      if (ok == null) {
+        unchecked.add(u);
+      } else {
+        final value = BigInt.parse(ok['value_units'] as String);
+        checked.add(u.checked(value, (ok['confirmations'] as num).toInt()));
+      }
+    }
+    final rejected = (check?['rejected'] as num?)?.toInt() ?? 0;
+    final waiting = (check?['waiting'] as num?)?.toInt() ?? (check == null ? utxos.length : 0);
+    final tooOld = (check?['too_old'] as num?)?.toInt() ?? 0;
+    final noProof = (check?['no_proof'] as num?)?.toInt() ?? 0;
+    final note = [
+      if (waiting > 0) 'Still checking $waiting of $total coins against the $ticker network.',
+      if (rejected > 0) 'Warning: your gateway sent $rejected coin(s) that are not on the $ticker chain. Do not trust it.',
+      if (noProof > 0) 'Your gateway has no proof for $noProof coin(s), so they cannot be checked or spent here.',
+      if (tooOld > 0) '$tooOld coin(s) are too old for this app to check. Spend them with dexd on a computer.',
+    ].join(' ');
+    return (checked: checked, unchecked: unchecked, waiting: waiting, note: note);
+  }
+
+  /// While coins are waiting for headers, looks again every 5 seconds.
+  void _scheduleRecheck() {
+    _recheck?.cancel();
+    if (_waiting.isEmpty || !mounted || _walletWords == null || _inBackground) return;
+    _recheck = Timer(const Duration(seconds: 5), _recheckCoins);
+  }
+
+  Future<void> _recheckCoins() async {
+    if (_rechecking || _inBackground) return;
+    _rechecking = true;
+    try {
+      for (final MapEntry(key: ticker, value: entry) in _waiting.entries.toList()) {
+        final result = await _checkCoins(ticker, entry.$1, entry.$2);
+        // locked, or replaced by a newer list from the gateway, while this ran
+        if (!mounted || _waiting[ticker]?.$1 != entry.$1) continue;
+        // nothing new: leave the screen alone
+        if (result.checked.isEmpty && result.note == _checkNotes[ticker]) continue;
+        setState(() {
+          final waiting = Map.of(_waiting);
+          result.waiting > 0
+              ? waiting[ticker] = (result.unchecked, entry.$2)
+              : waiting.remove(ticker);
+          _waiting = waiting;
+          _checkNotes = {..._checkNotes, ticker: result.note};
+          final checked = [...?_confirmedUtxos[ticker], ...result.checked];
+          _confirmedUtxos = {..._confirmedUtxos, ticker: checked};
+          _confirmedBalances = {..._confirmedBalances, ticker: _sum(checked)};
+          _pendingBalances = {..._pendingBalances, ticker: _sum(result.unchecked)};
+        });
+      }
+    } finally {
+      _rechecking = false;
+      _scheduleRecheck();
     }
   }
 
@@ -900,6 +937,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       _walletWords = null;
       _scripts.clear();
       _checkNotes = const {};
+      _waiting = const {};
       _recheck?.cancel();
       _addresses = const {};
       _confirmedBalances = const {};
@@ -947,6 +985,13 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
         confirmedBalances: _confirmedBalances,
         pendingBalances: _pendingBalances,
         checkNotes: _checkNotes,
+        checking: {
+          ..._waiting.keys,
+          // not fetched since unlocking
+          if (_walletWords != null)
+            for (final (ticker, _) in _supportedCoins)
+              if (!_confirmedBalances.containsKey(ticker)) ticker,
+        },
         confirmedUtxos: _confirmedUtxos,
         txHistory: _txHistory,
         syncingBalances: _syncingBalances,
@@ -1503,6 +1548,7 @@ class _WalletTab extends StatelessWidget {
     required this.confirmedBalances,
     required this.pendingBalances,
     required this.checkNotes,
+    required this.checking,
     required this.confirmedUtxos,
     required this.txHistory,
     required this.syncingBalances,
@@ -1533,6 +1579,7 @@ class _WalletTab extends StatelessWidget {
   final Map<String, BigInt> confirmedBalances;
   final Map<String, BigInt> pendingBalances;
   final Map<String, String> checkNotes;
+  final Set<String> checking;
   final Map<String, List<GatewayUtxo>> confirmedUtxos;
   final List<GatewayTxHistoryItem> txHistory;
   final bool syncingBalances;
@@ -1549,23 +1596,30 @@ class _WalletTab extends StatelessWidget {
   final ValueChanged<bool> onToggleBiometrics;
   final VoidCallback onLockWallet;
 
+  /// 3232254 as "3,232,254".
+  String _thousands(int n) => n.toString().replaceAllMapped(
+        RegExp(r'\B(?=(\d{3})+$)'),
+        (_) => ',',
+      );
+
   String _syncLabelFor(String ticker) {
     if (gatewayInfo == null) return 'Waiting for gateway connection';
     final tip = tips[ticker];
-    if (tip == null) return 'Syncing · waiting for first block';
-    final nowSecs = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-    final ageSecs = nowSecs - tip.time;
-    if (tip.time <= 0) return '#${tip.height}';
-    if (ageSecs < 900) return '#${tip.height} · synced';
-    if (ageSecs < 3600) return '#${tip.height} · ${ageSecs ~/ 60}m behind';
+    if (tip == null) return 'Syncing…';
+    final block = 'Block ${_thousands(tip.height)}';
+    if (checking.contains(ticker)) return '$block · Syncing…';
+    if (tip.time <= 0) return block;
+    final ageSecs = DateTime.now().millisecondsSinceEpoch ~/ 1000 - tip.time;
+    if (ageSecs < 900) return '$block · Synced';
+    if (ageSecs < 3600) return '$block · Syncing, ${ageSecs ~/ 60}m behind';
     if (ageSecs < 86400) {
       final h = ageSecs ~/ 3600;
       final m = (ageSecs % 3600) ~/ 60;
-      return '#${tip.height} · ${h}h ${m}m behind';
+      return '$block · Syncing, ${h}h ${m}m behind';
     }
     final d = ageSecs ~/ 86400;
     final h = (ageSecs % 86400) ~/ 3600;
-    return '#${tip.height} · ${d}d ${h}h behind';
+    return '$block · Syncing, ${d}d ${h}h behind';
   }
 
   void _showReceiveSheet(BuildContext context, String ticker, String name) {
@@ -2113,7 +2167,7 @@ class _WalletTab extends StatelessWidget {
                           maxLines: 2,
                           style: textTheme.bodySmall?.copyWith(
                             fontSize: 11,
-                            color: tips[ticker] != null
+                            color: _syncLabelFor(ticker).endsWith('Synced')
                                 ? Colors.green.shade700
                                 : Theme.of(context).colorScheme.onSurfaceVariant,
                             fontFeatures: const [FontFeature.tabularFigures()],

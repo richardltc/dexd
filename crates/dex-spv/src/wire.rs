@@ -11,6 +11,8 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 pub const MAX_PAYLOAD: usize = 8_000_000;
 pub const MSG_TX: u32 = 1;
 pub const MSG_BLOCK: u32 = 2;
+/// A `getdata` type answered with `merkleblock`: the header and a partial merkle tree (BIP37).
+pub const MSG_FILTERED_BLOCK: u32 = 3;
 /// Service bits (docs/chains/*.md).
 pub const NODE_NETWORK: u64 = 1;
 pub const NODE_BLOOM: u64 = 1 << 2;
@@ -212,6 +214,12 @@ pub fn getheaders_payload(version: u32, locator: &[Hash32], stop: &Hash32) -> Ve
     }
     o.extend_from_slice(stop);
     o
+}
+
+/// A `filterload` payload for a BIP37 filter that matches nothing, so it says nothing about any wallet: one empty
+/// byte, one hash function, no tweak, never updated.
+pub fn empty_filter_payload() -> Vec<u8> {
+    vec![1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
 }
 
 pub fn inv_payload(items: &[(u32, Hash32)]) -> Vec<u8> {

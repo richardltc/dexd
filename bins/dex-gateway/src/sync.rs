@@ -1,171 +1,172 @@
-//! P2P block synchronization bridge for `dex-gateway`.
+//! Feeds `dex-gateway`'s index from the chain `dex-spv` follows.
 //!
-//! Connects directly to coin peers via `dex_spv::peer::Peer` (no Electrum, no external coin daemon
-//! RPC), fetches new blocks, feeds them into `GatewayState::apply_block`, and drains/announces
-//! cross-chain watchtower claim/refund transactions queued for `coin`.
+//! Which blocks are the real ones is decided by `dex-spv`, by the same rules as in `dexd`: it
+//! compares peers, follows the chain with the most work (or that enough peers agree on), refuses
+//! outdated software and starts from known checkpoints. This module only fetches the verified blocks,
+//! records what is in them, takes the records back for a block that was replaced, and announces the
+//! watchtower's queued transactions.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
-use dex_chain::params::params;
-use dex_spv::SpvError;
+use dex_chain::params::{Hash32, params};
 use dex_spv::peer::Peer;
+use dex_spv::{SpvError, SyncConfig, SyncHandle};
 use dex_types::CoinId;
 
 use crate::server::GatewayState;
 use crate::watchtower::WatchAction;
 
-const CONNECT_WAIT: Duration = Duration::from_secs(10);
-const SEED_LOOKUP_WAIT: Duration = Duration::from_secs(5);
-const BLOCK_BATCH: usize = 8;
+/// Blocks asked for in one request.
+const BLOCK_BATCH: u32 = 8;
+/// After a restart headers are read from this far behind the index, so that a replaced block near
+/// its tip can still be compared.
+const RESTART_MARGIN: u32 = 1000;
 
-/// Resolves P2P peer addresses from `coin`'s built-in `dns_seeds` (handling both hostnames and
-/// literal IP addresses). Returns unique socket addresses.
-pub async fn resolve_seed_peers(coin: CoinId, network: dex_types::Network) -> Vec<SocketAddr> {
-    let Some(coin_params) = params(coin, network) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for seed in coin_params.dns_seeds {
-        if let Ok(ip) = seed.parse::<std::net::IpAddr>() {
-            let addr = SocketAddr::new(ip, coin_params.default_port);
-            if !out.contains(&addr) {
-                out.push(addr);
-            }
-            continue;
+/// Keeps one coin's index in step with the chain.
+pub struct Follower {
+    state: Arc<GatewayState>,
+    coin: CoinId,
+    chain: SyncHandle,
+    /// Where an empty index starts: the newest checkpoint, or `--start-height`.
+    start: (u32, Option<Hash32>),
+    /// The connection blocks are downloaded over, kept while it works.
+    source: Option<Peer>,
+    /// Moves on after a failure, to ask another peer.
+    failures: usize,
+}
+
+/// What one `step` did.
+#[derive(Debug, Default)]
+pub struct Progress {
+    /// Blocks indexed or taken back.
+    pub blocks: usize,
+    pub actions: Vec<WatchAction>,
+}
+
+impl Follower {
+    /// Starts following `coin`'s chain. `connect` names the peers to use (an operator's own node,
+    /// trusted alone); when empty they are discovered and must agree. Call inside a tokio runtime.
+    pub fn new(state: Arc<GatewayState>, coin: CoinId, connect: Vec<SocketAddr>) -> Result<Follower, SpvError> {
+        let p = params(coin, state.network).ok_or_else(|| SpvError::Invalid(format!("unsupported coin {}", coin.ticker())))?;
+        let asked = state.start_checkpoints.read().ok().and_then(|m| m.get(&coin).copied());
+        let start = asked.map_or_else(|| (p.newest_checkpoint().0, None), |(h, hash)| (h, Some(hash)));
+        let mut cfg = SyncConfig::for_network(state.network);
+        if !connect.is_empty() {
+            cfg.quorum = 1;
+            cfg.target_peers = connect.len();
+            cfg.connect = connect;
         }
-        if let Ok(Ok(addrs)) = tokio::time::timeout(
-            SEED_LOOKUP_WAIT,
-            tokio::net::lookup_host((*seed, coin_params.default_port)),
-        )
-        .await
+        cfg.cache_path = state.datadir.as_ref().map(|d| d.join(format!("headers-{}-{}.bin", coin.ticker(), state.network.name())));
+        let indexed = tip_of(&state, coin).map(|(h, _)| h.saturating_sub(RESTART_MARGIN));
+        cfg.start_height = Some(indexed.unwrap_or(start.0));
+        let chain = dex_spv::sync::spawn(p, cfg);
+        Ok(Follower { state, coin, chain, start, source: None, failures: 0 })
+    }
+
+    /// The best chain as followed, verified or not: for messages.
+    pub fn status(&self) -> dex_spv::sync::SyncStatus {
+        self.chain.status()
+    }
+
+    /// Takes back one replaced block, or indexes up to the next few verified ones. Never waits for
+    /// the chain: with nothing to do it returns no progress.
+    pub async fn step(&mut self) -> Result<Progress, SpvError> {
+        let verified = self.chain.verified_tip().0;
+        let tip = tip_of(&self.state, self.coin);
+        if let Some((height, hash)) = tip
+            && height <= verified
+            && let Some(header) = self.chain.header_at(height)
+            && header.hash() != hash
         {
-            for addr in addrs {
-                if !out.contains(&addr) {
-                    out.push(addr);
+            if !self.state.rewind_one(self.coin).map_err(SpvError::Invalid)? {
+                return Err(SpvError::Invalid(format!(
+                    "block {height} was replaced and there is no record to take it back out: move index.redb aside to build it again"
+                )));
+            }
+            tracing::warn!(coin = self.coin.ticker(), height, "the network replaced our newest block: took it back out");
+            return Ok(Progress { blocks: 1, ..Default::default() });
+        }
+
+        let base = match tip {
+            Some((height, _)) => height,
+            None => self.check_start(verified)?,
+        };
+        let end = verified.min(base.saturating_add(BLOCK_BATCH));
+        // the headers may not reach back to the index yet, just after a start
+        let hashes: Vec<Hash32> = (base + 1..=end).map_while(|h| self.chain.header_at(h)).map(|h| h.hash()).collect();
+        let progress = if hashes.is_empty() { Progress::default() } else { self.index(base + 1, &hashes).await? };
+        self.announce().await;
+        Ok(progress)
+    }
+
+    /// The height an empty index starts after, once the chain confirms a `--start-height` hash.
+    fn check_start(&self, verified: u32) -> Result<u32, SpvError> {
+        let (height, wanted) = self.start;
+        if let Some(wanted) = wanted
+            && height <= verified
+            && let Some(header) = self.chain.header_at(height)
+            && header.hash() != wanted
+        {
+            return Err(SpvError::Invalid(format!("the --start-height hash is not block {height} of this chain")));
+        }
+        Ok(height)
+    }
+
+    async fn index(&mut self, first: u32, hashes: &[Hash32]) -> Result<Progress, SpvError> {
+        if self.source.is_none() {
+            self.source = Some(self.chain.block_peer(self.failures).await?);
+        }
+        let Some(peer) = self.source.as_mut() else { return Ok(Progress::default()) };
+        // each block is checked against the hash asked for, and its transactions against its header
+        let blocks = match peer.get_blocks(hashes).await {
+            Ok(blocks) => blocks,
+            Err(e) => {
+                self.source = None;
+                self.failures += 1;
+                return Err(e);
+            }
+        };
+        let (state, coin) = (self.state.clone(), self.coin);
+        tokio::task::spawn_blocking(move || {
+            let mut actions = Vec::new();
+            let mut deltas = Vec::with_capacity(blocks.len());
+            let mut failed = None;
+            for (height, block) in (first..).zip(blocks) {
+                match state.apply_block_with_delta(coin, height, &block) {
+                    Ok((acts, delta)) => {
+                        actions.extend(acts);
+                        deltas.push(delta);
+                    }
+                    Err(e) => {
+                        failed = Some(e.to_string());
+                        break;
+                    }
                 }
             }
-        }
-    }
-    out
-}
-
-/// Computes the `(base_height, locator_hashes)` to start `get_headers` from.
-/// Prefers the live index tip, then an operator-configured `--start-height` checkpoint, then
-/// `fallback_checkpoint` (the coin's built-in newest checkpoint, or `(0, genesis_hash)`).
-pub fn sync_locator(
-    tip: Option<(u32, [u8; 32])>,
-    checkpoint: Option<(u32, [u8; 32])>,
-    fallback_checkpoint: (u32, [u8; 32]),
-) -> (u32, Vec<[u8; 32]>) {
-    if let Some((h, hash)) = tip {
-        (h, vec![hash])
-    } else if let Some((h, hash)) = checkpoint {
-        (h, vec![hash])
-    } else {
-        (fallback_checkpoint.0, vec![fallback_checkpoint.1])
-    }
-}
-
-/// Resolves `coin`'s built-in DNS seeds and syncs from the first peer that responds.
-pub async fn sync_coin_auto_once(
-    state: Arc<GatewayState>,
-    coin: CoinId,
-) -> Result<(SocketAddr, usize, Vec<WatchAction>), SpvError> {
-    let peers = resolve_seed_peers(coin, state.network).await;
-    if peers.is_empty() {
-        return Err(SpvError::Invalid(format!("no DNS seed peers found for {}", coin.ticker())));
-    }
-    let mut last_err = None;
-    for peer_addr in peers {
-        match sync_coin_once(state.clone(), coin, peer_addr).await {
-            Ok((count, actions)) => return Ok((peer_addr, count, actions)),
-            Err(e) => last_err = Some(e),
-        }
-    }
-    Err(last_err.unwrap_or_else(|| SpvError::Invalid(format!("all peers failed for {}", coin.ticker()))))
-}
-
-/// Pulls new blocks from `peer_addr` for `coin`, indexes them into `state` (which automatically
-/// enqueues any triggered cross-chain watchtower transactions), and announces all queued outbound
-/// transactions for `coin` back onto the peer network. Failed broadcasts are re-queued to retry.
-pub async fn sync_coin_once(
-    state: Arc<GatewayState>,
-    coin: CoinId,
-    peer_addr: SocketAddr,
-) -> Result<(usize, Vec<WatchAction>), SpvError> {
-    let coin_params = params(coin, state.network)
-        .ok_or_else(|| SpvError::Invalid(format!("unsupported coin {}", coin.ticker())))?;
-
-    let (tip_height, locator) = {
-        let indexes = state.indexes.read().map_err(|_| SpvError::Invalid("index lock poisoned".into()))?;
-        let tip = indexes.get(&coin).and_then(|idx| idx.tip()).map(|(h, hdr)| (h, hdr.hash()));
-        let checkpoint = state.start_checkpoints.read().ok().and_then(|m| m.get(&coin).copied());
-        sync_locator(tip, checkpoint, coin_params.newest_checkpoint())
-    };
-
-    let mut peer = Peer::connect(peer_addr, coin_params, CONNECT_WAIT).await?;
-    let headers = peer.get_headers(&locator).await?;
-
-    let mut indexed = 0usize;
-    let mut all_actions = Vec::new();
-    let mut next_height = tip_height.saturating_add(1);
-
-    for chunk in headers.chunks(BLOCK_BATCH) {
-        let hashes: Vec<[u8; 32]> = chunk.iter().map(|h| h.hash()).collect();
-        let blocks = peer.get_blocks(&hashes).await?;
-        let st = state.clone();
-        let start_height = next_height;
-        let (count, batch_actions) = tokio::task::spawn_blocking(move || {
-            let mut n = 0usize;
-            let mut acts = Vec::new();
-            let mut deltas = Vec::with_capacity(blocks.len());
-            let mut h = start_height;
-            for block in blocks {
-                let (actions, delta) = st
-                    .apply_block_with_delta(coin, h, &block)
-                    .map_err(|e| SpvError::Invalid(e.to_string()))?;
-                acts.extend(actions);
-                deltas.push(delta);
-                n += 1;
-                h = h.saturating_add(1);
+            // what did apply is stored either way, so memory and store stay in step
+            state.persist_deltas(coin, &deltas).map_err(SpvError::Invalid)?;
+            match failed {
+                Some(e) => Err(SpvError::Invalid(e)),
+                None => Ok(Progress { blocks: deltas.len(), actions }),
             }
-            st.persist_deltas(coin, &deltas);
-            Ok::<(usize, Vec<WatchAction>), SpvError>((n, acts))
         })
         .await
-        .map_err(|e| SpvError::Invalid(e.to_string()))??;
-        all_actions.extend(batch_actions);
-        indexed += count;
-        next_height = next_height.saturating_add(count as u32);
-        // Yield briefly between batches so HTTP/WS RPC requests stay snappy during catch-up.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        .map_err(|e| SpvError::Invalid(e.to_string()))?
     }
 
-    // Drain and announce all outbound transactions queued for `coin` (including claims triggered
-    // by another coin's block). Re-queue any that fail to send so they retry on the next tick.
-    for tx in state.drain_outbound(coin) {
-        if peer.announce_tx(&tx).await.is_err() {
-            state.enqueue_outbound(coin, tx);
+    /// Announces queued transactions (claims triggered by another coin's block included). What no
+    /// peer takes is queued again.
+    async fn announce(&self) {
+        for tx in self.state.drain_outbound(self.coin) {
+            if self.chain.broadcast(&tx).await.is_err() {
+                self.state.enqueue_outbound(self.coin, tx);
+            }
         }
     }
-
-    Ok((indexed, all_actions))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sync_locator_prefers_tip_then_checkpoint_then_fallback() {
-        let fallback = (4_340_412, [0xAA; 32]);
-        let cp = (2_850_000, [0xBB; 32]);
-        let tip = (2_850_010, [0xCC; 32]);
-
-        assert_eq!(sync_locator(None, None, fallback), (4_340_412, vec![fallback.1]));
-        assert_eq!(sync_locator(None, Some(cp), fallback), (2_850_000, vec![cp.1]));
-        assert_eq!(sync_locator(Some(tip), Some(cp), fallback), (2_850_010, vec![tip.1]));
-    }
+fn tip_of(state: &GatewayState, coin: CoinId) -> Option<(u32, Hash32)> {
+    let indexes = state.indexes.read().ok()?;
+    indexes.get(&coin).and_then(|idx| idx.tip()).map(|(h, hdr)| (h, hdr.hash()))
 }

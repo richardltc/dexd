@@ -25,6 +25,12 @@ const WATCHED_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("index
 /// Phones check every coin against this, long after the block has left memory.
 const PROOFS_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("index_proofs");
 
+/// Coin tag and height to what that block changed, so a replaced block can be taken back out.
+const UNDO_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("index_undo");
+
+/// How many blocks can be taken back out. A replaced chain is a few blocks long at most.
+pub const UNDO_DEPTH: u32 = 1000;
+
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("index storage error: {0}")]
@@ -57,7 +63,8 @@ pub struct BlockDelta {
     pub height: u32,
     pub header: Option<BlockHeader>,
     pub created_utxos: Vec<StoredUtxo>,
-    pub spent_outpoints: Vec<OutPoint>,
+    /// Each output spent, with the transaction that spent it.
+    pub spent_outpoints: Vec<(OutPoint, Txid)>,
     pub history_entries: Vec<StoredHistory>,
     pub proofs: Vec<(Txid, TxProof)>,
 }
@@ -268,6 +275,73 @@ fn decode_meta(val: &[u8]) -> Option<(u32, BlockHeader)> {
     ))
 }
 
+fn undo_key(coin: CoinId, height: u32) -> [u8; 5] {
+    let mut k = [0u8; 5];
+    k[0] = coin_tag(coin);
+    k[1..].copy_from_slice(&height.to_be_bytes());
+    k
+}
+
+/// What one block changed.
+#[derive(Default)]
+struct Undo {
+    /// The meta row (height and header) before the block; empty if there was none.
+    previous_tip: Vec<u8>,
+    created: Vec<Vec<u8>>,
+    /// Outputs the block spent: key and row.
+    spent: Vec<(Vec<u8>, Vec<u8>)>,
+    history: Vec<Vec<u8>>,
+    proofs_added: Vec<Vec<u8>>,
+    /// Proofs dropped because their last output was spent: key and row.
+    proofs_removed: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl Undo {
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let put = |out: &mut Vec<u8>, b: &[u8]| {
+            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            out.extend_from_slice(b);
+        };
+        put(&mut out, &self.previous_tip);
+        for list in [&self.created, &self.history, &self.proofs_added] {
+            out.extend_from_slice(&(list.len() as u32).to_le_bytes());
+            list.iter().for_each(|b| put(&mut out, b));
+        }
+        for list in [&self.spent, &self.proofs_removed] {
+            out.extend_from_slice(&(list.len() as u32).to_le_bytes());
+            for (k, v) in list {
+                put(&mut out, k);
+                put(&mut out, v);
+            }
+        }
+        out
+    }
+
+    fn decode(mut v: &[u8]) -> Option<Undo> {
+        fn count(v: &mut &[u8]) -> Option<usize> {
+            let (n, rest) = v.split_first_chunk::<4>()?;
+            *v = rest;
+            Some(u32::from_le_bytes(*n) as usize)
+        }
+        fn bytes(v: &mut &[u8]) -> Option<Vec<u8>> {
+            let n = count(v)?;
+            let (b, rest) = v.split_at_checked(n)?;
+            *v = rest;
+            Some(b.to_vec())
+        }
+        let v = &mut v;
+        let previous_tip = bytes(v)?;
+        let list = |v: &mut &[u8]| (0..count(v)?).map(|_| bytes(v)).collect::<Option<Vec<_>>>();
+        let pairs = |v: &mut &[u8]| (0..count(v)?).map(|_| Some((bytes(v)?, bytes(v)?))).collect::<Option<Vec<_>>>();
+        Some(Undo { previous_tip, created: list(v)?, history: list(v)?, proofs_added: list(v)?, spent: pairs(v)?, proofs_removed: pairs(v)? })
+    }
+}
+
+fn storage(e: impl std::fmt::Display) -> StoreError {
+    StoreError::Storage(e.to_string())
+}
+
 /// Persistent `redb`-backed store for all coins' script indexes.
 pub struct IndexStore {
     db: Database,
@@ -286,6 +360,7 @@ impl IndexStore {
         let _ = txn.open_table(HISTORY_TABLE).map_err(|e| StoreError::Storage(e.to_string()))?;
         let _ = txn.open_table(WATCHED_TABLE).map_err(|e| StoreError::Storage(e.to_string()))?;
         let _ = txn.open_table(PROOFS_TABLE).map_err(|e| StoreError::Storage(e.to_string()))?;
+        let _ = txn.open_table(UNDO_TABLE).map_err(storage)?;
         txn.commit().map_err(|e| StoreError::Storage(e.to_string()))?;
         Ok(Self { db })
     }
@@ -473,139 +548,143 @@ impl IndexStore {
         Ok(out)
     }
 
-    /// Atomically commits a batch of block deltas for `coin` in a single write transaction.
+    /// Atomically commits a batch of block deltas for `coin` in a single write transaction, with
+    /// what is needed to take each block back out.
     pub fn commit_deltas(&self, coin: CoinId, deltas: &[BlockDelta]) -> Result<(), StoreError> {
         if deltas.is_empty() {
             return Ok(());
         }
-        let txn = self.db.begin_write().map_err(|e| StoreError::Storage(e.to_string()))?;
+        let txn = self.db.begin_write().map_err(storage)?;
         {
-            let mut meta = txn.open_table(META_TABLE).map_err(|e| StoreError::Storage(e.to_string()))?;
-            let mut utxos = txn.open_table(UTXOS_TABLE).map_err(|e| StoreError::Storage(e.to_string()))?;
-            let mut script_utxos = txn
-                .open_table(SCRIPT_UTXOS_TABLE)
-                .map_err(|e| StoreError::Storage(e.to_string()))?;
-            let mut history = txn.open_table(HISTORY_TABLE).map_err(|e| StoreError::Storage(e.to_string()))?;
-            let mut proofs = txn.open_table(PROOFS_TABLE).map_err(|e| StoreError::Storage(e.to_string()))?;
+            let mut meta = txn.open_table(META_TABLE).map_err(storage)?;
+            let mut utxos = txn.open_table(UTXOS_TABLE).map_err(storage)?;
+            let mut script_utxos = txn.open_table(SCRIPT_UTXOS_TABLE).map_err(storage)?;
+            let mut history = txn.open_table(HISTORY_TABLE).map_err(storage)?;
+            let mut proofs = txn.open_table(PROOFS_TABLE).map_err(storage)?;
+            let mut undos = txn.open_table(UNDO_TABLE).map_err(storage)?;
 
             for d in deltas {
+                let mut undo = Undo {
+                    previous_tip: meta.get(coin.ticker()).map_err(storage)?.map(|v| v.value().to_vec()).unwrap_or_default(),
+                    ..Default::default()
+                };
                 for (txid, proof) in &d.proofs {
-                    proofs
-                        .insert(proof_key(coin, txid).as_slice(), encode_proof(proof).as_slice())
-                        .map_err(|e| StoreError::Storage(e.to_string()))?;
+                    let k = proof_key(coin, txid);
+                    proofs.insert(k.as_slice(), encode_proof(proof).as_slice()).map_err(storage)?;
+                    undo.proofs_added.push(k.to_vec());
                 }
-                for op in &d.spent_outpoints {
-                    let k = utxo_key(coin, op);
-                    if let Some(prev) = utxos.remove(k.as_slice()).map_err(|e| StoreError::Storage(e.to_string()))?
-                        && let Some(prev_u) = decode_utxo(&k, prev.value())
-                    {
-                        let sk = script_utxo_key(coin, &prev_u.script_pubkey, op);
-                        script_utxos
-                            .remove(sk.as_slice())
-                            .map_err(|e| StoreError::Storage(e.to_string()))?;
-                    }
-                }
+                // outputs first: a block may spend what it creates
                 for u in &d.created_utxos {
                     let k = utxo_key(coin, &u.outpoint);
-                    let v = encode_utxo(u);
-                    utxos
-                        .insert(k.as_slice(), v.as_slice())
-                        .map_err(|e| StoreError::Storage(e.to_string()))?;
+                    utxos.insert(k.as_slice(), encode_utxo(u).as_slice()).map_err(storage)?;
                     let sk = script_utxo_key(coin, &u.script_pubkey, &u.outpoint);
-                    let sv = encode_script_utxo_val(u);
-                    script_utxos
-                        .insert(sk.as_slice(), sv.as_slice())
-                        .map_err(|e| StoreError::Storage(e.to_string()))?;
+                    script_utxos.insert(sk.as_slice(), encode_script_utxo_val(u).as_slice()).map_err(storage)?;
+                    undo.created.push(k.to_vec());
                 }
                 for h in &d.history_entries {
                     let k = history_key(coin, h);
-                    let v = encode_history(h);
-                    history
-                        .insert(k.as_slice(), v.as_slice())
-                        .map_err(|e| StoreError::Storage(e.to_string()))?;
+                    history.insert(k.as_slice(), encode_history(h).as_slice()).map_err(storage)?;
+                    undo.history.push(k);
                 }
-                for op in &d.spent_outpoints {
+                let timestamp = d.header.as_ref().map_or(0, |h| h.time);
+                for (op, spender) in &d.spent_outpoints {
+                    let k = utxo_key(coin, op);
+                    let Some(row) = utxos.remove(k.as_slice()).map_err(storage)?.map(|v| v.value().to_vec()) else {
+                        continue;
+                    };
+                    let Some(prev) = decode_utxo(&k, &row) else { continue };
+                    let sk = script_utxo_key(coin, &prev.script_pubkey, op);
+                    script_utxos.remove(sk.as_slice()).map_err(storage)?;
+                    undo.spent.push((k.to_vec(), row));
+
+                    let mut entry = StoredHistory { script_pubkey: prev.script_pubkey, txid: *spender, height: d.height, delta_units: 0, timestamp };
+                    let hk = history_key(coin, &entry);
+                    let before = history.get(hk.as_slice()).map_err(storage)?.and_then(|v| decode_history(&hk, v.value()));
+                    match before {
+                        Some(h) => entry.delta_units = h.delta_units,
+                        None => undo.history.push(hk.clone()),
+                    }
+                    entry.delta_units -= i128::from(prev.value.0);
+                    history.insert(hk.as_slice(), encode_history(&entry).as_slice()).map_err(storage)?;
+                }
+                for (op, _) in &d.spent_outpoints {
                     let first = utxo_key(coin, &OutPoint { txid: op.txid, vout: 0 });
                     let last = utxo_key(coin, &OutPoint { txid: op.txid, vout: u32::MAX });
-                    let unspent_left = utxos
-                        .range(first.as_slice()..=last.as_slice())
-                        .map_err(|e| StoreError::Storage(e.to_string()))?
-                        .next()
-                        .is_some();
+                    let unspent_left = utxos.range(first.as_slice()..=last.as_slice()).map_err(storage)?.next().is_some();
                     if !unspent_left {
-                        proofs
-                            .remove(proof_key(coin, &op.txid).as_slice())
-                            .map_err(|e| StoreError::Storage(e.to_string()))?;
+                        let k = proof_key(coin, &op.txid);
+                        if let Some(row) = proofs.remove(k.as_slice()).map_err(storage)? {
+                            undo.proofs_removed.push((k.to_vec(), row.value().to_vec()));
+                        }
                     }
                 }
                 if let Some(ref hdr) = d.header {
-                    let v = encode_meta(d.height, hdr);
-                    meta.insert(coin.ticker(), v.as_slice())
-                        .map_err(|e| StoreError::Storage(e.to_string()))?;
+                    meta.insert(coin.ticker(), encode_meta(d.height, hdr).as_slice()).map_err(storage)?;
+                    undos.insert(undo_key(coin, d.height).as_slice(), undo.encode().as_slice()).map_err(storage)?;
+                    if let Some(old) = d.height.checked_sub(UNDO_DEPTH) {
+                        undos.remove(undo_key(coin, old).as_slice()).map_err(storage)?;
+                    }
                 }
             }
         }
-        txn.commit().map_err(|e| StoreError::Storage(e.to_string()))?;
+        txn.commit().map_err(storage)?;
         Ok(())
     }
 
-    /// Replaces all persisted rows for `coin` with `snapshot` (used after rare reorgs).
-    pub fn replace_coin(&self, coin: CoinId, snapshot: &CoinSnapshot) -> Result<(), StoreError> {
-        let tag = coin_tag(coin);
-        let txn = self.db.begin_write().map_err(|e| StoreError::Storage(e.to_string()))?;
-        {
-            let mut meta = txn.open_table(META_TABLE).map_err(|e| StoreError::Storage(e.to_string()))?;
-            let mut utxos = txn.open_table(UTXOS_TABLE).map_err(|e| StoreError::Storage(e.to_string()))?;
-            let mut history = txn.open_table(HISTORY_TABLE).map_err(|e| StoreError::Storage(e.to_string()))?;
+    /// Takes the newest block of `coin` back out, in one write transaction. Returns the tip that
+    /// leaves (`Some(None)`: nothing indexed any more), or `None` if there is no record to do it
+    /// with, in which case nothing changes.
+    #[allow(clippy::type_complexity)]
+    pub fn undo_tip(&self, coin: CoinId) -> Result<Option<Option<(u32, BlockHeader)>>, StoreError> {
+        let txn = self.db.begin_write().map_err(storage)?;
+        let previous = {
+            let mut meta = txn.open_table(META_TABLE).map_err(storage)?;
+            let mut utxos = txn.open_table(UTXOS_TABLE).map_err(storage)?;
+            let mut script_utxos = txn.open_table(SCRIPT_UTXOS_TABLE).map_err(storage)?;
+            let mut history = txn.open_table(HISTORY_TABLE).map_err(storage)?;
+            let mut proofs = txn.open_table(PROOFS_TABLE).map_err(storage)?;
+            let mut undos = txn.open_table(UNDO_TABLE).map_err(storage)?;
 
-            let old_utxos: Vec<Vec<u8>> = utxos
-                .iter()
-                .map_err(|e| StoreError::Storage(e.to_string()))?
-                .filter_map(|r| r.ok())
-                .filter(|(k, _)| k.value().first() == Some(&tag))
-                .map(|(k, _)| k.value().to_vec())
-                .collect();
-            for k in old_utxos {
-                utxos.remove(k.as_slice()).map_err(|e| StoreError::Storage(e.to_string()))?;
+            let tip = meta.get(coin.ticker()).map_err(storage)?.and_then(|v| decode_meta(v.value()));
+            let Some((height, _)) = tip else { return Ok(None) };
+            let key = undo_key(coin, height);
+            let Some(undo) = undos.remove(key.as_slice()).map_err(storage)?.and_then(|v| Undo::decode(v.value())) else {
+                return Ok(None);
+            };
+            for k in &undo.history {
+                history.remove(k.as_slice()).map_err(storage)?;
             }
-            let old_hist: Vec<Vec<u8>> = history
-                .iter()
-                .map_err(|e| StoreError::Storage(e.to_string()))?
-                .filter_map(|r| r.ok())
-                .filter(|(k, _)| k.value().first() == Some(&tag))
-                .map(|(k, _)| k.value().to_vec())
-                .collect();
-            for k in old_hist {
-                history.remove(k.as_slice()).map_err(|e| StoreError::Storage(e.to_string()))?;
+            // put back what was spent, then remove what was created (which may include some of it)
+            for (k, row) in &undo.spent {
+                let Some(u) = decode_utxo(k, row) else { continue };
+                utxos.insert(k.as_slice(), row.as_slice()).map_err(storage)?;
+                let sk = script_utxo_key(coin, &u.script_pubkey, &u.outpoint);
+                script_utxos.insert(sk.as_slice(), encode_script_utxo_val(&u).as_slice()).map_err(storage)?;
             }
-
-            match &snapshot.tip {
-                Some((h, hdr)) => {
-                    let v = encode_meta(*h, hdr);
-                    meta.insert(coin.ticker(), v.as_slice())
-                        .map_err(|e| StoreError::Storage(e.to_string()))?;
-                }
-                None => {
-                    meta.remove(coin.ticker()).map_err(|e| StoreError::Storage(e.to_string()))?;
+            for k in &undo.created {
+                let Some(row) = utxos.remove(k.as_slice()).map_err(storage)?.map(|v| v.value().to_vec()) else {
+                    continue;
+                };
+                if let Some(u) = decode_utxo(k, &row) {
+                    let sk = script_utxo_key(coin, &u.script_pubkey, &u.outpoint);
+                    script_utxos.remove(sk.as_slice()).map_err(storage)?;
                 }
             }
-            for u in &snapshot.utxos {
-                let k = utxo_key(coin, &u.outpoint);
-                let v = encode_utxo(u);
-                utxos
-                    .insert(k.as_slice(), v.as_slice())
-                    .map_err(|e| StoreError::Storage(e.to_string()))?;
+            for (k, row) in &undo.proofs_removed {
+                proofs.insert(k.as_slice(), row.as_slice()).map_err(storage)?;
             }
-            for h in &snapshot.history {
-                let k = history_key(coin, h);
-                let v = encode_history(h);
-                history
-                    .insert(k.as_slice(), v.as_slice())
-                    .map_err(|e| StoreError::Storage(e.to_string()))?;
+            for k in &undo.proofs_added {
+                proofs.remove(k.as_slice()).map_err(storage)?;
             }
-        }
-        txn.commit().map_err(|e| StoreError::Storage(e.to_string()))?;
-        Ok(())
+            let previous = decode_meta(&undo.previous_tip);
+            match previous {
+                Some(_) => meta.insert(coin.ticker(), undo.previous_tip.as_slice()).map_err(storage)?,
+                None => meta.remove(coin.ticker()).map_err(storage)?,
+            };
+            previous
+        };
+        txn.commit().map_err(storage)?;
+        Ok(Some(previous))
     }
 }
 
@@ -679,7 +758,7 @@ mod tests {
         assert_eq!(store.tx_proof(CoinId::Ltc, &txid).unwrap().map(|p| (p.tx_raw, p.height, p.tx_index, p.merkle_branch)), Some((proof.tx_raw, 9, 1, proof.merkle_branch)));
         assert!(store.tx_proof(CoinId::Rdd, &txid).unwrap().is_none());
 
-        let spend = |vout| BlockDelta { height: 10, spent_outpoints: vec![OutPoint { txid, vout }], ..Default::default() };
+        let spend = |vout| BlockDelta { height: 10, spent_outpoints: vec![(OutPoint { txid, vout }, Txid([9; 32]))], ..Default::default() };
         store.commit_deltas(CoinId::Ltc, &[spend(0)]).unwrap();
         assert!(store.tx_proof(CoinId::Ltc, &txid).unwrap().is_some(), "one output is still unspent");
         store.commit_deltas(CoinId::Ltc, &[spend(1)]).unwrap();
