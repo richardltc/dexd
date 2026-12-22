@@ -2,6 +2,7 @@
 
 use crate::error::SpvError;
 use crate::header::{Block, BlockHeader, parse_headers};
+use crate::filter::FilterHashes;
 use crate::wire::{self, Message, MSG_BLOCK, MSG_FILTERED_BLOCK, MSG_TX, NODE_BLOOM, NODE_NETWORK, RemoteVersion};
 use dex_chain::params::Hash32;
 use dex_chain::{ChainParams, Tx};
@@ -32,6 +33,14 @@ impl PeerInfo {
     pub fn serves_compact_filters(&self) -> bool {
         self.services & wire::NODE_COMPACT_FILTERS != 0
     }
+}
+
+/// `getcfheaders` and `getcfilters` carry the same: filter type 0 (basic), the first height, the last block.
+fn filter_request(start: u32, stop: Hash32) -> Vec<u8> {
+    let mut p = vec![0u8];
+    p.extend_from_slice(&start.to_le_bytes());
+    p.extend_from_slice(&stop);
+    p
 }
 
 pub struct Peer {
@@ -91,6 +100,11 @@ impl Peer {
         let seen = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
         peer.info = PeerInfo { addr, version: v.version, services: v.services, user_agent: v.user_agent, start_height: v.start_height, time_offset: v.timestamp.saturating_sub(seen) };
         Ok(peer)
+    }
+
+    /// Changes the time limit for each message from now on.
+    pub fn set_wait(&mut self, wait: Duration) {
+        self.wait = wait;
     }
 
     /// Waits for the peer's `version` and `verack`, answering its `version` and pings.
@@ -162,6 +176,67 @@ impl Peer {
     pub async fn request_txs(&mut self, ids: &[Hash32]) -> Result<(), SpvError> {
         let items: Vec<(u32, Hash32)> = ids.iter().map(|id| (MSG_TX, *id)).collect();
         self.send("getdata", &wire::inv_payload(&items)).await
+    }
+
+    /// The filter hashes of the blocks from `start` to `stop` (BIP157 basic filters).
+    pub async fn get_filter_hashes(&mut self, start: u32, stop: Hash32, count: usize) -> Result<FilterHashes, SpvError> {
+        let limit = self.wait.saturating_mul(DEADLINE_FACTOR);
+        timeout(limit, self.get_filter_hashes_inner(start, stop, count)).await.map_err(|_| SpvError::Timeout("filter headers"))?
+    }
+
+    async fn get_filter_hashes_inner(&mut self, start: u32, stop: Hash32, count: usize) -> Result<FilterHashes, SpvError> {
+        self.send("getcfheaders", &filter_request(start, stop)).await?;
+        loop {
+            let m = self.next("filter headers").await?;
+            match m.command.as_str() {
+                "cfheaders" => {
+                    let mut c = wire::Cursor::new(&m.payload);
+                    if c.u8()? != 0 || c.hash()? != stop {
+                        continue; // an answer to an earlier, abandoned request
+                    }
+                    let previous_header = c.hash()?;
+                    let n = c.count(32)?;
+                    if n != count {
+                        return Err(SpvError::Invalid("the peer sent the wrong number of filter headers".into()));
+                    }
+                    let hashes = (0..n).map(|_| c.hash()).collect::<Result<_, _>>()?;
+                    return Ok(FilterHashes { previous_header, hashes });
+                }
+                "inv" => self.keep(m),
+                _ => {}
+            }
+        }
+    }
+
+    /// The filters of `blocks`, which start at height `start`, in their order.
+    pub async fn get_filters(&mut self, start: u32, blocks: &[Hash32]) -> Result<Vec<Vec<u8>>, SpvError> {
+        let limit = self.wait.saturating_mul(DEADLINE_FACTOR);
+        timeout(limit, self.get_filters_inner(start, blocks)).await.map_err(|_| SpvError::Timeout("filters"))?
+    }
+
+    async fn get_filters_inner(&mut self, start: u32, blocks: &[Hash32]) -> Result<Vec<Vec<u8>>, SpvError> {
+        let Some(stop) = blocks.last() else { return Ok(Vec::new()) };
+        self.send("getcfilters", &filter_request(start, *stop)).await?;
+        let index: std::collections::HashMap<&Hash32, usize> = blocks.iter().enumerate().map(|(i, h)| (h, i)).collect();
+        let mut got: Vec<Option<Vec<u8>>> = vec![None; blocks.len()];
+        let mut left = blocks.len();
+        while left > 0 {
+            let m = self.next("filters").await?;
+            match m.command.as_str() {
+                "cfilter" => {
+                    let mut c = wire::Cursor::new(&m.payload);
+                    let kind = c.u8()?;
+                    let Some(&i) = index.get(&c.hash()?) else { continue };
+                    let n = c.count(1)?;
+                    if kind == 0 && got[i].replace(c.take(n)?.to_vec()).is_none() {
+                        left -= 1;
+                    }
+                }
+                "inv" => self.keep(m),
+                _ => {}
+            }
+        }
+        Ok(got.into_iter().flatten().collect())
     }
 
     /// Headers following the first locator hash the peer knows (at most 2000).

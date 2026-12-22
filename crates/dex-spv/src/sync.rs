@@ -14,7 +14,9 @@ use crate::backend::{ChainEvent, ChainUtxo};
 use crate::chain::HeaderChain;
 use crate::scan::{ScanState, TxRecord};
 use bitcoin::ScriptBuf;
+use dex_types::CoinId;
 use crate::error::SpvError;
+use crate::filter::{FilterHashes, MAX_FILTERS, agreed, is_the_filter, may_touch};
 use crate::peer::Peer;
 use dex_chain::ChainParams;
 use dex_chain::params::Hash32;
@@ -27,6 +29,11 @@ const REQUEST_WAIT: Duration = Duration::from_secs(20);
 /// Wallet scan: connections used side by side, and blocks asked for in one request on each.
 const SCAN_PEERS: usize = 4;
 const SCAN_CHUNK: usize = 8;
+/// How often peers that serve compact filters are looked for while there are too few, how many are tried at once, and
+/// how long one has to answer.
+const FILTER_SEARCH: Duration = Duration::from_secs(60);
+const FILTER_CANDIDATES: usize = 8;
+const FILTER_CONNECT_WAIT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_secs(15);
 /// Peers watched for unconfirmed spends at the same time, each in a different network group, so one that relays nothing
 /// (or only junk) cannot blind us.
@@ -141,6 +148,11 @@ impl SyncHandle {
     }
 
     /// Has the scan read every block up to the verified tip? (Live, not the cached status: right after a rescan starts it is false.)
+    /// Were the last blocks chosen by compact filters (otherwise every block is read)?
+    pub fn using_filters(&self) -> bool {
+        self.shared.using_filters.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn scan_caught_up(&self) -> bool {
         let verified = self.verified_tip().0;
         self.shared.status.lock().map(|s| s.state == "synced").unwrap_or(false) && lock(&self.shared.scan).last_scanned().is_some_and(|(h, _)| h >= verified)
@@ -381,6 +393,8 @@ struct PeerView {
     served_tip: Option<Hash32>,
     /// The peer's clock minus ours when it greeted us (seconds).
     time_offset: i64,
+    /// The peer says it serves compact filters.
+    filters: bool,
 }
 
 struct Shared {
@@ -400,6 +414,8 @@ struct Shared {
     events: tokio::sync::broadcast::Sender<ChainEvent>,
     /// Peers turned away because their software is older than the chain's minimum (`ChainParams::min_peer_software`).
     refused_software: std::sync::atomic::AtomicUsize,
+    /// The last blocks were chosen by compact filters rather than all read.
+    using_filters: std::sync::atomic::AtomicBool,
     /// The wallet scan has stopped moving (see `StallWatch`): shown as a warning.
     scan_stalled: std::sync::atomic::AtomicBool,
 }
@@ -467,6 +483,7 @@ pub fn spawn(params: &'static ChainParams, cfg: SyncConfig) -> SyncHandle {
         events: tokio::sync::broadcast::channel(256).0,
         refused_software: Default::default(),
         scan_stalled: Default::default(),
+        using_filters: Default::default(),
         clock_skew: std::sync::atomic::AtomicU32::new(0),
         status: Mutex::new(SyncStatus { state: "starting", peers: 0, tip_height: start_tip, verified_height: base_height, peer_height: 0, progress: 0.0, swaps_paused: false, scanned_height: None, scan_from: 0, scan_active: false, warnings: vec![] }),
     });
@@ -928,6 +945,7 @@ impl StallWatch {
 async fn scan_task(s: Arc<Shared>) {
     let coin = s.params.coin.ticker();
     let mut pool: Vec<Peer> = Vec::new();
+    let mut searched: Option<Instant> = None;
     loop {
         // what to read next, after undoing blocks a reorg removed
         let next = {
@@ -968,7 +986,9 @@ async fn scan_task(s: Arc<Shared>) {
         // several connections side by side. Waiting for the network once per block was the whole cost of a long scan.
         if pool.len() < SCAN_PEERS {
             let have: std::collections::HashSet<SocketAddr> = pool.iter().map(|p| p.info.addr).collect();
-            let addrs: Vec<SocketAddr> = lock(&s.peers).keys().copied().filter(|a| !have.contains(a)).take(SCAN_PEERS - pool.len()).collect();
+            let mut addrs: Vec<(bool, SocketAddr)> = lock(&s.peers).iter().filter(|(a, _)| !have.contains(*a)).map(|(a, v)| (v.filters, *a)).collect();
+            addrs.sort_by_key(|(filters, _)| !*filters);
+            let addrs = addrs.into_iter().map(|(_, a)| a).take(SCAN_PEERS - pool.len());
             let mut set = tokio::task::JoinSet::new();
             for addr in addrs {
                 let params = s.params;
@@ -982,53 +1002,40 @@ async fn scan_task(s: Arc<Shared>) {
                 }
             }
         }
+        if searched.is_none_or(|t| t.elapsed() >= FILTER_SEARCH) && find_filter_peers(&s, &mut pool).await {
+            searched = Some(Instant::now());
+        }
         if pool.is_empty() {
             tokio::time::sleep(Duration::from_secs(2)).await;
             continue;
         }
-        let verified = lock(&s.status).verified_height;
-        let wanted: Vec<(u32, Hash32)> = {
-            let chain = lock(&s.chain);
-            let last = verified.min(height.saturating_add((SCAN_CHUNK * pool.len()) as u32 - 1));
-            (height..=last).map_while(|h| chain.hash_at(h).map(|x| (h, x))).collect()
+        let got = match read_by_filters(&s, &mut pool, height).await {
+            Some(got) => got,
+            None => read_whole_blocks(&s, &mut pool, height).await,
         };
-        let mut set = tokio::task::JoinSet::new();
-        for chunk in wanted.chunks(SCAN_CHUNK) {
-            let Some(mut p) = pool.pop() else { break };
-            let chunk = chunk.to_vec();
-            set.spawn(async move {
-                let hashes: Vec<Hash32> = chunk.iter().map(|c| c.1).collect();
-                let r = p.get_blocks(&hashes).await;
-                (p, chunk, r)
-            });
-        }
-        let mut got: std::collections::BTreeMap<u32, (Hash32, crate::Block)> = std::collections::BTreeMap::new();
-        while let Some(r) = set.join_next().await {
-            let Ok((p, chunk, r)) = r else { continue };
-            match r {
-                Ok(blocks) => {
-                    pool.push(p);
-                    for ((h, hash), b) in chunk.into_iter().zip(blocks) {
-                        got.insert(h, (hash, b));
-                    }
-                }
-                // this peer is dropped; its blocks are asked for again from another one
-                Err(e) => tracing::debug!("{coin}: reading blocks from {}: {e}", p.info.addr),
-            }
-        }
-        if got.is_empty() {
+        if got.blocks.is_empty() {
             tokio::time::sleep(Duration::from_secs(1)).await;
             continue;
         }
         // use them in order, as far as they run on without a gap
+        let mut got = got;
         let mut h = height;
-        while let Some((hash, block)) = got.remove(&h) {
+        while let Some((hash, block)) = got.blocks.remove(&h) {
             let chain = lock(&s.chain);
             let mut scan = lock(&s.scan);
             // the chain may have moved while we waited: only keep the block if it is still where we expect
             if chain.hash_at(h) != Some(hash) || scan.next_height(chain.base_height()) != h {
                 break;
             }
+            let Some(block) = block else {
+                // left out by its filter, which only holds for the scripts it was matched against
+                if scan.scripts_version() != got.scripts_version {
+                    break;
+                }
+                scan.skip_block(h, hash);
+                h += 1;
+                continue;
+            };
             let before = scan.unspent().count();
             let touched = scan.apply_block(h, hash, &block, s.params);
             // mined now: the block scan has them
@@ -1045,6 +1052,197 @@ async fn scan_task(s: Arc<Shared>) {
     }
 }
 
+/// The network groups of the pool's peers that serve filters.
+fn filter_groups(pool: &[Peer]) -> HashSet<u64> {
+    pool.iter().filter(|p| p.info.serves_compact_filters()).map(|p| netgroup(p.info.addr.ip())).collect()
+}
+
+/// Makes sure the pool holds enough peers that serve filters, from different networks. Most Bitcoin nodes do not serve
+/// them, so the ones met by chance are rarely enough: the seeds are asked for nodes that do (the `x49` names list
+/// nodes with the full-node, witness and compact-filter service bits). Returns whether it had to look.
+async fn find_filter_peers(s: &Shared, pool: &mut Vec<Peer>) -> bool {
+    let needed = s.cfg.quorum.clamp(1, 2);
+    let params = s.params;
+    // no RDD or DIVI node serves them; and only the peers asked for are used when the configuration names some
+    if !matches!(params.coin, CoinId::Btc | CoinId::Ltc) || !s.cfg.connect.is_empty() || filter_groups(pool).len() >= needed {
+        return false;
+    }
+    let mut found: Vec<SocketAddr> = lock(&s.peers).iter().filter(|(_, v)| v.filters).map(|(a, _)| *a).collect();
+    for seed in params.dns_seeds {
+        if found.len() >= FILTER_CANDIDATES {
+            break;
+        }
+        let name = format!("x49.{seed}");
+        if let Ok(Ok(addrs)) = tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host((name.as_str(), params.default_port))).await {
+            found.extend(addrs.filter(|a| a.is_ipv4()));
+        }
+    }
+    let mut groups = filter_groups(pool);
+    let mut set = tokio::task::JoinSet::new();
+    for addr in found.into_iter().filter(|a| !groups.contains(&netgroup(a.ip()))).take(FILTER_CANDIDATES) {
+        set.spawn(async move { Peer::connect(addr, params, FILTER_CONNECT_WAIT).await });
+    }
+    while let Some(r) = set.join_next().await {
+        if let Ok(Ok(mut p)) = r
+            && p.info.serves_compact_filters()
+            && p.info.serves_blocks()
+            && groups.insert(netgroup(p.info.addr.ip()))
+        {
+            p.set_wait(REQUEST_WAIT);
+            // room is made by letting a peer without filters go
+            if pool.len() >= SCAN_PEERS
+                && let Some(i) = pool.iter().position(|p| !p.info.serves_compact_filters())
+            {
+                pool.swap_remove(i);
+            }
+            pool.push(p);
+            if groups.len() >= needed {
+                break;
+            }
+        }
+    }
+    true
+}
+
+/// Blocks ready to be used, by height: `None` for one whose filter shows it holds nothing of ours.
+struct Window {
+    blocks: std::collections::BTreeMap<u32, (Hash32, Option<crate::Block>)>,
+    /// The watched scripts the choice was made for (`ScanState::scripts_version`).
+    scripts_version: u64,
+}
+
+/// The blocks from `height`, up to `count`, that are verified.
+fn verified_run(s: &Shared, height: u32, count: usize, below: Option<u32>) -> Vec<(u32, Hash32)> {
+    let mut last = lock(&s.status).verified_height.min(height.saturating_add((count.max(1) - 1) as u32));
+    if let Some(floor) = below {
+        last = last.min(floor.saturating_sub(1));
+    }
+    let chain = lock(&s.chain);
+    (height..=last).map_while(|h| chain.hash_at(h).map(|x| (h, x))).collect()
+}
+
+/// Asks the pool's peers for these blocks, a chunk each, side by side. A peer that fails is dropped, and its blocks are
+/// asked for again in a later round.
+async fn download(coin: &str, pool: &mut Vec<Peer>, wanted: &[(u32, Hash32)]) -> std::collections::BTreeMap<u32, (Hash32, crate::Block)> {
+    let mut set = tokio::task::JoinSet::new();
+    for chunk in wanted.chunks(SCAN_CHUNK) {
+        let Some(mut p) = pool.pop() else { break };
+        let chunk = chunk.to_vec();
+        set.spawn(async move {
+            let hashes: Vec<Hash32> = chunk.iter().map(|c| c.1).collect();
+            let r = p.get_blocks(&hashes).await;
+            (p, chunk, r)
+        });
+    }
+    let mut got = std::collections::BTreeMap::new();
+    while let Some(r) = set.join_next().await {
+        let Ok((p, chunk, r)) = r else { continue };
+        match r {
+            Ok(blocks) => {
+                pool.push(p);
+                for ((h, hash), b) in chunk.into_iter().zip(blocks) {
+                    got.insert(h, (hash, b));
+                }
+            }
+            Err(e) => tracing::debug!("{coin}: reading blocks from {}: {e}", p.info.addr),
+        }
+    }
+    got
+}
+
+/// Reads a window of blocks at once: one request per connection, several connections side by side. Waiting for the
+/// network once per block was the whole cost of a long scan.
+async fn read_whole_blocks(s: &Shared, pool: &mut Vec<Peer>, height: u32) -> Window {
+    s.using_filters.store(false, std::sync::atomic::Ordering::Relaxed);
+    let wanted = verified_run(s, height, SCAN_CHUNK * pool.len(), None);
+    tracing::debug!("{}: reading {} whole blocks from {height}", s.params.coin.ticker(), wanted.len());
+    let got = download(s.params.coin.ticker(), pool, &wanted).await;
+    Window { blocks: got.into_iter().map(|(h, (hash, b))| (h, (hash, Some(b)))).collect(), scripts_version: 0 }
+}
+
+/// Uses compact filters to download only the blocks that may touch a watched script. `None` when that cannot be done
+/// safely, and every block is to be read instead: a swap contract could be in the block, too few peers serve filters,
+/// or they do not agree on them.
+async fn read_by_filters(s: &Shared, pool: &mut Vec<Peer>, height: u32) -> Option<Window> {
+    let coin = s.params.coin.ticker();
+    let (scripts, scripts_version, floor) = {
+        let scan = lock(&s.scan);
+        (scan.watched_scripts(), scan.scripts_version(), scan.contract_floor())
+    };
+    if floor.is_some_and(|f| height >= f) {
+        return None;
+    }
+    // one peer from each network group that serves filters, as many as must agree at least
+    let needed = s.cfg.quorum.clamp(1, 2);
+    let mut groups = HashSet::new();
+    let chosen: Vec<usize> = (0..pool.len()).filter(|&i| pool[i].info.serves_compact_filters() && groups.insert(netgroup(pool[i].info.addr.ip()))).collect();
+    if chosen.len() < needed {
+        return None;
+    }
+    let run = verified_run(s, height, MAX_FILTERS, floor);
+    let stop = run.last()?.1;
+    let count = run.len();
+    let mut peers: Vec<Peer> = chosen.iter().rev().map(|&i| pool.swap_remove(i)).collect();
+    let mut set = tokio::task::JoinSet::new();
+    for mut p in peers.drain(..) {
+        set.spawn(async move {
+            let r = p.get_filter_hashes(height, stop, count).await;
+            (p, r)
+        });
+    }
+    let mut answers: Vec<(Peer, FilterHashes)> = Vec::new();
+    while let Some(r) = set.join_next().await {
+        match r {
+            Ok((p, Ok(h))) => answers.push((p, h)),
+            Ok((p, Err(e))) => tracing::debug!("{coin}: filter headers from {}: {e}", p.info.addr),
+            Err(_) => {}
+        }
+    }
+    let Some(agreed) = agreed(answers.iter().map(|a| &a.1), needed) else {
+        if answers.windows(2).any(|w| w[0].1 != w[1].1) {
+            tracing::warn!("{coin}: peers disagree about the filters of blocks {height} to {}: reading the blocks", height + count as u32 - 1);
+        }
+        pool.extend(answers.into_iter().map(|(p, _)| p));
+        return None;
+    };
+    let hashes: Vec<Hash32> = run.iter().map(|r| r.1).collect();
+    let (mut server, _) = answers.pop()?;
+    pool.extend(answers.into_iter().map(|(p, _)| p));
+    let filters = match server.get_filters(height, &hashes).await {
+        Ok(f) if f.iter().zip(&agreed.hashes).all(|(f, h)| is_the_filter(f, h)) => f,
+        Ok(_) => {
+            tracing::warn!("{coin}: {} sent filters that do not match their headers", server.info.addr);
+            return None;
+        }
+        Err(e) => {
+            tracing::debug!("{coin}: filters from {}: {e}", server.info.addr);
+            return None;
+        }
+    };
+    pool.push(server);
+    let matched: Vec<(u32, Hash32)> = run.iter().zip(&filters).filter(|((_, hash), f)| may_touch(f, hash, &scripts)).map(|(r, _)| *r).collect();
+    // no more than one round of downloads: the window ends before the first matched block that does not fit in it
+    let room = SCAN_CHUNK * pool.len();
+    let end = matched.get(room).map(|m| m.0);
+    let mut got = download(coin, pool, &matched[..matched.len().min(room)]).await;
+    let mut blocks = std::collections::BTreeMap::new();
+    let mut next_match = matched.iter().peekable();
+    for (h, hash) in run {
+        if Some(h) == end {
+            break;
+        }
+        if next_match.next_if(|m| m.0 == h).is_some() {
+            let Some((_, b)) = got.remove(&h) else { break };
+            blocks.insert(h, (hash, Some(b)));
+        } else {
+            blocks.insert(h, (hash, None));
+        }
+    }
+    tracing::debug!("{coin}: filters for blocks {height} to {}: {} to read", height + count as u32 - 1, matched.len());
+    s.using_filters.store(true, std::sync::atomic::Ordering::Relaxed);
+    Some(Window { blocks, scripts_version })
+}
+
 /// Follows one peer until it fails: feeds its headers into the shared chain and records what it has.
 async fn follow_peer(s: &Shared, addr: SocketAddr, group: u64) -> Result<(), SpvError> {
     let mut peer = Peer::connect(addr, s.params, REQUEST_WAIT).await?;
@@ -1058,7 +1256,7 @@ async fn follow_peer(s: &Shared, addr: SocketAddr, group: u64) -> Result<(), Spv
         s.refused_software.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return Err(SpvError::Handshake(format!("the peer runs {} (needs {} {}.{}.{}.{} or newer)", peer.info.user_agent, min.name, min.min[0], min.min[1], min.min[2], min.min[3])));
     }
-    lock(&s.peers).insert(addr, PeerView { group, height: peer.info.start_height.max(0) as u32, served_tip: None, time_offset: peer.info.time_offset });
+    lock(&s.peers).insert(addr, PeerView { group, height: peer.info.start_height.max(0) as u32, served_tip: None, time_offset: peer.info.time_offset, filters: peer.info.serves_compact_filters() });
     tracing::debug!("{}: connected to {addr} ({})", s.params.coin.ticker(), peer.info.user_agent);
     loop {
         let locator = lock(&s.chain).locator();
@@ -1182,6 +1380,7 @@ mod tests {
             events: tokio::sync::broadcast::channel(16).0,
             refused_software: Default::default(),
             scan_stalled: Default::default(),
+            using_filters: Default::default(),
             clock_skew: std::sync::atomic::AtomicU32::new(0),
             status: Mutex::new(SyncStatus { state: "starting", peers: 0, tip_height: 100, verified_height: 100, peer_height: 0, progress: 0.0, swaps_paused: false, scanned_height: None, scan_from: 0, scan_active: false, warnings: vec![] }),
         };
@@ -1189,7 +1388,7 @@ mod tests {
     }
 
     fn peer(s: &Shared, n: u8, group: u64, tip: Option<Hash32>) {
-        lock(&s.peers).insert(format!("10.0.0.{n}:1").parse().unwrap(), PeerView { group, height: 0, served_tip: tip, time_offset: 0 });
+        lock(&s.peers).insert(format!("10.0.0.{n}:1").parse().unwrap(), PeerView { group, height: 0, served_tip: tip, time_offset: 0, filters: false });
     }
 
     #[test]
@@ -1418,7 +1617,7 @@ mod tests {
         let p = s.params;
         let (good, bad) = (honest_peer(p).await, stalling_peer(p).await);
         for (a, g) in [(good, 1), (bad, 2)] {
-            lock(&s.peers).insert(a, PeerView { group: g, height: 0, served_tip: None, time_offset: 0 });
+            lock(&s.peers).insert(a, PeerView { group: g, height: 0, served_tip: None, time_offset: 0, filters: false });
         }
         let handle = SyncHandle { params: p, shared: Arc::new(s) };
         let tx = dex_chain::Tx { version: 1, time: None, inputs: vec![], outputs: vec![dex_chain::TxOut { value: dex_types::Amount(1), script_pubkey: bitcoin::ScriptBuf::new() }], lock_time: 0 };
@@ -1442,6 +1641,7 @@ mod tests {
             events: tokio::sync::broadcast::channel(16).0,
             refused_software: Default::default(),
             scan_stalled: Default::default(),
+            using_filters: Default::default(),
             clock_skew: std::sync::atomic::AtomicU32::new(0),
             status: Mutex::new(SyncStatus { state: "starting", peers: 0, tip_height: 0, verified_height: 0, peer_height: 0, progress: 0.0, swaps_paused: false, scanned_height: None, scan_from: 0, scan_active: false, warnings: vec![] }),
         };
@@ -1463,6 +1663,7 @@ mod tests {
             events: tokio::sync::broadcast::channel(16).0,
             refused_software: std::sync::atomic::AtomicUsize::new(5),
             scan_stalled: Default::default(),
+            using_filters: Default::default(),
             clock_skew: std::sync::atomic::AtomicU32::new(0),
             status: Mutex::new(SyncStatus { state: "starting", peers: 0, tip_height: 100, verified_height: 100, peer_height: 0, progress: 0.0, swaps_paused: false, scanned_height: None, scan_from: 0, scan_active: false, warnings: vec![] }),
         };
@@ -1533,6 +1734,7 @@ mod tests {
             events: tokio::sync::broadcast::channel(4).0,
             refused_software: Default::default(),
             scan_stalled: Default::default(),
+            using_filters: Default::default(),
         };
         assert!(!s.refresh().1.warnings.iter().any(|w| w.contains("stopped moving")));
         s.scan_stalled.store(true, std::sync::atomic::Ordering::Relaxed);

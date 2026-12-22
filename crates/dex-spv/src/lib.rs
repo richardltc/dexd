@@ -7,6 +7,7 @@ pub mod cache;
 pub mod mempool;
 pub mod chain;
 pub mod error;
+pub mod filter;
 pub mod header;
 pub mod peer;
 pub mod pow;

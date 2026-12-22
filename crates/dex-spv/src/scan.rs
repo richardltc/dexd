@@ -46,6 +46,10 @@ pub struct ScanState {
     /// The watched scripts that are the wallet's own. The others are swap contracts: followed, but their coins are not
     /// the wallet's to count or spend.
     own: HashSet<ScriptBuf>,
+    /// The lowest block that could hold a swap contract: from here up every block is read whole.
+    contract_floor: Option<u32>,
+    /// Counts scripts added, so that a choice of blocks made for the old set is not used for the new one.
+    scripts_version: u64,
     /// Blocks below this height are never scanned (the wallet cannot own anything older).
     pub from_height: u32,
     pub utxos: HashMap<OutPoint, Utxo>,
@@ -102,6 +106,7 @@ impl ScanState {
         self.own.extend(scripts.iter().cloned());
         self.generation += 1;
         let grew = self.watched.len() > before;
+        self.scripts_version += u64::from(grew);
         let lowered = from_height < self.from_height || before == 0;
         if before == 0 || from_height < self.from_height {
             self.from_height = from_height;
@@ -124,6 +129,8 @@ impl ScanState {
         let before = self.watched.len();
         self.watched.extend(scripts.iter().cloned());
         self.generation += 1;
+        self.scripts_version += u64::from(self.watched.len() > before);
+        self.contract_floor = Some(self.contract_floor.map_or(from_height, |f| f.min(from_height)));
         if before == 0 || from_height < self.from_height {
             self.from_height = from_height;
         }
@@ -152,6 +159,19 @@ impl ScanState {
         self.history.clear();
         self.spends.clear();
         self.paid.clear();
+    }
+
+    pub fn contract_floor(&self) -> Option<u32> {
+        self.contract_floor
+    }
+
+    pub fn scripts_version(&self) -> u64 {
+        self.scripts_version
+    }
+
+    /// Every script a block has to be looked at for.
+    pub fn watched_scripts(&self) -> Vec<ScriptBuf> {
+        self.watched.iter().cloned().collect()
     }
 
     /// Watched scripts that some block read so far has paid.
@@ -631,6 +651,21 @@ mod tests {
         let next = s.next_height(0);
         s.watch_contract(&[p2pkh_script(&[8; 20])], 50);
         assert_eq!(s.next_height(0), next);
+    }
+
+    #[test]
+    fn blocks_that_could_hold_a_swap_contract_are_marked_for_reading_whole() {
+        let mut s = ScanState::default();
+        s.watch(&[mine()], 100, false);
+        assert_eq!(s.contract_floor(), None);
+        let version = s.scripts_version();
+        s.watch_contract(&[other()], 500);
+        assert_eq!(s.contract_floor(), Some(500));
+        assert!(s.scripts_version() > version);
+        s.watch_contract(&[ScriptBuf::from_bytes(vec![0x52])], 300);
+        assert_eq!(s.contract_floor(), Some(300), "the oldest contract decides");
+        s.reset();
+        assert_eq!(s.contract_floor(), Some(300), "a rescan does not forget the contracts");
     }
 
     #[test]

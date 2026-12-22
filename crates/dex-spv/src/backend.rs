@@ -161,6 +161,6 @@ impl ChainBackend for SpvBackend {
 
     fn status(&self) -> BackendStatus {
         let s = self.handle.status();
-        BackendStatus { peers: s.peers, synced_height: s.tip_height, verified_height: s.verified_height, progress: s.progress, strategy: ScanStrategy::BlockScan, warnings: s.warnings, swaps_paused: s.swaps_paused }
+        BackendStatus { peers: s.peers, synced_height: s.tip_height, verified_height: s.verified_height, progress: s.progress, strategy: if self.handle.using_filters() { ScanStrategy::CompactFilters } else { ScanStrategy::BlockScan }, warnings: s.warnings, swaps_paused: s.swaps_paused }
     }
 }
