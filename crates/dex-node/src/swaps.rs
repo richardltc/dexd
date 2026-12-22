@@ -508,10 +508,20 @@ impl Node {
 
     async fn tick_swaps(self: &Arc<Self>) {
         let list: Vec<Arc<Mutex<Swap>>> = self.swaps.active.lock().await.values().cloned().collect();
+        // side by side: sending a transaction can wait many seconds for a peer, and one swap must not hold up another's
+        // claim or refund. Funding and new addresses take turns inside the wallet.
+        let mut round = tokio::task::JoinSet::new();
         for s in list {
-            let mut s = s.lock().await;
-            if let Err(e) = s.tick().await {
-                tracing::debug!("swap {}: waiting ({e})", hex::encode(s.id()));
+            round.spawn(async move {
+                let mut s = s.lock().await;
+                if let Err(e) = s.tick().await {
+                    tracing::debug!("swap {}: waiting ({e})", hex::encode(s.id()));
+                }
+            });
+        }
+        while let Some(done) = round.join_next().await {
+            if let Err(e) = done {
+                tracing::error!("a swap step stopped unexpectedly: {e}");
             }
         }
         let mut active = self.swaps.active.lock().await;

@@ -16,7 +16,7 @@ use dex_spv::ChainBackend;
 use dex_store::Store;
 use dex_types::{Amount, CoinId, DexError, ErrorCode, Network};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
@@ -218,6 +218,8 @@ pub struct Swap {
     pub rec: Record,
     /// Whether each chain had been read to its tip when it was last looked at (not saved: false after a restart).
     caught_up: [bool; 2],
+    /// Hashes of the transactions some peer took from us since dexd started (not saved).
+    sent: HashSet<[u8; 32]>,
 }
 
 fn pubkey(sk: &[u8; 32]) -> Result<Key33, DexError> {
@@ -308,7 +310,7 @@ impl Swap {
         let now = (env.clock)();
         let (state, actions) = SwapState::new_maker(proposal, terms, now);
         let rec = Record { state, swap_index: idx, network: env.network, fund_a: None, fund_b: None, watch_from: [ta.height.saturating_sub(6), tb.height.saturating_sub(6)], presigned: BTreeMap::new(), payout: BTreeMap::new() };
-        let mut swap = Swap { env, rec, caught_up: [false; 2] };
+        let mut swap = Swap { env, rec, caught_up: [false; 2], sent: HashSet::new() };
         swap.save("created")?;
         swap.run_actions(actions).await?;
         Ok(swap)
@@ -323,7 +325,7 @@ impl Swap {
         let (ta, tb) = (env.a.tip().await.map_err(chain_err)?, env.b.tip().await.map_err(chain_err)?);
         let (state, actions) = SwapState::new_taker(proposal, (env.clock)());
         let rec = Record { state, swap_index: idx, network: env.network, fund_a: None, fund_b: None, watch_from: [ta.height.saturating_sub(6), tb.height.saturating_sub(6)], presigned: BTreeMap::new(), payout: BTreeMap::new() };
-        let mut swap = Swap { env, rec, caught_up: [false; 2] };
+        let mut swap = Swap { env, rec, caught_up: [false; 2], sent: HashSet::new() };
         swap.save("created")?;
         swap.run_actions(actions).await?;
         Ok(swap)
@@ -334,7 +336,7 @@ impl Swap {
         let mut out = Vec::new();
         for (_, bytes) in env.store.list_swaps()? {
             match decode_record(&bytes) {
-                Ok(rec) if !rec.state.phase.is_final() => out.push(Swap { env: env.clone(), rec, caught_up: [false; 2] }),
+                Ok(rec) if !rec.state.phase.is_final() => out.push(Swap { env: env.clone(), rec, caught_up: [false; 2], sent: HashSet::new() }),
                 Ok(_) => {}
                 // a record we cannot read must never be silently dropped: say so loudly
                 Err(e) => tracing::error!("a saved swap could not be read: {e}"),
@@ -346,7 +348,7 @@ impl Swap {
     pub fn load(env: &Arc<Env>, id: &[u8; 32]) -> Result<Option<Swap>, DexError> {
         match env.store.load_swap(id)? {
             None => Ok(None),
-            Some(b) => Ok(Some(Swap { env: env.clone(), rec: decode_record(&b)?, caught_up: [false; 2] })),
+            Some(b) => Ok(Some(Swap { env: env.clone(), rec: decode_record(&b)?, caught_up: [false; 2], sent: HashSet::new() })),
         }
     }
 
@@ -632,11 +634,20 @@ impl Swap {
             Ok(tx) => self.backend(side).broadcast(&tx).await.map(|_| ()).map_err(|e| e.to_string()),
             Err(e) => Err(format!("saved transaction is unreadable: {e}")),
         };
+        let id = sha256::Hash::hash(raw).to_byte_array();
         if let Err(e) = sent {
+            // Peers do not ask for a transaction they already have, so sending one again often goes unanswered. That is
+            // not a failure: the next send is due at the usual time.
+            if self.sent.contains(&id) {
+                tracing::debug!("swap {}: no peer asked for the transaction again: {e}", hex_short(&self.id()));
+                return Ok(());
+            }
             tracing::warn!("broadcast failed, will retry: {e}");
             // retry on the next tick instead of waiting out the rebroadcast timer
             self.rec.state.last_action_at = None;
             self.save("broadcast_failed")?;
+        } else {
+            self.sent.insert(id);
         }
         Ok(())
     }

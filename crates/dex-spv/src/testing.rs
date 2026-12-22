@@ -28,6 +28,8 @@ struct State {
     drop_broadcasts: bool,
     watched: Vec<ScriptBuf>,
     behind: bool,
+    ignore_known: bool,
+    sends: u32,
     nonce: u64,
     peers: usize,
     paused: bool,
@@ -55,7 +57,7 @@ impl MockBackend {
         // regtest params exist for every coin that has chain support; the mock never relies on network-specific values
         let params = dex_chain::params(coin, Network::Regtest).expect("regtest params exist");
         let genesis = MockBlock { hash: make_hash(0, 0), time: start_time, txs: vec![] };
-        let state = State { blocks: vec![genesis], mempool: vec![], delayed: vec![], delay_broadcasts: false, drop_broadcasts: false, watched: vec![], behind: false, nonce: 1, peers: 8, paused: false };
+        let state = State { blocks: vec![genesis], mempool: vec![], delayed: vec![], delay_broadcasts: false, drop_broadcasts: false, watched: vec![], behind: false, ignore_known: false, sends: 0, nonce: 1, peers: 8, paused: false };
         MockBackend { params, state: Arc::new(Mutex::new(state)), events: broadcast::channel(256).0 }
     }
 
@@ -153,6 +155,16 @@ impl MockBackend {
     /// As a light client still reading blocks after a restart: it sees no payments yet and says it is not caught up.
     pub fn set_behind(&self, on: bool) {
         self.st().behind = on;
+    }
+
+    /// As real nodes do: nobody asks for a transaction they already have, so sending it again reports failure.
+    pub fn ignore_known(&self, on: bool) {
+        self.st().ignore_known = on;
+    }
+
+    /// How many times `broadcast` has been called.
+    pub fn sends(&self) -> u32 {
+        self.st().sends
     }
 
     pub fn set_paused(&self, on: bool) {
@@ -279,6 +291,7 @@ impl ChainBackend for MockBackend {
     async fn broadcast(&self, tx: &Tx) -> Result<Txid, SpvError> {
         let id = tx.txid(self.params);
         let mut s = self.st();
+        s.sends += 1;
         if s.peers == 0 {
             return Err(SpvError::NoPeers(self.params.coin.ticker()));
         }
@@ -286,6 +299,9 @@ impl ChainBackend for MockBackend {
             return Ok(id);
         }
         let known = s.mempool.iter().chain(s.delayed.iter()).any(|t| t.txid(self.params) == id);
+        if known && s.ignore_known {
+            return Err(SpvError::Timeout("any peer asking for the transaction"));
+        }
         if !known {
             if s.delay_broadcasts {
                 s.delayed.push(tx.clone());

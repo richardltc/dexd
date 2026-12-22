@@ -619,6 +619,36 @@ async fn a_maker_unlocked_too_late_does_not_lock_its_coins() {
     assert!(w.a.mempool().is_empty(), "nothing was sent");
 }
 
+/// Sending a transaction again goes unanswered when peers already hold it. That is not a failure to retry every few
+/// seconds: the next send is due at the usual time.
+#[tokio::test]
+async fn an_unanswered_resend_waits_for_the_usual_time() {
+    let w = world("resend");
+    let n = (w.a.params().min_confirmations, w.b.params().min_confirmations);
+    let mut taker = Swap::propose(w.taker.clone(), new_swap_id().unwrap(), [5; 32], CoinId::Ltc, CoinId::Rdd, AMOUNT_A, AMOUNT_B).await.unwrap();
+    let SwapMessage::Propose(p) = drain(&w.maker_inbox)[0].clone() else { panic!("expected a proposal") };
+    let mut maker = Swap::accept(w.maker.clone(), p, n.0, n.1).await.unwrap();
+    // held back, so the funding is not seen yet, as on a real chain before it is mined
+    w.a.delay_broadcasts(true);
+    w.a.ignore_known(true);
+    for m in drain(&w.taker_inbox) {
+        taker.on_message(m).await.unwrap();
+    }
+    for m in drain(&w.maker_inbox) {
+        maker.on_message(m).await.unwrap();
+    }
+    assert_eq!(w.a.sends(), 1, "the funding went out");
+    // unmined, ten minutes later: sent once more, unanswered
+    w.clock.fetch_add(601, Ordering::SeqCst);
+    maker.tick().await.unwrap();
+    assert_eq!(w.a.sends(), 2);
+    for _ in 0..5 {
+        w.clock.fetch_add(5, Ordering::SeqCst);
+        maker.tick().await.unwrap();
+    }
+    assert_eq!(w.a.sends(), 2, "not again every few seconds");
+}
+
 fn hex_to_bytes(s: &str) -> Vec<u8> {
     (0..s.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap()).collect()
 }

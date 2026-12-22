@@ -737,5 +737,6 @@ Follows `docs/pairing-proposal.md` and the choices of the same day. What exists 
 - **"Our funding never appeared" is concluded only after the blocks have been read.** After days off it could be concluded before the light client had caught up.
 - **A maker does not lock coins once the taker could no longer answer** (wallet locked or dexd off for hours); the swap is cancelled instead.
 - **A proposal is matched only while our order is not being replaced.** A part-filled order is taken down before its successor is signed; a take arriving in between matched nothing and stayed waiting, so of several quick takes one could be left hanging.
+- **Swaps are stepped side by side.** Sending a transaction can wait many seconds for a peer to ask for it, and one swap after another meant one could hold up the rest. Real nodes do not ask for a transaction they already have, so an unanswered re-send of one that was accepted no longer retries every few seconds.
 - **Accepting or taking waits for a wallet that is busy**, instead of failing. A proposal that was not accepted stayed waiting until accepted by hand.
 
