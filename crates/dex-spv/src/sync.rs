@@ -147,6 +147,11 @@ impl SyncHandle {
         lock(&self.shared.scan).watch_contract(scripts, from_height);
     }
 
+    /// The swaps these contracts belong to have ended (see `ScanState::release_contract`).
+    pub fn release_contract(&self, scripts: &[ScriptBuf]) {
+        lock(&self.shared.scan).release_contract(scripts);
+    }
+
     /// Has the scan read every block up to the verified tip? (Live, not the cached status: right after a rescan starts it is false.)
     /// Were the last blocks chosen by compact filters (otherwise every block is read)?
     pub fn using_filters(&self) -> bool {

@@ -215,6 +215,7 @@ async fn happy_path_completes_and_the_coins_arrive() {
     let (maker, taker) = run(&w, false, 2000, u32::MAX).await;
     assert_eq!(maker.rec.state.phase, Phase::Completed, "{:?}", maker.rec.state.reason);
     assert_eq!(taker.rec.state.phase, Phase::Completed, "{:?}", taker.rec.state.reason);
+    assert_eq!((w.a.held(), w.b.held()), (0, 0), "a finished swap lets go of its contracts");
     // the maker's claim of B pays the maker's address, the taker's claim of A pays the taker's
     let paid_to = |be: &MockBackend, who: u8| {
         let be = be.clone();

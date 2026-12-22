@@ -46,8 +46,9 @@ pub struct ScanState {
     /// The watched scripts that are the wallet's own. The others are swap contracts: followed, but their coins are not
     /// the wallet's to count or spend.
     own: HashSet<ScriptBuf>,
-    /// The lowest block that could hold a swap contract: from here up every block is read whole.
-    contract_floor: Option<u32>,
+    /// The contracts of swaps still open, with the lowest block each could have been paid in. From the lowest of these
+    /// up every block is read whole.
+    contracts: HashMap<ScriptBuf, u32>,
     /// Counts scripts added, so that a choice of blocks made for the old set is not used for the new one.
     scripts_version: u64,
     /// Blocks below this height are never scanned (the wallet cannot own anything older).
@@ -130,7 +131,10 @@ impl ScanState {
         self.watched.extend(scripts.iter().cloned());
         self.generation += 1;
         self.scripts_version += u64::from(self.watched.len() > before);
-        self.contract_floor = Some(self.contract_floor.map_or(from_height, |f| f.min(from_height)));
+        for script in scripts {
+            let from = self.contracts.entry(script.clone()).or_insert(from_height);
+            *from = (*from).min(from_height);
+        }
         if before == 0 || from_height < self.from_height {
             self.from_height = from_height;
         }
@@ -161,8 +165,17 @@ impl ScanState {
         self.paid.clear();
     }
 
+    /// The swaps these contracts belong to have ended: blocks no longer have to be read whole for them. They stay
+    /// watched, so a late payment to one is still seen.
+    pub fn release_contract(&mut self, scripts: &[ScriptBuf]) {
+        for script in scripts {
+            self.contracts.remove(script);
+        }
+    }
+
+    /// The lowest block that could hold an open swap's contract.
     pub fn contract_floor(&self) -> Option<u32> {
-        self.contract_floor
+        self.contracts.values().min().copied()
     }
 
     pub fn scripts_version(&self) -> u64 {
@@ -666,6 +679,11 @@ mod tests {
         assert_eq!(s.contract_floor(), Some(300), "the oldest contract decides");
         s.reset();
         assert_eq!(s.contract_floor(), Some(300), "a rescan does not forget the contracts");
+        s.release_contract(&[ScriptBuf::from_bytes(vec![0x52])]);
+        assert_eq!(s.contract_floor(), Some(500), "the other swap is still open");
+        s.release_contract(&[other()]);
+        assert_eq!(s.contract_floor(), None);
+        assert!(s.is_watched(&other()), "an ended swap's contract is still followed");
     }
 
     #[test]

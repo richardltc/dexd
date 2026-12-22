@@ -604,7 +604,21 @@ impl Swap {
                 queue.push_back(follow_up);
             }
         }
+        self.release_contracts().await;
         Ok(())
+    }
+
+    /// Once a swap has ended well, the light clients need not read whole blocks for its contracts any more. Not after a
+    /// failure: someone may still have to look at what happens to those coins.
+    async fn release_contracts(&self) {
+        if !matches!(self.rec.state.phase, Phase::Completed | Phase::Refunded | Phase::Aborted) {
+            return;
+        }
+        for side in [Side::A, Side::B] {
+            if let (Some(h), Ok(p)) = (self.htlc(side), params(self.coin(side), self.rec.network)) {
+                self.backend(side).release(&[script_pubkey(p, &h)]).await;
+            }
+        }
     }
 
     /// Performs actions; returns the events they produce (the results of builds).

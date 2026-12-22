@@ -78,6 +78,14 @@ async fn run(coin: CoinId, env: &str, port: u16, blocks: u32) {
     assert!(!h.using_filters(), "{coin}: blocks that could hold a contract are read whole");
     assert_eq!(h.outputs().len(), 16, "{coin}: the contract was found");
     assert_eq!(h.wallet_utxos().len(), 15, "{coin}: and is not counted as the wallet's");
+
+    // the swap has ended: filters are used again, and the contract is still followed
+    h.release_contract(&[script(&contract)]);
+    pay(&mine);
+    pay(&contract);
+    caught_up(&h, height()).await;
+    assert!(h.using_filters(), "{coin}: filters again once no swap is open");
+    assert_eq!(h.outputs().len(), 18, "{coin}: a late payment to the contract is still seen");
 }
 
 #[tokio::test]

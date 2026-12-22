@@ -72,6 +72,8 @@ pub trait ChainBackend: Send + Sync {
     /// Start watching scripts (wallet addresses, HTLC scripts). Idempotent; survives restarts.
     async fn watch(&self, scripts: &[ScriptBuf], from_height: u32) -> Result<(), SpvError>;
     /// Unspent outputs paying any watched script, with confirmation counts.
+    /// The swap these contract scripts (given to `watch`) belong to has ended.
+    async fn release(&self, _scripts: &[ScriptBuf]) {}
     async fn utxos(&self, scripts: &[ScriptBuf]) -> Result<Vec<ChainUtxo>, SpvError>;
     /// Every output in a block that pays one of these watched scripts, **spent or not**. A swap needs the spent ones:
     /// its contract may have been funded and claimed while nobody was looking.
@@ -124,6 +126,10 @@ impl ChainBackend for SpvBackend {
         // finds its own funding and the counterparty's claim.
         self.handle.watch_contract(scripts, from_height);
         Ok(())
+    }
+
+    async fn release(&self, scripts: &[ScriptBuf]) {
+        self.handle.release_contract(scripts);
     }
 
     async fn utxos(&self, scripts: &[ScriptBuf]) -> Result<Vec<ChainUtxo>, SpvError> {

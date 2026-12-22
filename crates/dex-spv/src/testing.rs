@@ -27,6 +27,7 @@ struct State {
     delay_broadcasts: bool,
     drop_broadcasts: bool,
     watched: Vec<ScriptBuf>,
+    held: Vec<ScriptBuf>,
     behind: bool,
     ignore_known: bool,
     sends: u32,
@@ -57,7 +58,7 @@ impl MockBackend {
         // regtest params exist for every coin that has chain support; the mock never relies on network-specific values
         let params = dex_chain::params(coin, Network::Regtest).expect("regtest params exist");
         let genesis = MockBlock { hash: make_hash(0, 0), time: start_time, txs: vec![] };
-        let state = State { blocks: vec![genesis], mempool: vec![], delayed: vec![], delay_broadcasts: false, drop_broadcasts: false, watched: vec![], behind: false, ignore_known: false, sends: 0, nonce: 1, peers: 8, paused: false };
+        let state = State { blocks: vec![genesis], mempool: vec![], delayed: vec![], delay_broadcasts: false, drop_broadcasts: false, watched: vec![], held: vec![], behind: false, ignore_known: false, sends: 0, nonce: 1, peers: 8, paused: false };
         MockBackend { params, state: Arc::new(Mutex::new(state)), events: broadcast::channel(256).0 }
     }
 
@@ -162,6 +163,11 @@ impl MockBackend {
         self.st().ignore_known = on;
     }
 
+    /// The contracts watched for swaps that have not ended.
+    pub fn held(&self) -> usize {
+        self.st().held.len()
+    }
+
     /// How many times `broadcast` has been called.
     pub fn sends(&self) -> u32 {
         self.st().sends
@@ -205,11 +211,18 @@ impl ChainBackend for MockBackend {
     async fn watch(&self, scripts: &[ScriptBuf], _from_height: u32) -> Result<(), SpvError> {
         let mut s = self.st();
         for sc in scripts {
+            if !s.held.contains(sc) {
+                s.held.push(sc.clone());
+            }
             if !s.watched.contains(sc) {
                 s.watched.push(sc.clone());
             }
         }
         Ok(())
+    }
+
+    async fn release(&self, scripts: &[ScriptBuf]) {
+        self.st().held.retain(|s| !scripts.contains(s));
     }
 
     async fn utxos(&self, scripts: &[ScriptBuf]) -> Result<Vec<ChainUtxo>, SpvError> {
