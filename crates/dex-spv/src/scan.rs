@@ -43,6 +43,9 @@ pub struct TxRecord {
 #[derive(Default)]
 pub struct ScanState {
     watched: HashSet<ScriptBuf>,
+    /// The watched scripts that are the wallet's own. The others are swap contracts: followed, but their coins are not
+    /// the wallet's to count or spend.
+    own: HashSet<ScriptBuf>,
     /// Blocks below this height are never scanned (the wallet cannot own anything older).
     pub from_height: u32,
     pub utxos: HashMap<OutPoint, Utxo>,
@@ -96,6 +99,7 @@ impl ScanState {
     pub fn watch(&mut self, scripts: &[ScriptBuf], from_height: u32, rescan: bool) -> bool {
         let before = self.watched.len();
         self.watched.extend(scripts.iter().cloned());
+        self.own.extend(scripts.iter().cloned());
         self.generation += 1;
         let grew = self.watched.len() > before;
         let lowered = from_height < self.from_height || before == 0;
@@ -173,25 +177,33 @@ impl ScanState {
         for tx in &block.txs {
             let txid = tx.txid(params);
             let coinbase = is_coinbase(tx) || is_coinstake(tx);
-            let (mut sent, mut received) = (0u64, 0u64);
+            let (mut sent, mut received, mut followed) = (0u64, 0u64, false);
             for input in &tx.inputs {
                 if let Some(u) = self.utxos.get_mut(&input.prev)
                     && u.spent.is_none()
                 {
                     u.spent = Some(height);
-                    sent += u.value.0;
+                    if self.own.contains(&u.script) {
+                        sent += u.value.0;
+                    }
+                    followed = true;
                     self.spends.insert(input.prev, (tx.clone(), height));
                 }
             }
             for (vout, out) in tx.outputs.iter().enumerate() {
                 if self.watched.contains(&out.script_pubkey) {
-                    received += out.value.0;
+                    if self.own.contains(&out.script_pubkey) {
+                        received += out.value.0;
+                    }
+                    followed = true;
                     self.paid.insert(out.script_pubkey.clone());
                     self.utxos.insert(OutPoint { txid, vout: vout as u32 }, Utxo { value: out.value, script: out.script_pubkey.clone(), height, coinbase, spent: None });
                 }
             }
             if sent > 0 || received > 0 {
                 self.history.push(TxRecord { txid, height, received, sent });
+            }
+            if followed {
                 touched.push(txid);
             }
         }
@@ -250,6 +262,16 @@ impl ScanState {
     /// Every output paying a watched script that a block held, spent or not.
     pub fn outputs(&self) -> impl Iterator<Item = (&OutPoint, &Utxo)> {
         self.utxos.iter()
+    }
+
+    /// Is this one of the wallet's own scripts (not a swap contract)?
+    pub fn is_own(&self, script: &ScriptBuf) -> bool {
+        self.own.contains(script)
+    }
+
+    /// The wallet's own unspent outputs: what it can count and spend.
+    pub fn own_unspent(&self) -> impl Iterator<Item = (&OutPoint, &Utxo)> {
+        self.unspent().filter(|(_, u)| self.own.contains(&u.script))
     }
 
     /// Unspent outputs with their heights.
@@ -609,6 +631,29 @@ mod tests {
         let next = s.next_height(0);
         s.watch_contract(&[p2pkh_script(&[8; 20])], 50);
         assert_eq!(s.next_height(0), next);
+    }
+
+    #[test]
+    fn coins_in_a_swap_contract_are_not_the_wallets_own() {
+        let p = params();
+        let mut s = ScanState::default();
+        s.watch(&[mine()], 0, true);
+        let contract = p2pkh_script(&[7; 20]);
+        s.watch_contract(std::slice::from_ref(&contract), 1);
+        // someone else's contract is funded: followed, but not money received
+        let theirs = pay(&contract, 900, Some(OutPoint { txid: Txid([5; 32]), vout: 0 }), 0);
+        let got = s.apply_block(1, [1; 32], &block(vec![theirs.clone()]), p);
+        assert_eq!(got.len(), 1, "the contract is still noticed");
+        assert_eq!((s.unspent().count(), s.own_unspent().count(), s.history().len()), (1, 0, 0));
+        // claiming it pays the wallet: that is money received, and nothing of the wallet's was sent
+        let claim = pay(&mine(), 800, Some(OutPoint { txid: theirs.txid(p), vout: 0 }), 0);
+        s.apply_block(2, [2; 32], &block(vec![claim.clone()]), p);
+        assert_eq!((s.history()[0].received, s.history()[0].sent), (800, 0));
+        // funding a contract of our own sends the coin away
+        let fund = pay(&contract, 700, Some(OutPoint { txid: claim.txid(p), vout: 0 }), 0);
+        s.apply_block(3, [3; 32], &block(vec![fund]), p);
+        assert_eq!((s.history()[1].received, s.history()[1].sent), (0, 800));
+        assert_eq!(s.own_unspent().count(), 0);
     }
 
     #[test]

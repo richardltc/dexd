@@ -391,7 +391,7 @@ impl SwapWallet for NodeWallet {
     }
 
     fn owns(&self, coin: CoinId, script: &ScriptBuf) -> bool {
-        self.0.handle(coin).is_ok_and(|h| h.is_watched(script))
+        self.0.handle(coin).is_ok_and(|h| h.is_own(script))
     }
 
     fn fee_per_kb(&self, coin: CoinId) -> Amount {

@@ -882,12 +882,12 @@ impl Node {
                 let maturity = h.params.coinbase_maturity;
                 let pending = self.pending_txs(c);
                 let reserved: std::collections::HashSet<dex_chain::OutPoint> = pending.iter().flatten().flat_map(|t| t.inputs.iter().map(|i| i.prev)).collect();
-                let utxos: Vec<_> = h.utxos().into_iter().filter(|u| !reserved.contains(&u.outpoint)).collect();
+                let utxos: Vec<_> = h.wallet_utxos().into_iter().filter(|u| !reserved.contains(&u.outpoint)).collect();
                 let mature = |u: &dex_spv::ChainUtxo| u.confirmations >= if u.coinbase { maturity } else { 1 };
                 let confirmed: u64 = utxos.iter().filter(|u| mature(u)).map(|u| u.value.0).sum();
                 let immature: u64 = utxos.iter().filter(|u| !mature(u)).map(|u| u.value.0).sum();
                 // change coming back from our own pending payments
-                let unconfirmed: u64 = pending.iter().flatten().flat_map(|t| t.outputs.iter()).filter(|o| h.is_watched(&o.script_pubkey)).map(|o| o.value.0).sum();
+                let unconfirmed: u64 = pending.iter().flatten().flat_map(|t| t.outputs.iter()).filter(|o| h.is_own(&o.script_pubkey)).map(|o| o.value.0).sum();
                 let floor = h.scan_floor();
                 let scanning = st.scanned_height.is_none_or(|s| s < st.verified_height);
                 // a restored wallet is complete once it is read from a date it was asked to cover (or from the first block)
@@ -1092,7 +1092,7 @@ impl Node {
         // coins that are mature and not promised to a pending payment
         let reserved = self.reserved_outpoints(coin)?;
         let utxos: Vec<WalletUtxo> = h
-            .utxos()
+            .wallet_utxos()
             .into_iter()
             .filter(|u| !reserved.contains(&u.outpoint) && u.confirmations >= if u.coinbase { p.coinbase_maturity } else { 1 })
             .map(|u| WalletUtxo { outpoint: u.outpoint, value: u.value, script_pubkey: u.script_pubkey })
@@ -1162,7 +1162,7 @@ impl Node {
             // an unreadable list is reported by the balance; the confirmed history is still shown
             for t in self.pending_txs(coin).unwrap_or_default().iter().rev() {
                 let sent: u64 = t.inputs.iter().filter_map(|i| h.value_of(&i.prev)).sum();
-                let received: u64 = t.outputs.iter().filter(|o| h.is_watched(&o.script_pubkey)).map(|o| o.value.0).sum();
+                let received: u64 = t.outputs.iter().filter(|o| h.is_own(&o.script_pubkey)).map(|o| o.value.0).sum();
                 out.push(WalletTx { txid: t.txid(h.params).to_string(), status: "pending".into(), height: None, confirmations: 0, direction: dir(received, sent).into(), net: signed(received, sent), received: Amount(received).format(d), sent: Amount(sent).format(d) });
             }
         }

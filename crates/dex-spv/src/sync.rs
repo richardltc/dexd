@@ -207,6 +207,20 @@ impl SyncHandle {
             .collect()
     }
 
+    /// The unspent outputs that are the wallet's own, without those in swap contracts.
+    pub fn wallet_utxos(&self) -> Vec<ChainUtxo> {
+        let tip = self.verified_tip().0;
+        lock(&self.shared.scan)
+            .own_unspent()
+            .map(|(op, u)| ChainUtxo { outpoint: *op, value: u.value, script_pubkey: u.script.clone(), height: Some(u.height), confirmations: tip.saturating_sub(u.height) + 1, coinbase: u.coinbase })
+            .collect()
+    }
+
+    /// Is this one of the wallet's own scripts (not a swap contract)?
+    pub fn is_own(&self, script: &ScriptBuf) -> bool {
+        lock(&self.shared.scan).is_own(script)
+    }
+
     /// Like `utxos`, but with the spent outputs too.
     pub fn outputs(&self) -> Vec<ChainUtxo> {
         let tip = self.verified_tip().0;

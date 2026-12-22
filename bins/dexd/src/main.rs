@@ -165,6 +165,8 @@ fn run(args: Args) -> Result<bool, String> {
 
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
     let restart_wanted = runtime.block_on(async move {
+        // before any command is taken: a wallet unlocked with no chains running yet would never be watched
+        node.start_chains(&coins, &connect);
         let token = new_token()?;
         let devices = dex_rpc::devices::Devices::open(node.store().clone());
         let (handle, bound) = dex_rpc::serve_with(node.clone(), listen, Some(token.clone()), devices.clone()).await.map_err(|e| format!("cannot listen on {listen}: {e}"))?;
@@ -183,7 +185,6 @@ fn run(args: Args) -> Result<bool, String> {
         let cookie = datadir.join(COOKIE_FILE);
         write_cookie(&cookie, &token)?;
         tracing::info!(version = dex_types::VERSION, network = %network, datadir = %datadir.display(), rpc = %bound, "dexd started");
-        node.start_chains(&coins, &connect);
         node.start_rebroadcast();
         node.configure_prices(coins.iter().map(|c| c.to_string()).collect(), cfg_prices.enabled);
         node.configure_updates(cfg_update.check);
