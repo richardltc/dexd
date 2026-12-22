@@ -159,6 +159,9 @@ pub struct BookView {
     /// How many live offers sell and buy the first coin, yours included. Not limited by `depth`.
     pub ask_count: usize,
     pub bid_count: usize,
+    /// How many of those are your own.
+    pub yours_ask_count: usize,
+    pub yours_bid_count: usize,
     /// What other people (never you) offer in all their live offers on this pair, in smallest units, not limited by
     /// `depth`: the first coin on selling offers (what you could buy), and the second coin on buying offers (what you
     /// could receive for selling the first coin, rounded down as a swap would be).
@@ -814,6 +817,8 @@ impl Node {
             .filter_map(|o| price_of(o)?.quote_for_base(Amount(o.body.base_amount), Rounding::Down))
             .fold(0u64, |t, a| t.saturating_add(a.0));
         let mine = |o: &&&SignedOrder| !theirs(&&**o);
+        let yours_ask_count = alive.iter().filter(mine).filter(|o| o.body.side == Side::Sell).count();
+        let yours_bid_count = alive.iter().filter(mine).filter(|o| o.body.side == Side::Buy).count();
         let yours_base_units = alive.iter().filter(mine).filter(|o| o.body.side == Side::Sell).fold(0u64, |t, o| t.saturating_add(o.body.base_amount));
         let yours_quote_units = alive
             .iter()
@@ -827,7 +832,7 @@ impl Node {
             Some(offerable_units(spendable, self.committed(c), lock_fee))
         };
         let (offerable_base_units, offerable_quote_units) = parse_pair(&pair).map_or((None, None), |(b, q)| (offerable(b), offerable(q)));
-        Ok(BookView { pair, asks, bids, suggested_price, suggested_basis, suggested_source, least_base_units, least_quote_units, ask_count, bid_count, offered_base_units, offered_quote_units, yours_base_units, yours_quote_units, offerable_base_units, offerable_quote_units })
+        Ok(BookView { pair, asks, bids, suggested_price, suggested_basis, suggested_source, least_base_units, least_quote_units, ask_count, bid_count, yours_ask_count, yours_bid_count, offered_base_units, offered_quote_units, yours_base_units, yours_quote_units, offerable_base_units, offerable_quote_units })
     }
 
     pub fn orders_list(&self) -> Vec<OrderInfo> {
@@ -1264,6 +1269,7 @@ mod tests {
         lock(&node.orders.book).insert(order(&node, 700_000_000, 100, 3600), now).unwrap();
         let v = node.book_get("LTC-RDD".into(), None).unwrap();
         assert_eq!((v.asks.len(), v.ask_count, v.bid_count), (20, 26, 1), "the counts are not cut at the listed rows, and include yours");
+        assert_eq!((v.yours_ask_count, v.yours_bid_count), (1, 0), "your one selling offer is counted as yours");
         assert_eq!(v.offered_base_units, 2_500_000_000, "25 LTC from the other person, not your 7");
         assert_eq!(v.offered_quote_units, 1_000_000_000, "10 RDD for selling 2 LTC");
         assert_eq!((v.yours_base_units, v.yours_quote_units), (700_000_000, 0), "your 7 LTC is counted on its own, so the two add up to everything on offer");

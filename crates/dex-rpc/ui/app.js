@@ -1457,6 +1457,16 @@ function offerRow(o, onCancel) {
 
 // ---------------------------------------------------------------- markets (one page to look, buy, sell and offer)
 
+// Hidden since 2026-12-22: Swap replaces it. To bring it back set this to true and remove `hidden` from its link in
+// index.html.
+const SHOW_MARKETS = false;
+// what the Swap page should start with, set by a link or button that leads there
+let swapStart = null;
+/** A link to where offers are made and taken. `mode` is what the Swap page opens on. */
+function tradeLink(label, cls, mode = "now") {
+  return h("a", { class: cls, href: SHOW_MARKETS ? "#/markets" : "#/swap", onclick: () => { swapStart = SHOW_MARKETS ? null : { mode }; } }, label);
+}
+
 /** How many offers a book has on both sides, yours too: the full count from dexd, not just the rows it lists. */
 const countOf = (v) => (v.ask_count ?? v.asks.length) + (v.bid_count ?? v.bids.length);
 
@@ -2074,6 +2084,13 @@ async function viewHome() {
   /** Opens Markets on this coin. "give" opens the offer form on the side that gives it. */
   function openMarkets(c, give) {
     const pair = busiestPair(c);
+    if (!SHOW_MARKETS) {
+      // Sell c sends c; Buy c receives it
+      const other = pair?.split("-").find((x) => x !== c);
+      swapStart = give ? { from: c, to: other } : { from: other, to: c };
+      location.hash = "#/swap";
+      return;
+    }
     if (!pair) { location.hash = "#/markets"; return; }
     try {
       localStorage.setItem(MARKET_KEY, JSON.stringify({ coin: c, pair }));
@@ -2132,7 +2149,7 @@ async function viewHome() {
   function drawSwaps() {
     const running = swaps.filter((x) => !x.finished);
     if (!running.length) {
-      swapBox.replaceChildren(h("h2", {}, "Swaps"), h("p", { class: "muted" }, "No swap is running. One starts when you take an offer on Markets, or when someone takes one of yours."), h("a", { class: "button secondary small", href: "#/markets" }, "Go to Markets"));
+      swapBox.replaceChildren(h("h2", {}, "Swaps"), h("p", { class: "muted" }, `No swap is running. One starts when you ${SHOW_MARKETS ? "take an offer on Markets" : "swap"}, or when someone takes an offer of yours.`), tradeLink(SHOW_MARKETS ? "Go to Markets" : "Go to Swap", "button secondary small"));
       return;
     }
     swapBox.replaceChildren(h("h2", {}, running.length === 1 ? "Swap in progress" : "Swaps in progress"), h("p", { class: "muted" }, "Open one to follow it step by step."), running.map(swapCard));
@@ -2158,7 +2175,7 @@ async function viewHome() {
   function drawOffers() {
     const live = mineList.filter((o) => o.live).length;
     if (!mineList.length) {
-      offersBox.replaceChildren(h("h2", {}, "Your offers"), h("p", { class: "muted" }, "You have no offers right now. An offer lets other people swap with you while dexd runs. Your coins stay in your wallet until someone takes it."), h("a", { class: "button secondary small", href: "#/markets" }, "Make an offer"));
+      offersBox.replaceChildren(h("h2", {}, "Your offers"), h("p", { class: "muted" }, "You have no offers right now. An offer lets other people swap with you while dexd runs. Your coins stay in your wallet until someone takes it."), tradeLink("Make an offer", "button secondary small", "offer"));
       return;
     }
     offersBox.replaceChildren(
@@ -2174,7 +2191,7 @@ async function viewHome() {
             h("small", { class: "muted" }, `at ${groupText(plainPrice(o.price))} ${quote} each`)),
           paused ? h("span", { class: "tag warn" }, "Paused") : h("span", { class: "num" }, total === null ? "" : `${groupText(total)} ${quote}`)));
       })),
-      h("p", { class: "hm-more" }, h("a", { href: "#/offers" }, mineList.length > 4 ? `All ${mineList.length} offers` : "My Offers"), " · ", h("a", { href: "#/markets" }, "Make an offer")));
+      h("p", { class: "hm-more" }, h("a", { href: "#/offers" }, mineList.length > 4 ? `All ${mineList.length} offers` : "My Offers"), " · ", tradeLink("Make an offer", null, "offer")));
   }
   /** The connected dexds count together with a small donut of which versions they run (the legend carries the numbers, so colours are never the only clue). */
   function peersSection() {
@@ -2348,7 +2365,7 @@ async function viewMyOffers() {
       paused === 1 ? "One of your offers is paused: other people cannot see it right now." : `${paused} of your offers are paused: other people cannot see them right now.`,
       h("span", { class: "fix" }, pausedWhy(pausedList, list, balances))));
     if (!list.length) {
-      mine.replaceChildren(h("div", { class: "card muted" }, "You have no offers right now. ", h("a", { href: "#/markets" }, "Make one on Markets"), "."));
+      mine.replaceChildren(h("div", { class: "card muted" }, "You have no offers right now. ", tradeLink(SHOW_MARKETS ? "Make one on Markets" : "Make one on Swap", null, "offer"), "."));
       return;
     }
     mine.replaceChildren(h("div", { class: "card" }, h("table", { class: "offers", "aria-label": "Your offers" },
@@ -2367,7 +2384,7 @@ async function viewMyOffers() {
     const [list, balances] = await Promise.all([rpc("orders.list"), rpc("wallet.balance").catch(() => null)]);
     showMine(list, balances);
   }
-  page("My Offers", h("h1", {}, "My Offers"), h("p", { class: "lead" }, "What you have offered to other people. To make a new offer or take someone else's, go to ", h("a", { href: "#/markets" }, "Markets"), "."), backupBanner(), err, pausedNote, swapsBox, mine);
+  page("My Offers", h("h1", {}, "My Offers"), h("p", { class: "lead" }, "What you have offered to other people. To make a new offer or take someone else's, go to ", tradeLink(SHOW_MARKETS ? "Markets" : "Swap", null), "."), backupBanner(), err, pausedNote, swapsBox, mine);
   await Promise.all([drawMine().catch((e) => mine.replaceChildren(errorBox(e))), drawSwaps().catch(() => {})]);
   every(15000, () => { drawMine().catch(() => {}); drawSwaps().catch(() => {}); });
   const redrawSwaps = serial(drawSwaps);
@@ -2435,6 +2452,19 @@ async function viewQuickSwap() {
   let balances = [];
   let book = null;
   let quote = null;
+  // arriving from a Buy, Sell or "Make an offer" link
+  if (swapStart) {
+    const { from, to, mode: want } = swapStart;
+    swapStart = null;
+    if (want) mode = want;
+    if (coins.includes(from)) fromCoin = from;
+    if (coins.includes(to)) toCoin = to;
+    if (fromCoin === toCoin) {
+      const other = coins.find((c) => c !== fromCoin);
+      if (from) toCoin = other;
+      else fromCoin = other;
+    }
+  }
 
   const pairOf = (a, b) => [a, b].sort().join("-");
   const nowBtn = h("button", { type: "button", "aria-pressed": "true" }, "Swap now");
@@ -2452,6 +2482,63 @@ async function viewQuickSwap() {
   const cta = h("button", { type: "button", class: "qs-cta" }, "Review swap");
   const errorBoxSlot = h("div", {});
   const quoteSlot = h("div", { class: "qs-quote" });
+
+  // how much to send: 25 / 50 / 75 / 100 % of what is free, and a slider, as on Markets
+  let bookPair = null; // the pair `book` is for
+  let fromSlider = false;
+  const pctButtons = [25, 50, 75, 100].map((p) => h("button", { type: "button", class: "secondary small", onclick: () => setShare(p, false) }, `${p}%`));
+  const slider = h("input", { type: "range", min: "0", max: "100", step: "1", value: "0", "aria-label": "How much of your coins to send, in percent" });
+  const shareNote = h("div", { class: "muted shares-note", "aria-live": "polite" });
+  const shares = h("div", { class: "shares" }, h("div", { class: "pcts", role: "group", "aria-label": "Send a share of your coins" }, pctButtons), slider, shareNote);
+  /** The most of the coin being sent that is free: not promised to offers, less the fee of locking it (null: not known). */
+  function sendMax() {
+    const pair = pairOf(fromCoin, toCoin);
+    if (!book || bookPair !== pair) return null;
+    const units = pair.split("-")[0] === fromCoin ? book.offerable_base_units : book.offerable_quote_units;
+    return units === null || units === undefined ? null : BigInt(units);
+  }
+  function setShare(p, viaSlider) {
+    const max = sendMax();
+    if (max === null) return;
+    const x = (max * BigInt(p)) / 100n;
+    fromAmt.value = x > 0n ? fmtUnits(x, fromCoin) : "";
+    if (mode === "now") toAmt.value = ""; // the quote works it out
+    fromSlider = viaSlider; // while the slider is being dragged it is left where the hand put it
+    amountChanged();
+    fromSlider = false;
+  }
+  /** A changed amount makes the quote on screen out of date. */
+  function amountChanged() {
+    errorBoxSlot.replaceChildren();
+    quote = null;
+    drawQuote();
+    showShares();
+  }
+  slider.addEventListener("input", () => setShare(Number(slider.value), true));
+  fromAmt.addEventListener("input", amountChanged);
+  toAmt.addEventListener("input", amountChanged);
+  /** Brings the buttons, slider and note in line with the amount typed and what is free. */
+  function showShares() {
+    const max = sendMax();
+    const x = toScaled(fromAmt.value);
+    const step = 10n ** BigInt(8 - (DECIMALS[fromCoin] ?? 8));
+    const cost = x ? x / step : null;
+    const usable = max !== null && max > 0n;
+    for (const el of [...pctButtons, slider]) el.disabled = !usable;
+    let pct = null;
+    if (usable && cost !== null) pct = cost >= max ? 100 : Number((cost * 200n + max) / (2n * max));
+    if (!fromSlider) slider.value = String(pct ?? 0);
+    const within = cost !== null && max !== null && cost <= max; // an amount over the most is not "100%"
+    pctButtons.forEach((el, i) => el.setAttribute("aria-pressed", String(within && pct === [25, 50, 75, 100][i])));
+    if (max === null) shareNote.replaceChildren("");
+    else if (max === 0n) shareNote.replaceChildren(`No ${fromCoin} is free to send: your offers and the network fee take what the wallet holds.`);
+    else {
+      const whole = `${groupText(fmtUnits(max, fromCoin))} ${fromCoin}`;
+      if (cost === null || cost === 0n) shareNote.replaceChildren(`100% is ${whole}: all of your free ${fromCoin} except the network fee of locking it.`);
+      else if (cost > max) shareNote.replaceChildren(h("strong", {}, `${groupText(fmtUnits(cost, fromCoin))} ${fromCoin}`), ` is more than the ${whole} you can send.`);
+      else shareNote.replaceChildren(h("strong", {}, `${groupText(fmtUnits(cost, fromCoin))} ${fromCoin}`), ` is ${pct === 0 ? "less than 1%" : `${pct}%`} of the ${whole} you can send.`);
+    }
+  }
 
   function syncIcons() {
     fromIcon.replaceChildren(coinIcon(fromCoin, 24));
@@ -2483,15 +2570,17 @@ async function viewQuickSwap() {
     const [base] = pair.split("-");
     const fromIsBase = fromCoin === base;
     const availUnits = fromIsBase ? BigInt(book.offered_quote_units ?? 0) : BigInt(book.offered_base_units ?? 0);
-    const count = fromIsBase ? (book.bid_count ?? 0) : (book.ask_count ?? 0);
+    const yours = fromIsBase ? (book.yours_bid_count ?? 0) : (book.yours_ask_count ?? 0);
+    const count = (fromIsBase ? (book.bid_count ?? 0) : (book.ask_count ?? 0)) - yours; // only other people's can be taken
     if (count > 0) {
       toMeta.textContent = `Available: ${fmtUnits(availUnits, toCoin)} ${toCoin} (${count} ${count === 1 ? "offer" : "offers"})`;
     } else if (mode === "now") {
       const switchLink = h("button", { type: "button", class: "qs-link" }, "Set my rate");
       switchLink.addEventListener("click", () => { mode = "offer"; quote = null; drawQuote(); syncIcons(); drawMeta(); });
-      toMeta.replaceChildren(`No offers for ${fromCoin} → ${toCoin} right now. `, switchLink, " to put yours on the book — your coins stay in your wallet until someone takes it.");
+      if (yours) toMeta.replaceChildren(`No offers from other people for ${fromCoin} → ${toCoin} right now. The ${yours === 1 ? "one offer there is" : `${yours} offers there are`} yours: `, h("a", { href: "#/offers" }, "see My Offers"), ".");
+      else toMeta.replaceChildren(`No offers for ${fromCoin} → ${toCoin} right now. `, switchLink, " to put yours on the book — your coins stay in your wallet until someone takes it.");
     } else {
-      toMeta.textContent = `Be the first to offer ${fromCoin} → ${toCoin}. Your coins stay in your wallet until someone takes it.`;
+      toMeta.textContent = yours ? `You have ${yours === 1 ? "an offer" : `${yours} offers`} for ${fromCoin} → ${toCoin} already. Your coins stay in your wallet until someone takes it.` : `Be the first to offer ${fromCoin} → ${toCoin}. Your coins stay in your wallet until someone takes it.`;
     }
   }
 
@@ -2532,8 +2621,11 @@ async function viewQuickSwap() {
       rpc("book.get", { pair, depth: 20 }).catch(() => null),
     ]);
     balances = bs ?? [];
+    if (pair !== pairOf(fromCoin, toCoin)) return; // the coins were changed while this was being fetched
     book = bk;
+    bookPair = pair;
     drawMeta();
+    showShares();
   }
 
   fromSel.addEventListener("change", () => {
@@ -2617,7 +2709,8 @@ async function viewQuickSwap() {
       h("section", { class: "qs-card" },
         h("div", { class: "qs-card-label" }, "You send"),
         h("div", { class: "qs-row" }, h("div", { class: "qs-coin" }, fromIcon, fromSel), fromAmt),
-        fromMeta),
+        fromMeta,
+        shares),
       flipBtn,
       h("section", { class: "qs-card" },
         h("div", { class: "qs-card-label" }, "You get"),
@@ -2629,6 +2722,7 @@ async function viewQuickSwap() {
     errorBoxSlot,
     quoteSlot);
 
+  showShares();
   page("Swap", h("h1", {}, "Swap"), h("p", { class: "lead" }, "Pick what you send and what you get — no buy/sell pair math needed."), backupBanner(), body);
   await refreshData();
   every(15000, () => refreshData().catch(() => {}));
@@ -2660,7 +2754,10 @@ async function route() {
   if (name === "swap" && !arg) return viewQuickSwap();
   if (name === "swap" && arg) return viewProgress(arg);
   if (name === "" || name === "home") return viewHome();
-  return viewMarkets();
+  if (SHOW_MARKETS) return viewMarkets();
+  // an old link or bookmark to Markets
+  if (name === "markets") return location.replace("#/swap");
+  return viewHome();
 }
 /** route(), then the swap bar for the page now showing. */
 async function go() {

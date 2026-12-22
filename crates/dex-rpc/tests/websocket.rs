@@ -133,7 +133,7 @@ async fn book_subscribers_get_their_pair_and_always_their_own_orders() {
     let mut params = ObjectParams::new();
     params.insert("pair", "LTC-RDD").unwrap();
     let mut sub = c.subscribe::<Value, _>("book.subscribe", params, "book.unsubscribe").await.unwrap();
-    let view = |pair: &str| BookView { pair: pair.into(), asks: vec![], bids: vec![], suggested_price: None, suggested_basis: None, suggested_source: None, least_base_units: 0, least_quote_units: 0, ask_count: 0, bid_count: 0, offered_base_units: 0, offered_quote_units: 0, yours_base_units: 0, yours_quote_units: 0, offerable_base_units: None, offerable_quote_units: None };
+    let view = |pair: &str| BookView { pair: pair.into(), asks: vec![], bids: vec![], suggested_price: None, suggested_basis: None, suggested_source: None, least_base_units: 0, least_quote_units: 0, ask_count: 0, bid_count: 0, yours_ask_count: 0, yours_bid_count: 0, offered_base_units: 0, offered_quote_units: 0, yours_base_units: 0, yours_quote_units: 0, offerable_base_units: None, offerable_quote_units: None };
     node.inject_book_push(BookPush { kind: "book".into(), pair: Some("DIVI-LTC".into()), book: Some(view("DIVI-LTC")), own: None });
     node.inject_book_push(BookPush { kind: "own".into(), pair: None, book: None, own: Some(vec![]) });
     node.inject_book_push(BookPush { kind: "book".into(), pair: Some("LTC-RDD".into()), book: Some(view("LTC-RDD")), own: None });
