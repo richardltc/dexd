@@ -856,6 +856,7 @@ dependencies = [
  "dex-chain",
  "dex-spv",
  "dex-swap",
+ "dex-testnodes",
  "dex-types",
  "dex-wallet",
  "hex",
@@ -865,6 +866,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

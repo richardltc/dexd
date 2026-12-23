@@ -78,6 +78,14 @@ class DexMobileApp extends StatelessWidget {
   }
 }
 
+typedef _Checked = ({List<GatewayUtxo> checked, List<GatewayUtxo> unchecked, int waiting, String note});
+
+/// Seconds between blocks, to turn the height of a coin into a rough date.
+const _blockSeconds = {'BTC': 600, 'LTC': 150, 'RDD': 60, 'DIVI': 60};
+
+/// Unused receive addresses watched beyond the newest one given out.
+const _receiveLookahead = 20;
+
 class _HomeShell extends StatefulWidget {
   const _HomeShell();
 
@@ -103,6 +111,10 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
   int _autoLockMinutes = 5;
   DateTime? _pausedAt;
   Map<String, int> _addressIndexes = const {};
+  /// When the wallet was first used (seconds since 1970): the phone reads the chain from here for its own coins.
+  int? _walletSince;
+  /// Where no date was given: for each coin, one taken from the oldest coin the gateway reported.
+  Map<String, int> _guessedSince = {};
   String? _walletWords;
   /// Scripts of the receive and change addresses per coin, derived once per unlock.
   final Map<String, (List<String>, List<String>)> _scripts = {};
@@ -184,6 +196,8 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       bool savedHome = _singleHomeGateway;
       int savedAutoLock = _autoLockMinutes;
       final savedIndexes = <String, int>{};
+      int? savedSince;
+      final savedGuesses = <String, int>{};
       final settingsFile = File(settingsPath);
       if (await settingsFile.exists()) {
         final raw = await settingsFile.readAsString();
@@ -195,6 +209,16 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
         savedPin = (map['gateway_pin'] as String?) ?? '';
         savedHome = (map['single_home_gateway'] as bool?) ?? false;
         savedAutoLock = (map['auto_lock_mins'] as num?)?.toInt() ?? 5;
+        savedSince = (map['wallet_since'] as num?)?.toInt();
+        final rawGuesses = map['guessed_since'];
+        if (rawGuesses is Map) {
+          rawGuesses.forEach((k, v) => savedGuesses[k as String] = (v as num).toInt());
+        }
+        // the first test build kept Litecoin's guess as the wallet's date
+        if (map['wallet_since_guessed'] == true && savedSince != null) {
+          savedGuesses['LTC'] = savedSince;
+          savedSince = null;
+        }
         final rawIdx = map['address_indexes'];
         if (rawIdx is Map) {
           for (final entry in rawIdx.entries) {
@@ -219,6 +243,8 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
         _singleHomeGateway = savedHome;
         _autoLockMinutes = savedAutoLock;
         _addressIndexes = savedIndexes;
+        _walletSince = savedSince;
+        _guessedSince = savedGuesses;
         _biometricsAvailable = bioAvailable;
         _biometricsEnabled = bioEnabled;
         if (core != null) {
@@ -266,6 +292,8 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
         'single_home_gateway': _singleHomeGateway,
         'auto_lock_mins': _autoLockMinutes,
         'address_indexes': _addressIndexes,
+        if (_walletSince != null) 'wallet_since': _walletSince,
+        'guessed_since': _guessedSince,
       }));
     } catch (_) {}
   }
@@ -330,12 +358,12 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       final maxIdx = rescan ? currentIdx + 5 : currentIdx;
       // Receive addresses, and the change addresses that payments leave change on.
       var derived = _scripts[ticker];
-      if (derived == null || derived.$1.length <= maxIdx) {
+      if (derived == null || derived.$1.length <= maxIdx + _receiveLookahead) {
         final reply = await walletScriptsInBackground(jsonEncode({
           'words': words,
           'coin': ticker,
           'network': 'mainnet',
-          'receive': maxIdx + 1,
+          'receive': maxIdx + 1 + _receiveLookahead,
           'change': _changeAddressCount,
         }));
         // the wallet may have been locked while this ran
@@ -366,7 +394,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
         setState(() {
           final waiting = Map.of(_waiting);
           result.waiting > 0
-              ? waiting[ticker] = (result.unchecked, utxos.length)
+              ? waiting[ticker] = (utxos, utxos.length)
               : waiting.remove(ticker);
           _waiting = waiting;
           _checkNotes = {..._checkNotes, ticker: result.note};
@@ -422,7 +450,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       utxos.fold(BigInt.zero, (total, u) => total + u.valueUnits);
 
   /// Checks coins on this phone against the block headers. Nothing is asked of the gateway.
-  Future<({List<GatewayUtxo> checked, List<GatewayUtxo> unchecked, int waiting, String note})>
+  Future<_Checked>
       _checkCoins(String ticker, List<GatewayUtxo> utxos, int total) async {
     final check = utxos.isEmpty
         ? null
@@ -455,7 +483,99 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       if (noProof > 0) 'Your gateway has no proof for $noProof coin(s), so they cannot be checked or spent here.',
       if (tooOld > 0) '$tooOld coin(s) are too old for this app to check. Spend them with dexd on a computer.',
     ].join(' ');
-    return (checked: checked, unchecked: unchecked, waiting: waiting, note: note);
+    final result = (checked: checked, unchecked: unchecked, waiting: waiting, note: note);
+    return _addOwnScan(ticker, utxos, result);
+  }
+
+  /// Sets what the gateway says beside what this phone read from the chain itself. Once the reading is done, its list
+  /// of confirmed coins is the one used.
+  Future<_Checked> _addOwnScan(String ticker, List<GatewayUtxo> gateway, _Checked proven) async {
+    final scripts = _scripts[ticker];
+    final tip = _tips[ticker]?.height;
+    if (scripts == null || tip == null) return proven;
+    String outpoint(GatewayUtxo u) => '${u.txid}:${u.vout}';
+    final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    var since = _walletSince ?? _guessedSince[ticker];
+    if (since == null) {
+      // from a day before the oldest coin the gateway reports
+      final heights = [for (final u in gateway) if (u.height > 0) u.height];
+      final back = heights.isEmpty ? 0 : (tip - heights.reduce((a, b) => a < b ? a : b)).clamp(0, tip);
+      since = now - back * _blockSeconds[ticker]! - 86400;
+      _guessedSince[ticker] = since;
+      await _persistSettings();
+    }
+    final held = {for (final u in proven.checked) outpoint(u): u};
+    final scan = await ownCoinsInBackground(jsonEncode({
+      'coin': ticker,
+      'scripts': [...scripts.$1, ...scripts.$2],
+      'since': since,
+      'known': held.keys.toList(),
+    }));
+    final state = scan?['state'] as String? ?? 'starting';
+    final guessed = _walletSince == null
+        ? ' It reads from the oldest coin your gateway reported, so anything older is not looked for.'
+        : '';
+    ({String text, int waiting}) status = switch (state) {
+      'done' => (text: 'This phone read the $ticker chain itself.$guessed', waiting: 0),
+      'unsure' => (text: 'Peers disagree about the $ticker chain, so this phone cannot check your coins now.', waiting: 1),
+      _ => (text: 'Reading the $ticker chain for your coins: ${scan?['percent'] ?? 0}%.', waiting: 1),
+    };
+    String join(String a, String b) => [a, b].where((t) => t.isNotEmpty).join(' ');
+    if (state != 'done') {
+      return (checked: proven.checked, unchecked: proven.unchecked, waiting: proven.waiting + status.waiting, note: join(proven.note, status.text));
+    }
+    final fromHeight = (scan!['from_height'] as num).toInt();
+    final listed = gateway.map(outpoint).toSet();
+    // the gateway is asked only about the addresses given out, not the ones watched ahead
+    final asked = {...scripts.$1.take((_addressIndexes[ticker] ?? 0) + 1), ...scripts.$2};
+    final checked = <GatewayUtxo>[];
+    final found = <String>{};
+    var fetching = 0;
+    var leftOut = 0;
+    for (final c in (scan['coins'] as List<dynamic>).cast<Map<String, dynamic>>()) {
+      final key = '${c['txid']}:${c['vout']}';
+      final value = BigInt.parse(c['value_units'] as String);
+      final confirmations = (c['confirmations'] as num).toInt();
+      found.add(key);
+      // a coin only just mined may not have reached the gateway yet
+      if (!listed.contains(key) && confirmations >= 3 && asked.contains(c['script'])) leftOut++;
+      final known = held[key];
+      final raw = c['tx_raw'] as String;
+      if (known != null) {
+        checked.add(known.checked(value, confirmations));
+      } else if (raw.isNotEmpty) {
+        checked.add(GatewayUtxo(
+          txid: c['txid'] as String,
+          vout: (c['vout'] as num).toInt(),
+          valueUnits: value,
+          scriptPubkeyHex: c['script'] as String,
+          height: (c['height'] as num).toInt(),
+          confirmations: confirmations,
+          coinbase: c['coinbase'] as bool,
+          prevTxRaw: raw,
+        ));
+      } else {
+        fetching++; // its transaction is on the way
+      }
+    }
+    // proven coins from before the reading started stay; later ones the phone did not find have been spent
+    var spent = 0;
+    for (final u in proven.checked) {
+      if (found.contains(outpoint(u))) continue;
+      u.height < fromHeight ? checked.add(u) : spent++;
+    }
+    final note = [
+      status.text,
+      if (leftOut > 0) 'Warning: your gateway left out $leftOut coin(s) that this phone found.',
+      if (spent > 0) 'Your gateway listed $spent coin(s) that are already spent.',
+      if (scan['older_not_read'] == true) 'Coins older than about two years are not looked for here.',
+    ].join(' ');
+    return (
+      checked: checked,
+      unchecked: [for (final u in proven.unchecked) if (!found.contains(outpoint(u))) u],
+      waiting: fetching + (proven.unchecked.any((u) => !found.contains(outpoint(u))) ? proven.waiting : 0),
+      note: join(note, proven.unchecked.any((u) => !found.contains(outpoint(u))) ? proven.note : ''),
+    );
   }
 
   /// While coins are waiting for headers, looks again every 5 seconds.
@@ -474,15 +594,15 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
         // locked, or replaced by a newer list from the gateway, while this ran
         if (!mounted || _waiting[ticker]?.$1 != entry.$1) continue;
         // nothing new: leave the screen alone
-        if (result.checked.isEmpty && result.note == _checkNotes[ticker]) continue;
+        if (result.checked.length == (_confirmedUtxos[ticker]?.length ?? 0) && result.note == _checkNotes[ticker]) continue;
         setState(() {
           final waiting = Map.of(_waiting);
           result.waiting > 0
-              ? waiting[ticker] = (result.unchecked, entry.$2)
+              ? waiting[ticker] = (entry.$1, entry.$2)
               : waiting.remove(ticker);
           _waiting = waiting;
           _checkNotes = {..._checkNotes, ticker: result.note};
-          final checked = [...?_confirmedUtxos[ticker], ...result.checked];
+          final checked = result.checked;
           _confirmedUtxos = {..._confirmedUtxos, ticker: checked};
           _confirmedBalances = {..._confirmedBalances, ticker: _sum(checked)};
           _pendingBalances = {..._pendingBalances, ticker: _sum(result.unchecked)};
@@ -604,6 +724,22 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
     return result;
   }
 
+  /// `null` when the user does not know.
+  Future<DateTime?> _promptFirstUse() async {
+    if (!mounted) return null;
+    final now = DateTime.now();
+    return showDatePicker(
+      context: context,
+      initialDate: now,
+      firstDate: DateTime(2012),
+      lastDate: now,
+      initialDatePickerMode: DatePickerMode.year,
+      helpText: 'Roughly when did you first use this wallet?',
+      cancelText: "I don't know",
+      confirmText: 'Use this date',
+    );
+  }
+
   Future<void> _restoreWallet() async {
     final core = DexRustCore.tryOpen();
     if (core == null || _walletPath == null) {
@@ -631,6 +767,10 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       );
       return;
     }
+    final since = await _promptFirstUse();
+    _walletSince = since == null ? null : since.millisecondsSinceEpoch ~/ 1000 - 7 * 86400;
+    _guessedSince = {};
+    await _persistSettings();
     _applyUnlockedWords(core, normalized, markConfirmed: true);
   }
 
@@ -838,6 +978,9 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       );
       return;
     }
+    _walletSince = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    _guessedSince = {};
+    await _persistSettings();
     _applyUnlockedWords(core, words);
   }
 
@@ -1832,7 +1975,7 @@ class _WalletTab extends StatelessWidget {
                         toAddress: dest,
                         amountUnits: amtUnits,
                         utxos: utxos,
-                        maxReceiveIndex: addressIndexes[ticker] ?? 0,
+                        maxReceiveIndex: (addressIndexes[ticker] ?? 0) + _receiveLookahead,
                         maxChangeIndex: _changeAddressCount - 1,
                       );
                       if (signed == null) {

@@ -1,9 +1,9 @@
 //! The phone's own view of each coin's chain: block headers downloaded from the coin's peer-to-peer
 //! network (not from a gateway) and used to check the gateway's proofs that a coin exists.
 //!
-//! Kept light: headers only (nothing is watched, so `dex-spv` reads no blocks), a coin is followed
-//! only once the wallet holds some of it, headers are saved between runs, and no call waits for the
-//! network.
+//! Kept light: a coin is followed only once something is asked about it, headers are saved between
+//! runs, unconfirmed transactions are not watched, and no call waits for the network. Blocks are read
+//! only for coins the phone is asked to scan for itself (see `own`).
 //!
 //! A proof shows that a transaction is in a block. It cannot show that the coin is still unspent, or
 //! that the gateway listed every coin.
@@ -159,6 +159,7 @@ pub fn init(dir: &str, network: &str) -> Result<(), String> {
 /// or threads are left. The next `check` starts again from the saved headers.
 pub fn stop() {
     let Some(chains) = CHAINS.get() else { return };
+    crate::own::stop(&chains.dir, chains.network);
     let Some((runtime, followers)) = chains.running.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
     for f in followers.lock().unwrap_or_else(|e| e.into_inner()).values() {
         if let Follower::Running(h) = f {
@@ -190,6 +191,7 @@ impl Chains {
         followers.insert(coin, Follower::Starting);
         let mut cfg = SyncConfig::for_network(self.network);
         cfg.target_peers = cfg.target_peers.min(PEERS);
+        cfg.mempool = false;
         cfg.cache_path = Some(self.dir.join(format!("headers-{}-{}.bin", coin.ticker(), self.network.name())));
         cfg.start_height = std::fs::read_to_string(self.start_file(coin)).ok().and_then(|s| s.trim().parse().ok());
         let map = map.clone();
@@ -201,6 +203,31 @@ impl Chains {
         });
         None
     }
+}
+
+/// Reads the chain for the wallet's own coins (see `own::scan`). Returns at once with what is known so far.
+pub fn own_coins(req: &crate::own::ScanRequest) -> Result<crate::own::ScanResult, String> {
+    let chains = CHAINS.get().ok_or("the header check has not been started")?;
+    let coin: CoinId = req.coin.parse().map_err(|e: dex_types::UnknownCoin| e.to_string())?;
+    let p = params(coin, chains.network).ok_or("unsupported coin")?;
+    let Some(handle) = chains.follower(coin, p) else { return Ok(crate::own::ScanResult::starting()) };
+    let floor = floor_height(p);
+    let restart = |from: u32| {
+        let _ = std::fs::write(chains.start_file(coin), from.to_string());
+        handle.restart_from(Some(from));
+    };
+    let fetch = |height: u32| {
+        let running = chains.running.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((runtime, _)) = running.as_ref() {
+            let handle = handle.clone();
+            runtime.spawn(async move { crate::own::remember_block(&handle, height).await });
+        }
+    };
+    crate::own::scan(p, &handle, &chains.dir, floor, unix_now(), req, restart, fetch)
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 /// Checks the coins a gateway reports for one coin type. Returns at once: coins the headers have not

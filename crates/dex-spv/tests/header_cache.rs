@@ -21,7 +21,7 @@ async fn headers_are_kept_between_runs() {
     let addr = ([127, 0, 0, 1], node.p2p_port).into();
     let dir = tempfile::tempdir().unwrap();
     let cache = dir.path().join("h.bin");
-    let cfg = || SyncConfig { target_peers: 1, quorum: 1, connect: vec![addr], cache_path: Some(cache.clone()), start_height: None };
+    let cfg = || SyncConfig { target_peers: 1, quorum: 1, connect: vec![addr], cache_path: Some(cache.clone()), start_height: None, mempool: true };
     // any address will do for mining
     let to = dex_wallet::Wallet::from_words("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about").unwrap().receive_address(CoinId::Ltc, Network::Regtest, 0).unwrap();
     node.rpc("generatetoaddress", json!([40, to]));
@@ -38,6 +38,6 @@ async fn headers_are_kept_between_runs() {
     }
 
     // a second run with no peer to ask already knows the chain
-    let offline = sync::spawn(p, SyncConfig { target_peers: 1, quorum: 1, connect: vec![([127, 0, 0, 1], 1).into()], cache_path: Some(cache.clone()), start_height: None });
+    let offline = sync::spawn(p, SyncConfig { target_peers: 1, quorum: 1, connect: vec![([127, 0, 0, 1], 1).into()], cache_path: Some(cache.clone()), start_height: None, mempool: true });
     assert_eq!(offline.tip_height(), first.tip_height(), "the saved headers were not loaded");
 }

@@ -29,6 +29,17 @@ const REQUEST_WAIT: Duration = Duration::from_secs(20);
 /// Wallet scan: connections used side by side, and blocks asked for in one request on each.
 const SCAN_PEERS: usize = 4;
 const SCAN_CHUNK: usize = 8;
+/// RDD and DIVI blocks are a few hundred bytes and there are about 1,440 a day, so the wait for the network is the whole
+/// cost: many are asked for at once. Measured on mainnet, 128 reads them 7 to 10 times faster than 8.
+const SCAN_CHUNK_SMALL: usize = 128;
+
+/// How many blocks one peer is asked for in one request.
+fn scan_chunk(coin: CoinId) -> usize {
+    match coin {
+        CoinId::Rdd | CoinId::Divi => SCAN_CHUNK_SMALL,
+        _ => SCAN_CHUNK,
+    }
+}
 /// How often peers that serve compact filters are looked for while there are too few, how many are tried at once, and
 /// how long one has to answer.
 const FILTER_SEARCH: Duration = Duration::from_secs(60);
@@ -54,14 +65,17 @@ pub struct SyncConfig {
     /// Read from the newest checkpoint at or below this block height (the newest checkpoint when `None`). Going further
     /// back downloads more headers and reads more blocks, so it is only for a wallet whose coins may be older.
     pub start_height: Option<u32>,
+    /// Watch announced, unconfirmed transactions for spends of watched outputs. It downloads much of the network's
+    /// mempool, so a phone leaves it off.
+    pub mempool: bool,
 }
 
 impl SyncConfig {
     /// Mainnet and testnet: 8 peers, quorum 3. Regtest has one local node, so quorum 1.
     pub fn for_network(network: dex_types::Network) -> SyncConfig {
         match network {
-            dex_types::Network::Regtest => SyncConfig { target_peers: 2, quorum: 1, connect: vec![], cache_path: None, start_height: None },
-            _ => SyncConfig { target_peers: 8, quorum: 3, connect: vec![], cache_path: None, start_height: None },
+            dex_types::Network::Regtest => SyncConfig { target_peers: 2, quorum: 1, connect: vec![], cache_path: None, start_height: None, mempool: true },
+            _ => SyncConfig { target_peers: 8, quorum: 3, connect: vec![], cache_path: None, start_height: None, mempool: true },
         }
     }
 }
@@ -131,6 +145,14 @@ impl SyncHandle {
 
     /// The scan as bytes to save, with the generation it was taken at (see `ScanState::generation`). `None` while it
     /// has read nothing.
+    /// `track` for a wallet known to hold nothing below `from_height`.
+    pub fn track_from(&self, scripts: &[ScriptBuf], from_height: u32, saved: Option<&[u8]>) -> Option<Result<u32, String>> {
+        let chain = lock(&self.shared.chain);
+        let mut scan = lock(&self.shared.scan);
+        scan.watch(scripts, from_height, true);
+        saved.map(|bytes| scan.restore(bytes, self.params, chain.base_height(), |h| chain.hash_at(h)))
+    }
+
     pub fn scan_snapshot(&self) -> Option<(u64, Vec<u8>)> {
         let scan = lock(&self.shared.scan);
         scan.has_read().then(|| (scan.generation(), scan.snapshot(self.params)))
@@ -201,6 +223,14 @@ impl SyncHandle {
         {
             tracing::warn!("{}: cannot save headers: {e}", self.params.coin.ticker());
         }
+    }
+
+    pub fn coin(&self) -> dex_types::CoinId {
+        self.params.coin
+    }
+
+    pub fn chain_params(&self) -> &'static ChainParams {
+        self.params
     }
 
     /// The height of the checkpoint the header chain starts from.
@@ -495,7 +525,9 @@ pub fn spawn(params: &'static ChainParams, cfg: SyncConfig) -> SyncHandle {
     tokio::spawn(manage(shared.clone()));
     tokio::spawn(scan_task(shared.clone()));
     tokio::spawn(save_task(shared.clone()));
-    tokio::spawn(mempool_task(shared.clone()));
+    if shared.cfg.mempool {
+        tokio::spawn(mempool_task(shared.clone()));
+    }
     SyncHandle { params, shared }
 }
 
@@ -1128,9 +1160,9 @@ fn verified_run(s: &Shared, height: u32, count: usize, below: Option<u32>) -> Ve
 
 /// Asks the pool's peers for these blocks, a chunk each, side by side. A peer that fails is dropped, and its blocks are
 /// asked for again in a later round.
-async fn download(coin: &str, pool: &mut Vec<Peer>, wanted: &[(u32, Hash32)]) -> std::collections::BTreeMap<u32, (Hash32, crate::Block)> {
+async fn download(coin: CoinId, pool: &mut Vec<Peer>, wanted: &[(u32, Hash32)]) -> std::collections::BTreeMap<u32, (Hash32, crate::Block)> {
     let mut set = tokio::task::JoinSet::new();
-    for chunk in wanted.chunks(SCAN_CHUNK) {
+    for chunk in wanted.chunks(scan_chunk(coin)) {
         let Some(mut p) = pool.pop() else { break };
         let chunk = chunk.to_vec();
         set.spawn(async move {
@@ -1149,7 +1181,7 @@ async fn download(coin: &str, pool: &mut Vec<Peer>, wanted: &[(u32, Hash32)]) ->
                     got.insert(h, (hash, b));
                 }
             }
-            Err(e) => tracing::debug!("{coin}: reading blocks from {}: {e}", p.info.addr),
+            Err(e) => tracing::debug!("{}: reading blocks from {}: {e}", coin.ticker(), p.info.addr),
         }
     }
     got
@@ -1159,9 +1191,9 @@ async fn download(coin: &str, pool: &mut Vec<Peer>, wanted: &[(u32, Hash32)]) ->
 /// network once per block was the whole cost of a long scan.
 async fn read_whole_blocks(s: &Shared, pool: &mut Vec<Peer>, height: u32) -> Window {
     s.using_filters.store(false, std::sync::atomic::Ordering::Relaxed);
-    let wanted = verified_run(s, height, SCAN_CHUNK * pool.len(), None);
+    let wanted = verified_run(s, height, scan_chunk(s.params.coin) * pool.len(), None);
     tracing::debug!("{}: reading {} whole blocks from {height}", s.params.coin.ticker(), wanted.len());
-    let got = download(s.params.coin.ticker(), pool, &wanted).await;
+    let got = download(s.params.coin, pool, &wanted).await;
     Window { blocks: got.into_iter().map(|(h, (hash, b))| (h, (hash, Some(b)))).collect(), scripts_version: 0 }
 }
 
@@ -1227,9 +1259,9 @@ async fn read_by_filters(s: &Shared, pool: &mut Vec<Peer>, height: u32) -> Optio
     pool.push(server);
     let matched: Vec<(u32, Hash32)> = run.iter().zip(&filters).filter(|((_, hash), f)| may_touch(f, hash, &scripts)).map(|(r, _)| *r).collect();
     // no more than one round of downloads: the window ends before the first matched block that does not fit in it
-    let room = SCAN_CHUNK * pool.len();
+    let room = scan_chunk(s.params.coin) * pool.len();
     let end = matched.get(room).map(|m| m.0);
-    let mut got = download(coin, pool, &matched[..matched.len().min(room)]).await;
+    let mut got = download(s.params.coin, pool, &matched[..matched.len().min(room)]).await;
     let mut blocks = std::collections::BTreeMap::new();
     let mut next_match = matched.iter().peekable();
     for (h, hash) in run {
@@ -1376,7 +1408,7 @@ mod tests {
         chain.add_headers(&hs, 2_000_000_000).unwrap();
         let shared = Shared {
             params,
-            cfg: SyncConfig { target_peers: 8, quorum: 3, connect: vec![], cache_path: None, start_height: None },
+            cfg: SyncConfig { target_peers: 8, quorum: 3, connect: vec![], cache_path: None, start_height: None, mempool: true },
             chain: Mutex::new(chain),
             peers: Mutex::new(HashMap::new()),
             busy_groups: Mutex::new(HashSet::new()),
@@ -1637,7 +1669,7 @@ mod tests {
         let params = dex_chain::params(CoinId::Ltc, Network::Regtest).unwrap();
         let s = Shared {
             params,
-            cfg: SyncConfig { target_peers: 8, quorum: 3, connect: vec![], cache_path: None, start_height: None },
+            cfg: SyncConfig { target_peers: 8, quorum: 3, connect: vec![], cache_path: None, start_height: None, mempool: true },
             chain: Mutex::new(HeaderChain::from_genesis(params)),
             peers: Mutex::new(HashMap::new()),
             busy_groups: Mutex::new(HashSet::new()),
@@ -1659,7 +1691,7 @@ mod tests {
         let params: &'static ChainParams = Box::leak(Box::new(ChainParams { min_peer_software: Some(dex_chain::params::PeerSoftware { name: "Reddoshi", min: [4, 22, 9, 6] }), ..*base }));
         let s = Shared {
             params,
-            cfg: SyncConfig { target_peers: 8, quorum: 3, connect: vec![], cache_path: None, start_height: None },
+            cfg: SyncConfig { target_peers: 8, quorum: 3, connect: vec![], cache_path: None, start_height: None, mempool: true },
             chain: Mutex::new(HeaderChain::new(params, 100, [9; 32])),
             peers: Mutex::new(HashMap::new()),
             busy_groups: Mutex::new(HashSet::new()),
@@ -1729,7 +1761,7 @@ mod tests {
         let s = Shared {
             params: dex_chain::params(dex_types::CoinId::Ltc, dex_types::Network::Regtest).unwrap(),
             clock_skew: Default::default(),
-            cfg: SyncConfig { target_peers: 8, quorum: 3, connect: vec![], cache_path: None, start_height: None },
+            cfg: SyncConfig { target_peers: 8, quorum: 3, connect: vec![], cache_path: None, start_height: None, mempool: true },
             chain: Mutex::new(HeaderChain::new(dex_chain::params(dex_types::CoinId::Ltc, dex_types::Network::Regtest).unwrap(), 100, [9; 32])),
             peers: Mutex::new(HashMap::new()),
             busy_groups: Mutex::new(HashSet::new()),

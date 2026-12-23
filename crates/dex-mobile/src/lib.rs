@@ -8,6 +8,7 @@
 pub mod api;
 pub mod backend;
 pub mod chains;
+pub mod own;
 pub mod ffi;
 pub mod rpc_client;
 pub mod transport;

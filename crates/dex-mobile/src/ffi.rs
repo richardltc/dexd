@@ -235,6 +235,18 @@ pub unsafe extern "C" fn dex_check_coins_json(req_json: *const c_char) -> *mut c
     }
 }
 
+/// Reads the chain for the wallet's own coins (JSON `ScanRequest`). Returns a JSON `ScanResult` with what is known so
+/// far, or null on failure. Caller must free with `dex_string_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dex_own_coins_json(req_json: *const c_char) -> *mut c_char {
+    let Some(raw) = (unsafe { from_c_str(req_json) }) else { return ptr::null_mut() };
+    let result = serde_json::from_str(&raw).ok().and_then(|req| crate::chains::own_coins(&req).ok());
+    match result.and_then(|r| serde_json::to_string(&r).ok()) {
+        Some(json) => into_c_string(json),
+        None => ptr::null_mut(),
+    }
+}
+
 /// `{"receive": [script hex], "change": [script hex]}` for a JSON `{words, coin, network,
 /// receive, change}`, or null. Caller must free with `dex_string_free`.
 #[unsafe(no_mangle)]
