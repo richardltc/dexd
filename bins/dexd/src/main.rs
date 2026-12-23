@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use clap::Parser;
-use dex_rpc::{Node, NodeSettings};
+use dex_rpc::{Node, NodeSettings, WatchSettings};
 use dex_store::Store;
 use dex_wallet::{KdfParams, Keystore, fsutil};
 
@@ -154,6 +154,8 @@ fn run(args: Args) -> Result<bool, String> {
 
     node.set_fee_overrides(fees).map_err(|e| format!("dexd.toml: [coins.fee_per_kb]: {}", e.message))?;
 
+    let watch_peers = cfg.watch.peers.iter().map(|a| dex_net::parse_address(a).map_err(|e| format!("[watch] peers {e}"))).collect::<Result<_, _>>()?;
+    node.configure_watch(WatchSettings { serve: cfg.watch.serve, max_swaps: cfg.watch.max_swaps, peers: watch_peers, require: cfg.watch.require });
     let cfg_remote = cfg.remote;
     let cfg_prices = cfg.prices;
     let cfg_update = cfg.update;
@@ -213,6 +215,7 @@ fn run(args: Args) -> Result<bool, String> {
             net.external_addrs = cfg_p2p.external.iter().map(|a| a.parse::<dex_net::Multiaddr>().map_err(|e| format!("[p2p] external {a}: {e}"))).collect::<Result<_, _>>()?;
             node.start_p2p(net).map_err(|e| e.message)?;
         }
+        node.start_watch().await;
         node.start_swaps().await;
         node.start_orders().await;
         node.start_trades().await;

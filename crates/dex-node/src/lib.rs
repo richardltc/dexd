@@ -58,6 +58,8 @@ mod orders;
 mod swaps;
 mod trades;
 mod update;
+mod watcher;
+pub use watcher::{WatchSettings, WatchStatus};
 pub use update::UpdateStatus;
 pub use trades::{TradeDto, TradesView};
 pub use live::{ChangeNotice, ChangeTracker, TOPICS};
@@ -99,6 +101,7 @@ pub struct Node {
     swaps: SwapHub,
     orders: OrdersHub,
     trades: trades::TradesHub,
+    watch: watcher::WatchHub,
     p2p: std::sync::OnceLock<Arc<dex_net::P2p>>,
     /// Fee rates set by the user in dexd.toml, per coin (per kB).
     fee_overrides: std::sync::OnceLock<HashMap<CoinId, Amount>>,
@@ -152,6 +155,7 @@ impl Node {
             swaps: SwapHub::default(),
             orders: OrdersHub::default(),
             trades: trades::TradesHub::default(),
+            watch: watcher::WatchHub::default(),
             p2p: std::sync::OnceLock::new(),
             fee_overrides: std::sync::OnceLock::new(),
             clock_offset: std::sync::atomic::AtomicU32::new(0),

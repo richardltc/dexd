@@ -21,9 +21,9 @@ use std::sync::Arc;
 use jsonrpsee::RpcModule;
 use jsonrpsee::server::{Server, ServerHandle};
 
-pub use dex_node::{Node, NodeSettings};
+pub use dex_node::{Node, NodeSettings, WatchSettings};
 
-use api::{UpdateRpcServer, PricesRpcServer, TradesRpcServer, DevicesRpcServer, PairRpcServer, EventsRpcServer, BookRpcServer, OrdersRpcServer, NetRpcServer, SwapsRpcServer, SwapRpcServer, CoinsRpcServer, NodeRpcServer, WalletRpcServer};
+use api::{UpdateRpcServer, PricesRpcServer, TradesRpcServer, DevicesRpcServer, PairRpcServer, EventsRpcServer, BookRpcServer, OrdersRpcServer, NetRpcServer, SwapsRpcServer, SwapRpcServer, CoinsRpcServer, NodeRpcServer, WalletRpcServer, WatchRpcServer};
 
 /// Starts the RPC server on `addr`. Every request must carry `Authorization: Bearer <token>`: the master token, or the
 /// token of a paired device (which may call only what its role allows).
@@ -54,6 +54,7 @@ pub(crate) fn build_module(node: Arc<Node>, devices: Arc<devices::Devices>) -> s
     module.merge(SwapRpcServer::into_rpc(api.clone())).map_err(std::io::Error::other)?;
     module.merge(EventsRpcServer::into_rpc(api.clone())).map_err(std::io::Error::other)?;
     module.merge(NetRpcServer::into_rpc(api.clone())).map_err(std::io::Error::other)?;
+    module.merge(WatchRpcServer::into_rpc(api.clone())).map_err(std::io::Error::other)?;
     module.merge(TradesRpcServer::into_rpc(api.clone())).map_err(std::io::Error::other)?;
     module.merge(PricesRpcServer::into_rpc(api.clone())).map_err(std::io::Error::other)?;
     module.merge(UpdateRpcServer::into_rpc(api.clone())).map_err(std::io::Error::other)?;

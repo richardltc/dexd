@@ -767,6 +767,9 @@ async function viewProgress(id) {
         info.sides?.length ? h("div", { class: "sides" }, info.sides.map((sd) => sideCard(sd, Boolean(info.steps?.length), reading))) : null,
         info.user_action ? h("div", { class: "alert warn", role: "alert" }, info.user_action) : null,
         info.deadline && !info.finished ? h("div", { class: "notice" }, `Keep dexd running until the swap is done. That is normally well before ${when(info.deadline)}, the latest your coins could stay locked: if the other side disappears, dexd needs to be running until then to give your coins back.`) : null,
+        !info.finished && info.watchers != null ? h("p", { class: "muted" }, info.watchers > 0
+          ? `${info.watchers === 1 ? "One other dexd is" : `${info.watchers} other dexds are`} watching this swap for you, ready to finish it if yours is off. They hold no key and can only pay you.`
+          : "No other dexd is watching this swap, so keep yours running until it is done.") : null,
         info.finished && info.state === "completed" ? h("div", { class: "alert ok" }, "Done. The coins you got are in your wallet.") : null,
         info.finished && info.state !== "completed" ? h("div", { class: "alert warn" }, info.reason ?? "The swap ended without a trade. Nothing is lost.") : null,
         info.reason && !info.finished ? h("p", { class: "muted" }, info.reason) : null,

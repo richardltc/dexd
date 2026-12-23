@@ -39,7 +39,7 @@ fn info() -> SwapInfo {
         user_action: None,
         finished: false,
         reason: None,
-        sides: vec![],
+        sides: vec![], watchers: None,
         steps: vec![],
     }
 }

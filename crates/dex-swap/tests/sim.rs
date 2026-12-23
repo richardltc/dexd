@@ -115,7 +115,7 @@ fn the_taker_does_not_lock_when_too_late_or_when_a_coin_is_paused() {
 #[test]
 fn terms_with_a_small_locktime_gap_are_refused_by_the_taker() {
     let (a, b) = side_ctx_defaults();
-    let ctx = StepContext { now: T0, a, b };
+    let ctx = StepContext { now: T0, a, b, hold_lock: false };
     let mut t = make_terms();
     assert!(validate_terms(&proposal(), &t, &ctx).is_ok());
     t.t1 = t.t2 + 11 * HOUR;

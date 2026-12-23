@@ -9,7 +9,7 @@ use dex_swap::*;
 
 fn maker_claiming(b: SideCtx) -> (SwapState, StepContext) {
     let (a, _) = side_ctx_defaults();
-    let ctx = StepContext { now: T0, a, b };
+    let ctx = StepContext { now: T0, a, b, hold_lock: false };
     let (mut st, _) = SwapState::new_maker(proposal(), make_terms(), T0);
     st.phase = Phase::ClaimingB { tx: None };
     (st, ctx)
@@ -185,7 +185,7 @@ fn a_refund_waits_until_the_chain_time_is_past_the_refund_time() {
     let (mut st, _) = SwapState::new_maker(proposal(), terms.clone(), T0);
     st.phase = Phase::WaitingToRefundA;
     st.a = Some(HtlcObs { txid: [9; 32], vout: 0, value: proposal().amount_a, confirmations: 40, spend: None });
-    let at = |t: u32| StepContext { now: t, a: SideCtx { chain_time: t, ..a }, b: SideCtx { chain_time: t, ..b } };
+    let at = |t: u32| StepContext { now: t, a: SideCtx { chain_time: t, ..a }, b: SideCtx { chain_time: t, ..b }, hold_lock: false };
     let (st1, _) = step(&st, &Event::Tick, &at(terms.t1));
     assert_eq!(st1.phase, Phase::WaitingToRefundA, "at exactly the refund time the refund would be refused");
     let (st2, actions) = step(&st, &Event::Tick, &at(terms.t1 + 1));

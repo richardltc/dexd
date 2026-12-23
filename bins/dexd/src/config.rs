@@ -63,6 +63,21 @@ relay = true
 # external = ["/ip4/203.0.113.5/tcp/7651"]
 external = []
 
+[watch]
+# In a swap, whoever locks their coins second must be running to finish it, or can lose them. So before your coins are
+# locked second, dexd leaves the finishing transactions, already signed, with two other dexds that stay on. They hold no
+# key, and those transactions can only pay you.
+# Set require = true to never lock second without two of them. While false, dexd goes on when it cannot find any, and it
+# is up to you to keep it running until the swap ends.
+require = false
+# Dexds to ask first, such as another one of your own that is always on: full addresses ending in /p2p/<peer id>.
+peers = []
+# Watch other people's swaps for them. For a dexd that is always on and reachable from outside. It needs no wallet, cannot
+# take anyone's coins, and reads every block of BTC and LTC while it watches a swap of theirs (up to about 95 MB and 45 MB a day).
+serve = false
+# The most swaps to watch at once.
+max_swaps = 200
+
 [remote]
 # Let devices you have paired (such as your phone) reach dexd over HTTPS on your network. Off by default: nothing
 # beyond this computer can reach dexd until you turn it on. Pair a device with `dex-cli pair`. The master token
@@ -109,6 +124,7 @@ pub struct Config {
     pub rpc: Rpc,
     pub coins: Coins,
     pub p2p: P2p,
+    pub watch: Watch,
     pub remote: Remote,
     pub prices: Prices,
     pub update: Update,
@@ -163,6 +179,21 @@ pub struct P2p {
 impl Default for P2p {
     fn default() -> Self {
         Self { enabled: true, listen: vec!["/ip4/0.0.0.0/tcp/7651".into()], bootstrap: vec![], default_seeds: true, mdns: true, target_peers: 8, max_inbound: 128, max_connections: 160, upnp: true, relay: true, external: vec![] }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Watch {
+    pub require: bool,
+    pub peers: Vec<String>,
+    pub serve: bool,
+    pub max_swaps: usize,
+}
+
+impl Default for Watch {
+    fn default() -> Self {
+        Self { require: false, peers: vec![], serve: false, max_swaps: 200 }
     }
 }
 

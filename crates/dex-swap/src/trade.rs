@@ -23,7 +23,7 @@ pub const MIN_DEPTH: u32 = 6;
 /// The refund times of a dexd swap are at least this far apart (`T1 >= T2 + 12 h`, docs/spec/04-swap-engine.md).
 pub const MIN_LOCK_GAP: u32 = 12 * 3600;
 
-mod bytes {
+pub(crate) mod bytes {
     use super::*;
     pub fn serialize<S: Serializer>(v: &Vec<u8>, s: S) -> Result<S::Ok, S::Error> {
         s.serialize_bytes(v)

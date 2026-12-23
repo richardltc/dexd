@@ -9,7 +9,7 @@ use dex_types::DexError;
 use jsonrpsee::core::{RpcResult, async_trait};
 use jsonrpsee::types::ErrorObjectOwned;
 
-use crate::api::{UpdateRpcServer, UpdateStatus, PricesRpcServer, PricesView, TradesRpcServer, TradesView, DeviceInfo, DevicesRpcServer, PairOffer, PairRpcServer, PendingPair, EventsRpcServer, BookPair, BookRpcServer, BookView, OrderInfo, OrdersRpcServer, ProposalInfo, NetInfoDto, NetRpcServer, OutMessage, ReceiveResult, Quote, StartResult, SwapEvents, SwapInfo, SwapRpcServer, SwapsRpcServer, BackupChallenge, CoinBalance, CoinStatus, NewAddress, SendResult, WalletTx, CoinsRpcServer, CreatedWallet, NodeInfo, NodeRpcServer, WalletRpcServer, WalletStatus};
+use crate::api::{UpdateRpcServer, UpdateStatus, PricesRpcServer, PricesView, TradesRpcServer, TradesView, DeviceInfo, DevicesRpcServer, PairOffer, PairRpcServer, PendingPair, EventsRpcServer, BookPair, BookRpcServer, BookView, OrderInfo, OrdersRpcServer, ProposalInfo, NetInfoDto, NetRpcServer, OutMessage, ReceiveResult, Quote, StartResult, SwapEvents, SwapInfo, SwapRpcServer, SwapsRpcServer, BackupChallenge, CoinBalance, CoinStatus, NewAddress, SendResult, WalletTx, CoinsRpcServer, CreatedWallet, NodeInfo, NodeRpcServer, WalletRpcServer, WalletStatus, WatchRpcServer, WatchStatus};
 
 /// What the RPC methods run against: the node plus the list of method names (for `node.methods`).
 pub struct RpcApi {
@@ -251,6 +251,13 @@ impl NetRpcServer for Arc<RpcApi> {
 
     async fn unban(&self, peer_id: String) -> RpcResult<String> {
         self.node.net_unban(peer_id).await.map_err(rpc_err)
+    }
+}
+
+#[async_trait]
+impl WatchRpcServer for Arc<RpcApi> {
+    async fn status(&self) -> RpcResult<WatchStatus> {
+        Ok(self.node.watch_status())
     }
 }
 

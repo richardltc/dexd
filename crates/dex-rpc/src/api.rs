@@ -2,7 +2,7 @@
 
 use jsonrpsee::core::RpcResult;
 use jsonrpsee::proc_macros::rpc;
-pub use dex_node::{UpdateStatus, PricesView, TradesView, DeviceInfo, PairOffer, PendingPair, ChangeNotice, BookPair, BookPush, BookView, OrderInfo, ProposalInfo, NetInfoDto, OutMessage, ReceiveResult, Quote, StartResult, SwapEvents, SwapInfo, SwapPush, BackupChallenge, CoinBalance, CoinStatus, NewAddress, SendResult, WalletTx, CreatedWallet, NodeInfo, WalletStatus};
+pub use dex_node::{UpdateStatus, PricesView, TradesView, DeviceInfo, PairOffer, PendingPair, ChangeNotice, BookPair, BookPush, BookView, OrderInfo, ProposalInfo, NetInfoDto, OutMessage, ReceiveResult, Quote, StartResult, SwapEvents, SwapInfo, SwapPush, BackupChallenge, CoinBalance, CoinStatus, NewAddress, SendResult, WalletTx, CreatedWallet, NodeInfo, WalletStatus, WatchStatus};
 
 #[rpc(server, namespace = "wallet", namespace_separator = ".")]
 pub trait WalletRpc {
@@ -266,6 +266,13 @@ pub trait NetRpc {
     /// Lifts a ban.
     #[method(name = "unban")]
     async fn unban(&self, peer_id: String) -> RpcResult<String>;
+}
+
+#[rpc(server, namespace = "watch", namespace_separator = ".")]
+pub trait WatchRpc {
+    /// Swaps this dexd watches for other people, and whether your own must have watchers (`[watch]` in dexd.toml).
+    #[method(name = "status")]
+    async fn status(&self) -> RpcResult<WatchStatus>;
 }
 
 #[rpc(server, namespace = "orders", namespace_separator = ".")]

@@ -79,7 +79,7 @@ pub fn need(method: &str) -> Need {
 pub fn classified(method: &str) -> Option<Need> {
     let (view, trade, full) = (Need::Role(Role::View), Need::Role(Role::Trade), Need::Role(Role::Full));
     Some(match method {
-        "book.get" | "book.pairs" | "book.subscribe" | "book.unsubscribe" | "book.unwatch" | "book.watch" | "coins.list" | "events.subscribe" | "events.unsubscribe" | "net.info" | "node.info" | "node.methods" | "orders.list" | "prices.get" | "swap.quote" | "swap.status" | "swaps.events" | "swaps.export" | "swaps.get" | "swaps.list" | "swaps.outbox" | "swaps.proposals" | "swaps.subscribe" | "swaps.unsubscribe" | "trades.recent" | "update.status" | "wallet.balance" | "wallet.new_address" | "wallet.status" | "wallet.transactions" => view,
+        "book.get" | "book.pairs" | "book.subscribe" | "book.unsubscribe" | "book.unwatch" | "book.watch" | "coins.list" | "events.subscribe" | "events.unsubscribe" | "net.info" | "node.info" | "node.methods" | "orders.list" | "prices.get" | "swap.quote" | "swap.status" | "swaps.events" | "swaps.export" | "swaps.get" | "swaps.list" | "swaps.outbox" | "swaps.proposals" | "swaps.subscribe" | "swaps.unsubscribe" | "trades.recent" | "update.status" | "wallet.balance" | "wallet.new_address" | "wallet.status" | "wallet.transactions" | "watch.status" => view,
         "orders.create" | "orders.cancel" | "swap.start" | "swaps.take" | "swaps.accept" | "swaps.reject" | "swaps.propose" | "swaps.receive" | "swaps.abort" => trade,
         "wallet.send" | "wallet.unlock" | "wallet.lock" | "wallet.rescan" | "swaps.refund_now" | "net.connect" | "net.ban" | "net.unban" | "trades.announce" | "prices.enable" => full,
         // never from a device: they create or reveal secrets, stop dexd, or decide who may connect

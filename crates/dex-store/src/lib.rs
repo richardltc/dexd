@@ -16,6 +16,9 @@ const SWAPS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("swaps");
 /// Append-only history of each swap, keyed by swap id followed by a big-endian sequence number.
 const SWAP_JOURNAL: TableDefinition<&[u8], &[u8]> = TableDefinition::new("swap_journal");
 
+/// Other people's swaps this dexd watches for them, keyed by job. The value is opaque to the store.
+const WATCH_JOBS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("watch_jobs");
+
 /// Version of the database layout. Bump it, and add a migration, when tables change.
 pub const SCHEMA_VERSION: u32 = 1;
 const SCHEMA_KEY: &str = "schema_version";
@@ -139,6 +142,36 @@ impl Store {
         Ok(out)
     }
 
+    /// Durably saves a watch job (new or changed).
+    pub fn save_watch_job(&self, key: &[u8; 32], job: &[u8]) -> Result<(), DexError> {
+        let txn = self.db.begin_write().map_err(storage)?;
+        txn.open_table(WATCH_JOBS).map_err(storage)?.insert(key.as_slice(), job).map_err(storage)?;
+        txn.commit().map_err(storage)
+    }
+
+    pub fn remove_watch_job(&self, key: &[u8; 32]) -> Result<(), DexError> {
+        let txn = self.db.begin_write().map_err(storage)?;
+        txn.open_table(WATCH_JOBS).map_err(storage)?.remove(key.as_slice()).map_err(storage)?;
+        txn.commit().map_err(storage)
+    }
+
+    pub fn list_watch_jobs(&self) -> Result<Vec<SwapRow>, DexError> {
+        let txn = self.db.begin_read().map_err(storage)?;
+        let table = match txn.open_table(WATCH_JOBS) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(e) => return Err(storage(e)),
+        };
+        let mut out = Vec::new();
+        for row in table.iter().map_err(storage)? {
+            let (k, v) = row.map_err(storage)?;
+            if let Ok(key) = <[u8; 32]>::try_from(k.value()) {
+                out.push((key, v.value().to_vec()));
+            }
+        }
+        Ok(out)
+    }
+
     pub fn get_flag(&self, key: &str) -> Result<bool, DexError> {
         Ok(self.get_meta(key)?.is_some_and(|v| v == [1]))
     }
@@ -187,6 +220,23 @@ mod tests {
         let path = dir.path().join("dexd.redb");
         Store::open(&path).unwrap().set_meta(SCHEMA_KEY, &99u32.to_le_bytes()).unwrap();
         assert!(Store::open(&path).is_err());
+    }
+
+    #[test]
+    fn watch_jobs_persist_until_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dexd.redb");
+        {
+            let s = Store::open(&path).unwrap();
+            assert!(s.list_watch_jobs().unwrap().is_empty());
+            s.save_watch_job(&[1; 32], b"one").unwrap();
+            s.save_watch_job(&[2; 32], b"two").unwrap();
+            s.save_watch_job(&[1; 32], b"changed").unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.list_watch_jobs().unwrap(), vec![([1; 32], b"changed".to_vec()), ([2; 32], b"two".to_vec())]);
+        s.remove_watch_job(&[1; 32]).unwrap();
+        assert_eq!(s.list_watch_jobs().unwrap().len(), 1);
     }
 
     #[test]

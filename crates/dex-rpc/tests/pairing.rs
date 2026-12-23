@@ -156,7 +156,7 @@ async fn a_revoked_device_is_refused_at_once_even_on_an_open_connection() {
     headers.insert("authorization", HeaderValue::from_str(&format!("Bearer {token}")).unwrap());
     let ws = WsClientBuilder::default().set_headers(headers).build(format!("ws://{}", h.addr)).await.unwrap();
     let mut news = ws.subscribe::<Value, _>("swaps.subscribe", jsonrpsee::rpc_params![], "swaps.unsubscribe").await.unwrap();
-    let push = |seq: u64| dex_node::SwapPush { kind: "event".into(), swap_id: "ab".repeat(32), seq: Some(seq), entry: Some("tick".into()), message: None, info: dex_node::SwapInfo { swap_id: "ab".repeat(32), role: "maker".into(), state: "waiting_for_b".into(), coin_a: "LTC".into(), coin_b: "RDD".into(), amount_a_units: 1, amount_b_units: 5, status: "Waiting".into(), progress_percent: 40, deadline: None, user_action: None, finished: false, reason: None, sides: vec![], steps: vec![] } };
+    let push = |seq: u64| dex_node::SwapPush { kind: "event".into(), swap_id: "ab".repeat(32), seq: Some(seq), entry: Some("tick".into()), message: None, info: dex_node::SwapInfo { swap_id: "ab".repeat(32), role: "maker".into(), state: "waiting_for_b".into(), coin_a: "LTC".into(), coin_b: "RDD".into(), amount_a_units: 1, amount_b_units: 5, status: "Waiting".into(), progress_percent: 40, deadline: None, user_action: None, finished: false, reason: None, sides: vec![], watchers: None, steps: vec![] } };
     h.node.inject_swap_push(push(1));
     assert_eq!(tokio::time::timeout(Duration::from_secs(3), news.next()).await.unwrap().unwrap().unwrap()["seq"], 1, "before the revoke the news arrives");
 

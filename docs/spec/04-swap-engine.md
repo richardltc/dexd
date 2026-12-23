@@ -25,7 +25,7 @@ The happy path: the maker funds HTLC_A. The taker waits for N_A confirmations, t
 All times are Unix seconds, compared against the relevant chain's time (MTP or tip time, per params) **and** the local clock. Always use whichever is more conservative.
 
 - `conf_time(c) = min_confirmations(c) × target_block_secs(c)`.
-- **[default]** `T2 = t0 + max(12h, 4 × (conf_time(A) + conf_time(B)))` and `T1 = T2 + max(12h, 4 × conf_time(A))`, where `t0` is the time of acceptance.
+- **[default]** `T2 = t0 + max(12h, 4 × (conf_time(A) + conf_time(B)))` and `T1 = T2 + max(48h, 4 × conf_time(A))`, where `t0` is the time of acceptance. (Until 0.2.0 the gap was 12h; takers still accept 12h or more. See [10-swap-watchers.md](10-swap-watchers.md).)
 - **Taker lock deadline:** the taker funds HTLC_B only if `now_B < T2 − max(6h, 3 × conf_time(B))` and `T1 − T2 ≥ 12h`. Otherwise it aborts; nothing of the taker's is at risk, and the maker refunds after T1.
 - **Maker claim deadline:** the maker claims HTLC_B (revealing the secret) only if `now_B < T2 − max(3h, 3 × conf_time(B))`. If it is later than that, the maker **must not reveal** the secret. It refunds HTLC_A after T1 instead, and the taker refunds HTLC_B after T2.
 - **Taker claim:** as soon as the secret is seen, even unconfirmed, the taker claims HTLC_A. If the claim has not confirmed after 3 × `target_block_secs(A)`, rebroadcast it with a 50% higher fee rate (re-signed; the taker holds the key). Repeat until it confirms or T1 passes.

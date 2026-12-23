@@ -133,6 +133,7 @@ fn env(dir: &std::path::Path, who: u8, wallet: Arc<FakeWallet>, a: &MockBackend,
         transport: Arc::new(Wire(to)),
         clock: Arc::new(move || c.load(Ordering::SeqCst)),
         copy_dir: Some(dir.join(format!("copies{who}"))),
+        guard: None,
     })
 }
 

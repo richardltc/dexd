@@ -165,7 +165,7 @@ impl World {
         b.chain_time = self.chains[1].time;
         a.paused = self.paused[0];
         b.paused = self.paused[1];
-        StepContext { now: self.now, a, b }
+        StepContext { now: self.now, a, b, hold_lock: false }
     }
 
     fn chain_mut(&mut self, side: Side) -> &mut Chain {

@@ -83,6 +83,8 @@ pub struct StepContext {
     pub now: u32,
     pub a: SideCtx,
     pub b: SideCtx,
+    /// The taker must not lock its coins yet: no other dexd has taken on watching this swap so far.
+    pub hold_lock: bool,
 }
 
 impl StepContext {
@@ -581,7 +583,10 @@ fn advance(st: &mut SwapState, ctx: &StepContext, actions: &mut Vec<Action>) {
                 } else if !a_still_good {
                     abort(st, actions, "the maker's coins are no longer safely locked", true);
                 } else if let Some(raw) = tx {
-                    want_broadcast(st, ctx, Side::B, &raw, actions);
+                    // signed and saved, but it only leaves once the swap's watchers have what they need
+                    if !ctx.hold_lock {
+                        want_broadcast(st, ctx, Side::B, &raw, actions);
+                    }
                 } else {
                     want_build(st, ctx, BuildPurpose::FundB, None, actions);
                 }

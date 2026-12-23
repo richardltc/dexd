@@ -152,7 +152,7 @@ Until the peer network exists (M5), two dexd instances exchange swap messages by
 | `swaps.events` | `swap_id`, `after?` | `{events: [{seq, entry}], next}`. The saved steps of the swap after sequence number `after` (default: all), oldest first. Pass `next` back to get only what is new. This is polling; `swaps.subscribe` pushes the same news over a WebSocket. |
 | `swaps.outbox` | | `{swap_id, message}[]`. Takes the queued messages. |
 
-`SwapInfo`: `swap_id`, `role` (`maker` or `taker`), `state` (a short fixed name such as `waiting_for_b`, `claiming_b`, `completed`, `refunded`, `aborted`), `coin_a`, `coin_b`, `amount_a_units`, `amount_b_units`, `status` (plain English), `progress_percent`, `deadline` (Unix time by which dexd must be online), `user_action`, `finished`, `reason`.
+`SwapInfo`: `swap_id`, `role` (`maker` or `taker`), `state` (a short fixed name such as `waiting_for_b`, `claiming_b`, `completed`, `refunded`, `aborted`), `coin_a`, `coin_b`, `amount_a_units`, `amount_b_units`, `status` (plain English), `progress_percent`, `deadline` (Unix time by which dexd must be online), `user_action`, `finished`, `reason`, `watchers` (how many other dexds are ready to finish this swap for you; absent when it does not apply, see `watch.status`).
 
 Error codes: 1300 `SwapsActive` (`wallet.lock` while a swap runs that still needs the wallet; swaps whose claim and refund were signed ahead of time do not block it), 1301 `SwapNotFound`, 1302 `InvalidSwapMessage`, 1303 `SwapNotPossible`.
 
@@ -166,6 +166,16 @@ The peer network listens on `[p2p] listen` in `dexd.toml` (default `/ip4/0.0.0.0
 | `net.connect` | `address` (`203.0.113.5:7651`, or a full address ending in `/p2p/<peer id>`, which also checks who answers) | The peer's id. Connects now. A dexd on another network (mainnet, testnet, regtest) is refused. |
 
 When swaps are sent over the network, only messages from a swap's own counterparty are accepted. Messages are acknowledged by the peer; sending retries for 2 minutes in the background.
+
+## watch.*
+
+In a swap, whoever locks second must be running to finish it. Before its coins leave, dexd hands the claim and the refund, already signed, to two other dexds. See `[watch]` in `dexd.toml` and [the design](spec/10-swap-watchers.md).
+
+| Method | Params | Result |
+|---|---|---|
+| `watch.status` | | `{serving, swaps, max_swaps, required, wanted}`: whether this dexd watches other people's swaps, how many it is watching now and takes at most, whether your own swaps must have watchers before your coins are locked, and how many each looks for. |
+
+With `[watch] require = true`, starting a swap fails with 1303 `SwapNotPossible` when two watchers cannot be found. Nothing has been started then.
 
 ## update.*
 

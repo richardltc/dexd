@@ -201,8 +201,9 @@ async fn the_taker_gets_its_reddcoin_back_when_the_maker_vanishes() {
         assert!(t.elapsed() < Duration::from_secs(120), "the taker never locked: maker {} taker {}", state(&w.maker, &id), state(&w.taker, &id));
         carry(&w, true).await;
         w.ltc.rpc("generatetoaddress", json!([1, w.maker_ltc]));
-        // one RDD block makes the taker's contract count as locked; the maker needs several before it claims
-        if state(&w.taker, &id) == "funding_b" {
+        // one RDD block makes the taker's contract count as locked; the maker needs several before it claims, so only that
+        // one is mined
+        if state(&w.taker, &id) == "funding_b" && w.rdd.rpc("getrawmempool", json!([])).as_array().is_some_and(|m| !m.is_empty()) {
             let _ = w.rdd.try_rpc("generatetoaddress", json!([1, w.maker_rdd]));
         }
         tokio::time::sleep(Duration::from_secs(1)).await;

@@ -1,0 +1,75 @@
+# Swaps on the phone (approved 2026-12-23; not built)
+
+**Build order (user, 2026-12-23):** first, in the desktop dexd, watchers and a longer gap between the refund times
+([10-swap-watchers.md](10-swap-watchers.md)); then the reversed order for phones described here.
+
+The phone runs dexd's own swap engine (`dex-swap` through `dex-node`) and talks to the other side as any dexd does.
+Stage one is **taking an offer** ("Swap now"). Publishing offers comes later.
+
+**Requirement (user, 2026-12-23): it must not be possible for anyone to lose coins.**
+
+## The change that makes it safe: the phone locks first
+
+In dexd today the offer's publisher (maker) locks first and holds the secret. Whoever locks second must be running to
+claim once the secret appears, or loses. A phone cannot promise that. So when a phone takes an offer the order is
+reversed: **the phone locks first and holds the secret; the maker's dexd locks second.** In the engine the phone plays
+today's maker part and the desktop plays today's taker part; the agreement messages need to be new.
+
+Nobody can learn the secret unless the phone itself chooses to claim, while it is awake. Until then a switched-off
+phone only delays things: the maker gets its coins back after T2, and the phone can take its own back after T1, a day
+later or a month later.
+
+| When the phone switches off | What happens | Coins lost |
+|---|---|---|
+| Before locking | The swap lapses | None |
+| While sending its lock | The saved transaction is sent again, or nothing was locked | None |
+| After locking, before claiming | Both sides take their own coins back | None |
+| Just after sending its claim | The claim is already on the network | None, see below |
+
+T2 (the maker's refund) is about 12 h ahead and T1 (the phone's) about 60 h.
+
+## What is left, said plainly
+
+No swap of this kind can rule out every loss. It depends on each claim reaching the chain before the other refund:
+
+- **The phone's claim must confirm before T2.** It is only sent with at least 3 h to spare, at a fee that can be
+  raised, and kept up until confirmed. It could still fail if the chain jammed for hours.
+- **The maker's dexd must claim before T1** (about 48 h after T2) once the secret is out. This is the duty every dexd
+  taker has today. If it stays off that long, its two watchers claim for it; coins are lost only if they all fail.
+- **A chain that is rewritten** deeper than the confirmations waited for breaks any swap.
+
+## A watcher, as a backstop (no longer required)
+
+A dexd that stays on may be given the phone's signed transactions, fixed to the phone's own addresses, with no key:
+its refund (so the coins come back even if the phone is destroyed) and its claim, at several fee levels, once the phone
+has sent it. It never claims on its own, because that would reveal the secret. It must keep sending until confirmed.
+
+The phone's recovery words alone do not describe a swap's contract, so **the refund must be kept somewhere off the
+phone before locking** (a watcher, or a file the user saves). Otherwise a lost phone means lost coins.
+
+## The price
+
+- Whoever holds the secret can wait and decide whether to finish, as prices move. Today that is the maker; here it is
+  the phone. Makers need a setting to accept phone takers, and may want shorter times.
+- A phone whose swap fails waits about two and a half days for its own coins.
+- **Phone swaps start with a size limit.** The amount is still to be decided.
+- A phone that walks away leaves the maker's coins tied up until T2.
+
+## Stages (each tested on regtest before the next)
+
+1. **Reversed swap between two desktop-style nodes**, in the engine. Kill either side at every step: each run must end
+   with both sides paid or both refunded.
+2. **Engine in the app**, the same tests with the app killed. No real coins.
+3. **The off-phone refund and the watcher.** Tests: phone destroyed; watcher restarted; fee spike; reorg.
+4. **Screens, a notification and Android's foreground service**, tried on a real phone with the screen off.
+5. **Small real swaps**, LTC with RDD or DIVI. Only then switched on by default.
+
+## Decided (user, 2026-12-23)
+
+1. When a phone takes an offer, the phone locks first.
+2. Its refund is kept off the phone before it locks: with a watcher, or in a file the user saves.
+3. No publishing of offers from the phone for now.
+4. Whoever locks second has at least two watchers, and about 48 h between the refund times.
+5. A size limit on phone swaps at first. **Open: how much.**
+
+This replaces the gateway watchtower in [08-mobile-gateway.md](08-mobile-gateway.md).

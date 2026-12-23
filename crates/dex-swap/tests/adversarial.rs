@@ -10,7 +10,7 @@ use proptest::prelude::*;
 
 fn ctx() -> StepContext {
     let (a, b) = side_ctx_defaults();
-    StepContext { now: T0, a, b }
+    StepContext { now: T0, a, b, hold_lock: false }
 }
 
 fn taker() -> SwapState {

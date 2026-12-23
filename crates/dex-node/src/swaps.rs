@@ -43,7 +43,7 @@ pub struct SwapHub {
     /// Proposals from other parties, waiting for the user to accept them. Nothing is locked for these.
     proposals: std::sync::Mutex<HashMap<SwapId, (Proposal, Option<PeerId>, std::time::Instant)>>,
     /// The counterparty of each swap that runs over the peer network. Only messages from this peer are accepted.
-    peers: std::sync::Mutex<HashMap<SwapId, PeerId>>,
+    pub(crate) peers: std::sync::Mutex<HashMap<SwapId, PeerId>>,
     outbox: std::sync::Mutex<VecDeque<OutMessage>>,
     /// Number of unfinished swaps (the wallet must stay unlocked while this is above zero).
     pub(crate) unfinished: std::sync::atomic::AtomicUsize,
@@ -129,6 +129,9 @@ pub struct SwapInfo {
     pub reason: Option<String>,
     /// What each side has put on its chain, as this dexd last saw it: coin A first, then coin B.
     pub sides: Vec<SwapSide>,
+    /// How many other dexds are watching this swap for you, ready to finish it if yours is off. Only while it matters: when
+    /// you lock second and your coins are about to be, or are, locked.
+    pub watchers: Option<u32>,
     /// The stages of this swap for a step display. Empty when there is nothing to show (a swap that never locked coins).
     pub steps: Vec<SwapStep>,
 }
@@ -206,6 +209,7 @@ fn info_of(rec: &dex_swap::exec::Record) -> SwapInfo {
         finished: s.finished,
         reason: st.reason.clone(),
         sides: sides_of(st),
+        watchers: None,
         steps: steps_of(st),
     }
 }
@@ -451,8 +455,9 @@ impl Node {
             b: Arc::new(b),
             wallet: Arc::new(NodeWallet(self.clone())),
             transport: Arc::new(Outbox(self.clone())),
-            clock: Arc::new(move || (unix_now() as u32).saturating_add(node.clock_offset.load(std::sync::atomic::Ordering::SeqCst))),
+            clock: Arc::new(move || node.swap_clock()),
             copy_dir: Some(self.settings.data_dir.join("swaps")),
+            guard: Some(Arc::new(crate::watcher::Guard(self.clone()))),
         }))
     }
 
@@ -541,6 +546,7 @@ impl Node {
         }
         for (id, _) in &done {
             active.remove(id);
+            self.forget_cover(id);
         }
         self.trades_queue(&completed);
         self.recount_swaps(&active);
@@ -606,6 +612,11 @@ impl Node {
                 self.set_swap_peer(&swap_id, peer_id, None)?;
             }
             None => {}
+        }
+        let other = self.swaps.peers.lock().unwrap_or_else(|e| e.into_inner()).get(&swap_id).copied();
+        if let Err(e) = self.check_watchers(coin_a, coin_b, other).await {
+            self.swaps.peers.lock().unwrap_or_else(|e| e.into_inner()).remove(&swap_id);
+            return Err(e);
         }
         let swap = when_wallet_free(|| Swap::propose(env.clone(), swap_id, order_id, coin_a, coin_b, a.0, b.0)).await?;
         let info = info_of(&swap.rec);
@@ -763,6 +774,9 @@ impl Node {
 
     /// Unfinished swaps without pre-signed spends cannot claim or refund while the wallet is locked: say so.
     fn with_lock_notice(&self, mut info: SwapInfo, needs_unlock: bool) -> SwapInfo {
+        if !info.finished {
+            info.watchers = parse_id(&info.swap_id).ok().and_then(|id| self.watchers_of(&id));
+        }
         if !info.finished && info.state != "proposed" && self.wallet_locked_now() && needs_unlock {
             info.user_action = Some("Unlock your wallet now. This swap cannot claim or refund all of its coins while the wallet is locked.".into());
         }
@@ -960,7 +974,12 @@ impl Node {
         tokio::spawn(async move {
             while let Some(r) = book_rx.recv().await {
                 let Some(n) = node.upgrade() else { break };
-                n.handle_book_request(r);
+                if matches!(r.data.first(), Some(&crate::watcher::REQ_WATCH | &crate::watcher::REQ_WATCH_ASK)) {
+                    // looks at the chains, so it must not hold up other requests
+                    tokio::spawn(n.handle_watch_request(r));
+                } else {
+                    n.handle_book_request(r);
+                }
             }
         });
         let node = Arc::downgrade(self);

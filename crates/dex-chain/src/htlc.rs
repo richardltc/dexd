@@ -211,23 +211,29 @@ pub fn presign_spend(p: &ChainParams, utxo: (OutPoint, Amount), h: &HtlcParams, 
 /// Finishes a spend signed ahead of time. Checks the signature and the secret first, so a damaged or swapped
 /// saved record can never produce a transaction that the network would reject or that pays someone else.
 pub fn complete_presigned(p: &ChainParams, skeleton: &Tx, value: Amount, sig: &[u8], h: &HtlcParams, secret: Option<&[u8; 32]>) -> Result<Tx, ChainError> {
-    if skeleton.inputs.len() != 1 || !skeleton.inputs[0].script_sig.is_empty() || !skeleton.inputs[0].witness.is_empty() {
-        return Err(ChainError::Htlc("the saved spend is not in the expected form"));
-    }
     if let Some(s) = secret
         && sha256::Hash::hash(s).to_byte_array() != h.secret_hash
     {
         return Err(ChainError::Htlc("the secret does not match the contract's hash"));
+    }
+    check_presigned(p, skeleton, value, sig, h, secret.is_some())?;
+    Ok(unlock(p, skeleton.clone(), sig, h, secret))
+}
+
+/// Is this spend, signed ahead of time by someone else, one the contract will accept (once the secret is put in, for a
+/// claim)? A watcher checks this without the key and without the secret.
+pub fn check_presigned(p: &ChainParams, skeleton: &Tx, value: Amount, sig: &[u8], h: &HtlcParams, claim: bool) -> Result<(), ChainError> {
+    if skeleton.inputs.len() != 1 || !skeleton.inputs[0].script_sig.is_empty() || !skeleton.inputs[0].witness.is_empty() {
+        return Err(ChainError::Htlc("the saved spend is not in the expected form"));
     }
     let (der, flag) = sig.split_last().map(|(f, d)| (d, *f)).ok_or(ChainError::Htlc("the saved signature is empty"))?;
     if flag != 0x01 {
         return Err(ChainError::Htlc("the saved signature has an unexpected type"));
     }
     let signature = bitcoin::secp256k1::ecdsa::Signature::from_der(der).map_err(|_| ChainError::Htlc("the saved signature is damaged"))?;
-    let key = if secret.is_some() { &h.recipient } else { &h.refund };
+    let key = if claim { &h.recipient } else { &h.refund };
     let digest = spend_digest(p, skeleton, &redeem_script(h), value);
-    Secp256k1::verification_only().verify_ecdsa(&Message::from_digest(digest), &signature, key).map_err(|_| ChainError::Htlc("the saved signature does not match the spend"))?;
-    Ok(unlock(p, skeleton.clone(), sig, h, secret))
+    Secp256k1::verification_only().verify_ecdsa(&Message::from_digest(digest), &signature, key).map_err(|_| ChainError::Htlc("the saved signature does not match the spend"))
 }
 
 /// Claim an HTLC output with the secret. `now` is the transaction time (used only by chains with `nTime`).
