@@ -109,6 +109,8 @@ class DexRustCore {
     this._chainsStop,
     this._checkCoinsJson,
     this._ownCoinsJson,
+    this._sendJson,
+    this._sentJson,
     this._peerOffersJson,
     this._walletScriptsJson,
     this._alloc,
@@ -132,6 +134,8 @@ class DexRustCore {
   final void Function() _chainsStop;
   final _QrRowsDart _checkCoinsJson;
   final _QrRowsDart _ownCoinsJson;
+  final _QrRowsDart _sendJson;
+  final _QrRowsDart _sentJson;
   final _StringFnDart _peerOffersJson;
   final _QrRowsDart _walletScriptsJson;
   final _AllocDart _alloc;
@@ -198,6 +202,12 @@ class DexRustCore {
             .asFunction<_QrRowsDart>(),
         lib
             .lookup<NativeFunction<_QrRowsNative>>('dex_own_coins_json')
+            .asFunction<_QrRowsDart>(),
+        lib
+            .lookup<NativeFunction<_QrRowsNative>>('dex_send_json')
+            .asFunction<_QrRowsDart>(),
+        lib
+            .lookup<NativeFunction<_QrRowsNative>>('dex_sent_json')
             .asFunction<_QrRowsDart>(),
         lib
             .lookup<NativeFunction<_StringFnNative>>('dex_peer_offers_json')
@@ -406,6 +416,10 @@ class DexRustCore {
     return jsonDecode(_readAndFreeCString(ptr, _free)) as Map<String, dynamic>;
   }
 
+  Map<String, dynamic>? send(String request) => _json(_sendJson, request);
+
+  Map<String, dynamic>? sent(String request) => _json(_sentJson, request);
+
   Map<String, dynamic>? walletScripts(String request) => _json(_walletScriptsJson, request);
 
   List<String> qrRows(String text) {
@@ -430,6 +444,12 @@ Future<Map<String, dynamic>?> ownCoinsInBackground(String request) =>
     Isolate.run(() => DexRustCore.tryOpen()?.ownCoins(request));
 Future<Map<String, dynamic>?> peerOffersInBackground() =>
     Isolate.run(() => DexRustCore.tryOpen()?.peerOffers());
+
+Future<Map<String, dynamic>?> sendInBackground(String request) =>
+    Isolate.run(() => DexRustCore.tryOpen()?.send(request));
+
+Future<Map<String, dynamic>?> sentInBackground(String request) =>
+    Isolate.run(() => DexRustCore.tryOpen()?.sent(request));
 
 Future<void> chainsStopInBackground() =>
     Isolate.run(() => DexRustCore.tryOpen()?.chainsStop());

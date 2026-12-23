@@ -206,6 +206,60 @@ impl Chains {
     }
 }
 
+/// How long a payment waits for connections before it is left to be retried.
+const SEND_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[derive(Serialize)]
+pub struct SendResult {
+    pub txid: String,
+    /// How many peers took it. 0: it is saved and will be tried again.
+    pub peers: usize,
+}
+
+impl Chains {
+    fn runtime(&self) -> Option<tokio::runtime::Handle> {
+        self.running.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(r, _)| r.handle().clone())
+    }
+}
+
+/// Saves a signed payment, then sends it to the coin's own network. Waits for a while, so call it off the screen's thread.
+pub fn send(coin: &str, tx_raw: &str) -> Result<SendResult, String> {
+    let chains = CHAINS.get().ok_or("the header check has not been started")?;
+    let coin: CoinId = coin.parse().map_err(|e: dex_types::UnknownCoin| e.to_string())?;
+    let p = params(coin, chains.network).ok_or("unsupported coin")?;
+    let tx = crate::outbox::record(&chains.dir, p, tx_raw, unix_now())?;
+    let began = std::time::Instant::now();
+    let mut peers = 0;
+    while peers == 0 && began.elapsed() < SEND_WAIT {
+        if let Some(handle) = chains.follower(coin, p)
+            && handle.status().peers > 0
+            && let Some(runtime) = chains.runtime()
+        {
+            peers = runtime.block_on(crate::outbox::deliver(&chains.dir, p, &handle, &tx));
+        }
+        if peers == 0 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }
+    Ok(SendResult { txid: tx.txid(p).to_string(), peers })
+}
+
+/// The payments still waiting (see `outbox::state`), trying again those that are due.
+pub fn sent(req: &crate::outbox::StateRequest) -> Result<crate::outbox::State, String> {
+    let chains = CHAINS.get().ok_or("the header check has not been started")?;
+    let coin: CoinId = req.coin.parse().map_err(|e: dex_types::UnknownCoin| e.to_string())?;
+    let p = params(coin, chains.network).ok_or("unsupported coin")?;
+    // no connections are made for a coin with nothing to send
+    let handle = if crate::outbox::any(&chains.dir, p) { chains.follower(coin, p) } else { None };
+    let retry = |tx: dex_chain::Tx| {
+        if let (Some(handle), Some(runtime)) = (handle.clone(), chains.runtime()) {
+            let dir = chains.dir.clone();
+            runtime.spawn(async move { crate::outbox::deliver(&dir, p, &handle, &tx).await });
+        }
+    };
+    crate::outbox::state(&chains.dir, p, handle.as_ref(), req, unix_now(), retry)
+}
+
 /// The offers other dexd users make, heard directly from them (see `peers`).
 pub fn peer_offers() -> Result<crate::peers::PeersResult, String> {
     let chains = CHAINS.get().ok_or("the header check has not been started")?;

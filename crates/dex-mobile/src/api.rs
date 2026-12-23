@@ -229,7 +229,8 @@ pub fn build_signed_payment(req: BuildPaymentRequest) -> Result<SignedPaymentRes
     let amount_val: u64 = req.amount_units.parse().map_err(|_| "invalid amount_units".to_string())?;
     let fee_per_kb = match req.fee_per_kb_units {
         Some(ref s) if !s.trim().is_empty() => Amount(s.parse().map_err(|_| "invalid fee_per_kb_units".to_string())?),
-        _ => p.min_relay_fee_per_kb,
+        // as dexd pays: the coin's standard rate, never below what the network relays
+        _ => p.default_fee_per_kb.max(p.min_relay_fee_per_kb),
     };
 
     let mut wallet_utxos: Vec<WalletUtxo> = Vec::with_capacity(req.utxos.len());

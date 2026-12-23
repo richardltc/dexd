@@ -247,6 +247,32 @@ pub unsafe extern "C" fn dex_own_coins_json(req_json: *const c_char) -> *mut c_c
     }
 }
 
+/// Saves and sends a signed payment (JSON `{coin, tx_raw}`). Returns `{"txid", "peers"}` or `{"error"}`, or null. Waits
+/// for the network. Caller must free with `dex_string_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dex_send_json(req_json: *const c_char) -> *mut c_char {
+    let Some(raw) = (unsafe { from_c_str(req_json) }) else { return ptr::null_mut() };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else { return ptr::null_mut() };
+    let (Some(coin), Some(tx_raw)) = (v["coin"].as_str(), v["tx_raw"].as_str()) else { return ptr::null_mut() };
+    let reply = match crate::chains::send(coin, tx_raw) {
+        Ok(r) => serde_json::to_string(&r).ok(),
+        Err(e) => Some(serde_json::json!({ "error": e }).to_string()),
+    };
+    reply.map_or(ptr::null_mut(), into_c_string)
+}
+
+/// The payments still waiting to be confirmed (JSON `StateRequest`). Returns a JSON `State`, or null on failure. Caller
+/// must free with `dex_string_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dex_sent_json(req_json: *const c_char) -> *mut c_char {
+    let Some(raw) = (unsafe { from_c_str(req_json) }) else { return ptr::null_mut() };
+    let result = serde_json::from_str(&raw).ok().and_then(|req| crate::chains::sent(&req).ok());
+    match result.and_then(|r| serde_json::to_string(&r).ok()) {
+        Some(json) => into_c_string(json),
+        None => ptr::null_mut(),
+    }
+}
+
 /// Trial: starts the phone's own dexd peer connections if need be and returns a JSON `PeersResult` with the offers heard
 /// so far, or null on failure. Caller must free with `dex_string_free`.
 #[unsafe(no_mangle)]

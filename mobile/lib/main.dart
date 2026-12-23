@@ -155,7 +155,10 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
     _initAppState();
     _balanceTimer = Timer.periodic(
       const Duration(seconds: 30),
-      (_) => _refreshBalances(),
+      (_) {
+        unawaited(_refreshBalances());
+        unawaited(_retrySent());
+      },
     );
     _askPeers();
     _peersTimer = Timer.periodic(const Duration(seconds: 5), (_) => _askPeers());
@@ -486,7 +489,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
           _confirmedUtxos = {..._confirmedUtxos, ticker: result.checked};
           _confirmedBalances = {..._confirmedBalances, ticker: _sum(result.checked)};
           _pendingBalances = {..._pendingBalances, ticker: _sum(result.unchecked)};
-          if (result.unchecked.isEmpty) _remember(ticker, _sum(result.checked));
+          if (result.unchecked.isEmpty && !result.note.startsWith('A payment')) _remember(ticker, _sum(result.checked));
           if (rescan && highestUsed > currentIdx) {
             _addressIndexes = {..._addressIndexes, ticker: highestUsed};
             _addresses = {
@@ -570,7 +573,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       if (tooOld > 0) '$tooOld coin(s) are too old for this app to check. Spend them with dexd on a computer.',
     ].join(' ');
     final result = (checked: checked, unchecked: unchecked, waiting: waiting, note: note);
-    return _addOwnScan(ticker, utxos, result);
+    return _holdSent(ticker, await _addOwnScan(ticker, utxos, result));
   }
 
   /// Sets what the gateway says beside what this phone read from the chain itself. Once the reading is done, its list
@@ -692,7 +695,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
           _confirmedUtxos = {..._confirmedUtxos, ticker: checked};
           _confirmedBalances = {..._confirmedBalances, ticker: _sum(checked)};
           _pendingBalances = {..._pendingBalances, ticker: _sum(result.unchecked)};
-          if (result.unchecked.isEmpty) _remember(ticker, _sum(checked));
+          if (result.unchecked.isEmpty && !result.note.startsWith('A payment')) _remember(ticker, _sum(checked));
         });
       }
     } finally {
@@ -1184,19 +1187,64 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
     });
   }
 
+  /// Sends a signed payment straight to the coin's network. It is saved first, and sent again until it is confirmed.
   Future<String> _broadcastTx(String coin, String txRawHex) async {
-    final uri = Uri.tryParse(_gatewayUrl.trim());
-    if (uri == null || !uri.hasScheme || uri.host.isEmpty) {
-      throw StateError('Configure a valid gateway URL in Settings first.');
+    final reply = await sendInBackground(jsonEncode({'coin': coin, 'tx_raw': txRawHex}));
+    if (reply == null) throw StateError('The payment could not be sent.');
+    final error = reply['error'] as String?;
+    if (error != null) throw StateError(error);
+    // at once, so the same coins are not offered again before the next refresh
+    final held = await _holdSent(coin, (checked: _confirmedUtxos[coin] ?? const [], unchecked: const [], waiting: 0, note: ''));
+    if (mounted) {
+      setState(() {
+        _checkNotes = {..._checkNotes, coin: held.note};
+        _confirmedUtxos = {..._confirmedUtxos, coin: held.checked};
+        _confirmedBalances = {..._confirmedBalances, coin: _sum(held.checked)};
+      });
     }
-    final client = GatewayClient(endpoint: uri, pin: _gatewayPin);
-    try {
-      final txid = await client.chainBroadcast(coin, txRawHex);
-      unawaited(_refreshBalances());
-      return txid;
-    } finally {
-      client.close();
+    unawaited(_refreshBalances());
+    // saved either way: it must never look as if it failed, or it would be paid twice
+    return (reply['peers'] as num).toInt() == 0
+        ? 'Payment saved. It will be sent when the $coin network is reached. Do not send it again.'
+        : 'Sent $coin · txid ${(reply['txid'] as String).substring(0, 12)}…';
+  }
+
+  /// Tries again any payment still waiting, also while the wallet is locked.
+  Future<void> _retrySent() async {
+    if (_inBackground || _walletWords != null) return; // unlocked: the balance refresh does it
+    for (final (ticker, _) in _supportedCoins) {
+      await sentInBackground(jsonEncode({'coin': ticker, 'own_scripts': <String>[]}));
     }
+  }
+
+  /// Takes out the coins that payments still waiting have spent, and says what is on its way.
+  Future<_Checked> _holdSent(String ticker, _Checked found) async {
+    final scripts = _scripts[ticker];
+    if (scripts == null) return found;
+    String outpoint(GatewayUtxo u) => '${u.txid}:${u.vout}';
+    final state = await sentInBackground(jsonEncode({
+      'coin': ticker,
+      'own_scripts': [...scripts.$1, ...scripts.$2],
+      'listed': [...found.checked, ...found.unchecked].map(outpoint).toList(),
+    }));
+    final waiting = (state?['waiting'] as num?)?.toInt() ?? 0;
+    if (waiting == 0) return found;
+    final spent = (state!['spent'] as List<dynamic>).cast<String>().toSet();
+    final change = BigInt.parse(state['change_units'] as String);
+    final note = [
+      (state['undelivered'] as num).toInt() > 0
+          ? 'A payment is saved and waiting to reach the $ticker network.'
+          : 'A payment is waiting to be confirmed.',
+      if (change > BigInt.zero) '${formatUnits(change)} $ticker comes back to you when it is.',
+      found.note,
+    ].where((t) => t.isNotEmpty).join(' ');
+    return (
+      checked: found.checked.where((u) => !spent.contains(outpoint(u))).toList(),
+      unchecked: found.unchecked.where((u) => !spent.contains(outpoint(u))).toList(),
+      // confirmation is picked up by the regular refresh
+      waiting: found.waiting,
+      note: note,
+    );
   }
 
   @override
@@ -1343,6 +1391,9 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
 }
 
 enum _SwapMode { now, offer }
+
+/// Inside the app a txid is in the byte order of the wire; people and block explorers write it the other way round.
+String _shownTxid(String wire) => [for (var i = wire.length - 2; i >= 0; i -= 2) wire.substring(i, i + 2)].join();
 
 /// "as of 14:05" today, "as of 22 Dec 14:05" before.
 String _asOf(int seconds) {
@@ -2226,7 +2277,7 @@ class _WalletTab extends StatelessWidget {
                         ],
                         const SizedBox(height: 6),
                         Text(
-                          'txid: ${preview!.txid}',
+                          'txid: ${_shownTxid(preview!.txid)}',
                           style: const TextStyle(fontFamily: 'monospace', fontSize: 11),
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis,
@@ -2258,11 +2309,11 @@ class _WalletTab extends StatelessWidget {
                                     errorText = null;
                                   });
                                   try {
-                                    final txid = await onBroadcastTx(ticker, preview!.txRaw);
+                                    final txid = await onBroadcastTx(ticker, preview!.txRaw); // what to tell the user
                                     if (!ctx.mounted) return;
                                     Navigator.pop(ctx);
                                     ScaffoldMessenger.of(context).showSnackBar(
-                                      SnackBar(content: Text('Sent $ticker · txid ${txid.substring(0, 12)}…')),
+                                      SnackBar(content: Text(txid), duration: const Duration(seconds: 6)),
                                     );
                                   } catch (e) {
                                     setSheetState(() {
@@ -2639,7 +2690,7 @@ class _WalletTab extends StatelessWidget {
                     ),
                   ),
                   subtitle: Text(
-                    '${tx.txid.length > 12 ? tx.txid.substring(0, 12) : tx.txid}… · ${tx.confirmations} ${tx.confirmations == 1 ? 'conf' : 'confs'}',
+                    '${tx.txid.length > 12 ? _shownTxid(tx.txid).substring(0, 12) : tx.txid}… · ${tx.confirmations} ${tx.confirmations == 1 ? 'conf' : 'confs'}',
                     style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
                   ),
                 ),

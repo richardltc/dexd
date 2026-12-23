@@ -5,6 +5,7 @@
 
 use dex_chain::address::Address;
 use dex_chain::params;
+use dex_mobile::api::{BuildPaymentRequest, PaymentUtxoInput, build_signed_payment};
 use dex_mobile::own::{ScanRequest, ScanResult, scan};
 use dex_spv::{SyncConfig, SyncHandle};
 use dex_testnodes::Node;
@@ -88,6 +89,20 @@ async fn run(coin: CoinId, env: &str, port: u16, extra: &[&str]) {
     let r = finished(&handle, dir.path(), &request, 1).await;
     assert_eq!((r.coins[0].value_units.as_str(), r.coins[0].confirmations, r.older_not_read), ("100000000", 1, false));
     assert_eq!(r.coins[0].script, script(0));
+    // what the scan hands over must be spendable by the app's own payment builder as it stands
+    let found = &r.coins[0];
+    build_signed_payment(BuildPaymentRequest {
+        words: WORDS.into(),
+        coin: coin.ticker().into(),
+        network: net.name().into(),
+        to_address: address(1),
+        amount_units: "50000000".into(),
+        utxos: vec![PaymentUtxoInput { txid: found.txid.clone(), vout: found.vout, prev_tx_raw: found.tx_raw.clone() }],
+        max_receive_index: 1,
+        max_change_index: 0,
+        fee_per_kb_units: None,
+    })
+    .expect("a scanned coin can be spent");
 
     // a coin paid while running is found
     pay(1);

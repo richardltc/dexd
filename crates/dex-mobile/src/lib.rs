@@ -8,6 +8,7 @@
 pub mod api;
 pub mod backend;
 pub mod chains;
+pub mod outbox;
 pub mod own;
 pub mod peers;
 pub mod ffi;

@@ -118,7 +118,7 @@ pub async fn remember_block(handle: &SyncHandle, height: u32) {
         for tx in &block.txs {
             let txid = tx.txid(p);
             if handle.outputs().iter().any(|u| u.outpoint.txid == txid) {
-                raw.insert(txid.to_string(), hex::encode(tx.serialize(p)));
+                raw.insert(hex::encode(txid.0), hex::encode(tx.serialize(p)));
             }
         }
     }
@@ -186,7 +186,8 @@ pub fn scan(p: &'static ChainParams, handle: &SyncHandle, dir: &Path, floor: u32
         .into_iter()
         .filter(|u| scripts.contains(&u.script_pubkey))
         .map(|u| {
-            let txid = u.outpoint.txid.to_string();
+            // in the byte order of the wire, as the gateway and the payment builder write them
+            let txid = hex::encode(u.outpoint.txid.0);
             let unknown = !known.contains(format!("{txid}:{}", u.outpoint.vout).as_str());
             let tx_raw = if unknown { raw.get(&txid).cloned().unwrap_or_default() } else { String::new() };
             if unknown && tx_raw.is_empty() {
