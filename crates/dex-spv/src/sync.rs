@@ -415,6 +415,19 @@ impl SyncHandle {
         if ok == 0 { Err(SpvError::Timeout("any peer asking for the transaction")) } else { Ok(ok) }
     }
 
+    /// Listens for unconfirmed payments to `scripts` until the result is dropped. It downloads what the network is
+    /// announcing, so it is for while someone is waiting for a payment. Payments announced before are not seen. Must be
+    /// called inside the runtime.
+    pub fn listen(&self, scripts: Vec<bitcoin::ScriptBuf>) -> Listening {
+        let heard = Arc::new(Heard::default());
+        let scripts = Arc::new(scripts.into_iter().collect::<HashSet<_>>());
+        let mut tasks = tokio::task::JoinSet::new();
+        for slot in 0..LISTEN_PEERS {
+            tasks.spawn(listen_worker(self.shared.clone(), heard.clone(), scripts.clone(), slot));
+        }
+        Listening { heard, _tasks: tasks }
+    }
+
     /// The lowest block the scan can read: the chain's checkpoint.
     pub fn scan_floor(&self) -> u32 {
         lock(&self.shared.chain).base_height()
@@ -531,6 +544,40 @@ pub fn spawn(params: &'static ChainParams, cfg: SyncConfig) -> SyncHandle {
     SyncHandle { params, shared }
 }
 
+/// One connection of a listener, to a peer of its own network group, moving on when it fails.
+async fn listen_worker(s: Arc<Shared>, heard: Arc<Heard>, scripts: Arc<HashSet<bitcoin::ScriptBuf>>, slot: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut next = slot;
+    loop {
+        let mut free: Vec<(u64, SocketAddr)> = lock(&s.peers).iter().map(|(a, v)| (v.group, *a)).collect();
+        free.sort();
+        free.dedup_by_key(|(g, _)| *g);
+        // the workers start at different places and step past each other, so they use different groups
+        let Some(&(_, addr)) = free.get(next % free.len().max(1)) else {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
+        };
+        next += LISTEN_PEERS;
+        if let Ok(mut peer) = Peer::connect_with(addr, s.params, Duration::from_secs(600), true).await {
+            heard.connected.fetch_add(1, Relaxed);
+            let take = |tx: dex_chain::Tx| {
+                let value = tx.outputs.iter().filter(|o| scripts.contains(&o.script_pubkey)).fold(0u64, |t, o| t.saturating_add(o.value.0));
+                if value == 0 {
+                    return;
+                }
+                let found = Incoming { txid: tx.txid(s.params), value };
+                let mut list = lock(&heard.found);
+                if list.len() < MAX_INCOMING && !list.contains(&found) {
+                    list.push(found);
+                }
+            };
+            let _ = mempool_session(&s, &mut peer, &heard.asked, take).await;
+            heard.connected.fetch_sub(1, Relaxed);
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
 /// Watches the transactions peers announce for spends of outputs we watch (swap contracts above all), on a connection of
 /// its own that asks the peer to relay. Best effort: if no peer relays, spends are still found when they are mined.
 async fn mempool_task(s: Arc<Shared>) {
@@ -570,7 +617,17 @@ async fn mempool_worker(s: Arc<Shared>, in_use: Arc<Mutex<HashSet<u64>>>, slot: 
         match Peer::connect_with(addr, s.params, Duration::from_secs(600), true).await {
             Ok(mut peer) => {
                 tracing::debug!("{coin}: watching the mempool through {addr}");
-                if let Err(e) = mempool_session(&s, &mut peer, group).await {
+                // each connection has its own: the spends kept are told apart by who announced them
+                let asked = Mutex::new(Asked::default());
+                let take = |tx: dex_chain::Tx| {
+                    let txid = tx.txid(s.params);
+                    let scan = lock(&s.scan);
+                    let kept = lock(&s.mempool).consider(&tx, txid, group, |script| scan.is_watched(script), |op| scan.utxos.get(op).is_some_and(|u| u.spent.is_none()), u64::from(s.now()));
+                    if kept {
+                        tracing::debug!("{}: unconfirmed spend of a watched output: {txid}", s.params.coin.ticker());
+                    }
+                };
+                if let Err(e) = mempool_session(&s, &mut peer, &asked, take).await {
                     tracing::debug!("{coin}: mempool watch on {addr} ended: {e}");
                 }
             }
@@ -581,11 +638,68 @@ async fn mempool_worker(s: Arc<Shared>, in_use: Arc<Mutex<HashSet<u64>>>, slot: 
     }
 }
 
-/// Reads announcements from one peer until the connection fails.
-async fn mempool_session(s: &Arc<Shared>, peer: &mut Peer, group: u64) -> Result<(), SpvError> {
+/// Announced transactions already asked for, the oldest forgotten first.
+#[derive(Default)]
+struct Asked {
+    ids: HashSet<Hash32>,
+    order: std::collections::VecDeque<Hash32>,
+}
+
+impl Asked {
+    fn note(&mut self, id: Hash32) -> bool {
+        if !self.ids.insert(id) {
+            return false;
+        }
+        self.order.push_back(id);
+        if self.order.len() > 100_000
+            && let Some(old) = self.order.pop_front()
+        {
+            self.ids.remove(&old);
+        }
+        true
+    }
+}
+
+/// An unconfirmed payment to a script being listened for. Only that a peer announced it: nothing is checked, so it is
+/// something to show, never money to count.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Incoming {
+    pub txid: dex_chain::Txid,
+    pub value: u64,
+}
+
+/// The most payments one listener remembers.
+const MAX_INCOMING: usize = 50;
+/// Connections a listener keeps; they share what has been asked for, so each transaction is fetched once.
+const LISTEN_PEERS: usize = 2;
+
+#[derive(Default)]
+struct Heard {
+    asked: Mutex<Asked>,
+    found: Mutex<Vec<Incoming>>,
+    connected: std::sync::atomic::AtomicUsize,
+}
+
+/// Listening for unconfirmed payments (see `SyncHandle::listen`). Dropping it closes the connections.
+pub struct Listening {
+    heard: Arc<Heard>,
+    _tasks: tokio::task::JoinSet<()>,
+}
+
+impl Listening {
+    pub fn found(&self) -> Vec<Incoming> {
+        lock(&self.heard.found).clone()
+    }
+
+    /// How many peers are announcing to us now.
+    pub fn connected(&self) -> usize {
+        self.heard.connected.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// Reads announcements from one peer until the connection fails, handing each transaction to `take`.
+async fn mempool_session(s: &Arc<Shared>, peer: &mut Peer, asked: &Mutex<Asked>, mut take: impl FnMut(dex_chain::Tx)) -> Result<(), SpvError> {
     use crate::wire::{MSG_TX, parse_inv};
-    let mut seen: HashSet<Hash32> = HashSet::new();
-    let mut order: std::collections::VecDeque<Hash32> = std::collections::VecDeque::new();
     // at most this many transactions are fetched in a window of 10 seconds, so a busy network cannot swamp us
     let (mut window_start, mut fetched) = (Instant::now(), 0usize);
     let mut last_expire = Instant::now();
@@ -599,17 +713,8 @@ async fn mempool_session(s: &Arc<Shared>, peer: &mut Peer, group: u64) -> Result
                 }
                 let mut want = Vec::new();
                 for (kind, id) in items {
-                    if kind == MSG_TX && !seen.contains(&id) && want.len() < 100 && fetched + want.len() < 1500 {
+                    if kind == MSG_TX && want.len() < 100 && fetched + want.len() < 1500 && lock(asked).note(id) {
                         want.push(id);
-                    }
-                }
-                for id in &want {
-                    seen.insert(*id);
-                    order.push_back(*id);
-                    if order.len() > 100_000
-                        && let Some(old) = order.pop_front()
-                    {
-                        seen.remove(&old);
                     }
                 }
                 fetched += want.len();
@@ -620,12 +725,7 @@ async fn mempool_session(s: &Arc<Shared>, peer: &mut Peer, group: u64) -> Result
             "tx" => {
                 // a transaction we cannot read (extension blocks, formats we do not know) is simply not interesting
                 let Ok(tx) = dex_chain::Tx::deserialize(&m.payload, s.params) else { continue };
-                let txid = tx.txid(s.params);
-                let scan = lock(&s.scan);
-                let kept = lock(&s.mempool).consider(&tx, txid, group, |script| scan.is_watched(script), |op| scan.utxos.get(op).is_some_and(|u| u.spent.is_none()), u64::from(s.now()));
-                if kept {
-                    tracing::debug!("{}: unconfirmed spend of a watched output: {txid}", s.params.coin.ticker());
-                }
+                take(tx);
             }
             _ => {}
         }

@@ -53,12 +53,13 @@ async fn a_payment_is_saved_sent_held_back_and_let_go_once_confirmed() {
 
     let from = coin.outpoint.txid;
     let vout = coin.outpoint.vout;
+    let payee: String = node.rpc("getnewaddress", json!(["", "legacy"])).as_str().unwrap().into();
     // signed by the same code the app's Send button uses
     let built = build_signed_payment(BuildPaymentRequest {
         words: WORDS.into(),
         coin: "LTC".into(),
         network: net.name().into(),
-        to_address: node.rpc("getnewaddress", json!(["", "legacy"])).as_str().unwrap().into(),
+        to_address: payee.clone(),
         amount_units: "40000000".into(),
         utxos: vec![PaymentUtxoInput { txid: hex::encode(from.0), vout, prev_tx_raw: node.rpc("getrawtransaction", json!([from.to_string()])).as_str().unwrap().into() }],
         max_receive_index: 0,
@@ -68,7 +69,7 @@ async fn a_payment_is_saved_sent_held_back_and_let_go_once_confirmed() {
     .unwrap();
     // the node writes a txid the other way round from the wire
     let txid = dex_chain::Txid(<[u8; 32]>::try_from(hex::decode(&built.txid).unwrap()).unwrap()).to_string();
-    let raw = built.tx_raw;
+    let raw = built.tx_raw.clone();
 
     let dir = tempfile::tempdir().unwrap();
     let request = StateRequest {
@@ -83,8 +84,26 @@ async fn a_payment_is_saved_sent_held_back_and_let_go_once_confirmed() {
     let s = look();
     assert_eq!((s.waiting, s.undelivered, s.spent.clone()), (1, 1, vec![format!("{}:{vout}", hex::encode(from.0))]));
     assert!(s.change_units.parse::<u64>().unwrap() > 50_000_000, "the change is on its way back");
+    assert_eq!((s.payments[0].txid.as_str(), s.payments[0].paid_units.as_str()), (built.txid.as_str(), "40000000"));
 
+    // the payee, listening for it as the Receive screen does
+    let listening = handle.listen(vec![Address::parse(&payee, p).unwrap().script_pubkey()]);
+    for _ in 0..100 {
+        if listening.connected() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(listening.connected() > 0);
     assert_eq!(outbox::deliver(dir.path(), p, &handle, &tx).await, 1);
+    for _ in 0..300 {
+        if !listening.found().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(listening.found().iter().map(|i| (i.txid.to_string(), i.value)).collect::<Vec<_>>(), vec![(txid.clone(), 40_000_000)], "seen before it is mined");
+    drop(listening);
     assert_eq!(look().undelivered, 0);
     assert!(node.rpc("getrawmempool", json!([])).as_array().unwrap().iter().any(|t| t == &json!(txid)), "the node has it");
 

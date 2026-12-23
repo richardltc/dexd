@@ -89,6 +89,10 @@ async fn run(coin: CoinId, env: &str, port: u16, extra: &[&str]) {
     let r = finished(&handle, dir.path(), &request, 1).await;
     assert_eq!((r.coins[0].value_units.as_str(), r.coins[0].confirmations, r.older_not_read), ("100000000", 1, false));
     assert_eq!(r.coins[0].script, script(0));
+    // and it is in the phone's own history, with what it brought and when
+    let entry = &r.history[0];
+    assert_eq!((entry.txid.as_str(), entry.delta_units.as_str()), (r.coins[0].txid.as_str(), r.coins[0].value_units.as_str()));
+    assert!(entry.confirmations >= 1 && entry.time > 0);
     // what the scan hands over must be spendable by the app's own payment builder as it stands
     let found = &r.coins[0];
     build_signed_payment(BuildPaymentRequest {

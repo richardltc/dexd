@@ -41,6 +41,22 @@ pub struct OwnCoin {
     pub tx_raw: String,
 }
 
+/// A transaction that paid the wallet or spent its coins, as read from a block.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct OwnTx {
+    /// In the byte order of the wire, like `OwnCoin::txid`.
+    pub txid: String,
+    pub height: u32,
+    pub confirmations: u32,
+    /// What the wallet gained (or, negative, lost, the fee included), in the smallest unit.
+    pub delta_units: String,
+    /// The block's time; 0 if its header is not held.
+    pub time: u32,
+}
+
+/// The most transactions handed over for one coin, newest first.
+const MAX_HISTORY: usize = 25;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ScanResult {
     /// `starting`, `reading`, `done`, or `unsure` (peers disagree about the chain).
@@ -48,6 +64,8 @@ pub struct ScanResult {
     /// How much of the chain since the start has been read, 0 to 100.
     pub percent: u8,
     pub coins: Vec<OwnCoin>,
+    /// Empty until the state is `done` (or `unsure`): a half-read chain would show wrong amounts.
+    pub history: Vec<OwnTx>,
     /// The first block read: the phone says nothing about coins mined before it.
     pub from_height: u32,
     /// The wallet's date is older than this app reads back to: older coins are not seen.
@@ -56,7 +74,7 @@ pub struct ScanResult {
 
 impl ScanResult {
     pub(crate) fn starting() -> ScanResult {
-        ScanResult { state: "starting", percent: 0, coins: Vec::new(), from_height: 0, older_not_read: false }
+        ScanResult { state: "starting", percent: 0, coins: Vec::new(), history: Vec::new(), from_height: 0, older_not_read: false }
     }
 }
 
@@ -197,6 +215,23 @@ pub fn scan(p: &'static ChainParams, handle: &SyncHandle, dir: &Path, floor: u32
         })
         .collect();
     drop(raw);
+    let history = if done {
+        handle
+            .history()
+            .iter()
+            .rev()
+            .take(MAX_HISTORY)
+            .map(|r| OwnTx {
+                txid: hex::encode(r.txid.0),
+                height: r.height,
+                confirmations: verified.saturating_sub(r.height) + 1,
+                delta_units: (i128::from(r.received) - i128::from(r.sent)).to_string(),
+                time: handle.header_at(r.height).map_or(0, |h| h.time),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     if done {
         save(dir, p.coin, p.network, t);
     }
@@ -205,5 +240,5 @@ pub fn scan(p: &'static ChainParams, handle: &SyncHandle, dir: &Path, floor: u32
     for height in wanted_blocks {
         fetch(height);
     }
-    Ok(ScanResult { state: if unsure { "unsure" } else if done { "done" } else { "reading" }, percent, coins, from_height, older_not_read })
+    Ok(ScanResult { state: if unsure { "unsure" } else if done { "done" } else { "reading" }, percent, coins, history, from_height, older_not_read })
 }

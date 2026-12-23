@@ -42,11 +42,21 @@ pub struct StateRequest {
 pub struct State {
     /// Coins (`txid:vout`) spent by a payment that is waiting.
     pub spent: Vec<String>,
+    pub payments: Vec<Waiting>,
     /// What those payments send back to the wallet, in the smallest unit, as text.
     pub change_units: String,
     pub waiting: usize,
     /// Of those, how many no peer has taken yet.
     pub undelivered: usize,
+}
+
+/// One payment not yet confirmed, for the list of transactions.
+#[derive(Debug, Serialize)]
+pub struct Waiting {
+    pub txid: String,
+    /// What it pays to others (the fee not included).
+    pub paid_units: String,
+    pub sent_at: u64,
 }
 
 /// One reader and writer of the saved payments at a time.
@@ -155,6 +165,8 @@ pub fn state(dir: &Path, p: &ChainParams, handle: Option<&SyncHandle>, req: &Sta
             retry(tx.clone());
         }
         change = tx.outputs.iter().filter(|o| own.contains(&o.script_pubkey)).fold(change, |t, o| t.saturating_add(o.value.0));
+        let paid = tx.outputs.iter().filter(|o| !own.contains(&o.script_pubkey)).fold(0u64, |t, o| t.saturating_add(o.value.0));
+        state.payments.push(Waiting { txid: hex::encode(txid.0), paid_units: paid.to_string(), sent_at: s.sent_at });
         state.spent.extend(spent);
         state.waiting += 1;
         state.undelivered += usize::from(s.peers == 0);

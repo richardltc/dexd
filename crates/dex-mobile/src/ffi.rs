@@ -273,6 +273,21 @@ pub unsafe extern "C" fn dex_sent_json(req_json: *const c_char) -> *mut c_char {
     }
 }
 
+/// Listens, or stops listening, for unconfirmed payments (JSON `{coin, scripts, on}`). Returns a JSON `ListenResult`,
+/// or null on failure. Caller must free with `dex_string_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dex_listen_json(req_json: *const c_char) -> *mut c_char {
+    let Some(raw) = (unsafe { from_c_str(req_json) }) else { return ptr::null_mut() };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else { return ptr::null_mut() };
+    let Some(coin) = v["coin"].as_str() else { return ptr::null_mut() };
+    let scripts: Vec<String> = v["scripts"].as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect()).unwrap_or_default();
+    let result = crate::chains::listen(coin, &scripts, v["on"].as_bool().unwrap_or(false));
+    match result.ok().and_then(|r| serde_json::to_string(&r).ok()) {
+        Some(json) => into_c_string(json),
+        None => ptr::null_mut(),
+    }
+}
+
 /// Trial: starts the phone's own dexd peer connections if need be and returns a JSON `PeersResult` with the offers heard
 /// so far, or null on failure. Caller must free with `dex_string_free`.
 #[unsafe(no_mangle)]

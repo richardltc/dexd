@@ -161,6 +161,11 @@ pub fn stop() {
     let Some(chains) = CHAINS.get() else { return };
     crate::own::stop(&chains.dir, chains.network);
     crate::peers::stop();
+    {
+        let mut ears = EARS.lock().unwrap_or_else(|e| e.into_inner());
+        ears.gather();
+        ears.on = None;
+    }
     let Some((runtime, followers)) = chains.running.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
     for f in followers.lock().unwrap_or_else(|e| e.into_inner()).values() {
         if let Follower::Running(h) = f {
@@ -258,6 +263,70 @@ pub fn sent(req: &crate::outbox::StateRequest) -> Result<crate::outbox::State, S
         }
     };
     crate::outbox::state(&chains.dir, p, handle.as_ref(), req, unix_now(), retry)
+}
+
+/// An unconfirmed payment seen coming in.
+#[derive(Clone, Serialize)]
+pub struct Seen {
+    pub txid: String,
+    pub value_units: String,
+    /// When it was first seen, seconds since 1970.
+    pub at: u64,
+}
+
+#[derive(Serialize)]
+pub struct ListenResult {
+    /// A peer is announcing to us: a payment made now should be seen.
+    pub listening: bool,
+    pub seen: Vec<Seen>,
+}
+
+#[derive(Default)]
+struct Ears {
+    /// The one coin being listened for: its scripts, and the connections.
+    on: Option<(CoinId, Vec<String>, dex_spv::sync::Listening)>,
+    /// What has been heard, kept after listening ends until the app has it from a block.
+    seen: HashMap<CoinId, Vec<Seen>>,
+}
+
+impl Ears {
+    fn gather(&mut self) {
+        let Some((coin, _, listening)) = &self.on else { return };
+        let list = self.seen.entry(*coin).or_default();
+        let now = unix_now();
+        list.retain(|s| now.saturating_sub(s.at) < 24 * 3600);
+        for found in listening.found() {
+            let txid = hex::encode(found.txid.0);
+            if !list.iter().any(|s| s.txid == txid) {
+                list.push(Seen { txid, value_units: found.value.to_string(), at: now });
+            }
+        }
+    }
+}
+
+static EARS: std::sync::LazyLock<Mutex<Ears>> = std::sync::LazyLock::new(Default::default);
+
+/// While `on`, listens to the coin's network for payments to `scripts` that are not yet in a block. Returns what has been
+/// seen so far. It costs data, so the app asks only while its Receive screen is open.
+pub fn listen(coin: &str, scripts: &[String], on: bool) -> Result<ListenResult, String> {
+    let chains = CHAINS.get().ok_or("the header check has not been started")?;
+    let coin: CoinId = coin.parse().map_err(|e: dex_types::UnknownCoin| e.to_string())?;
+    let p = params(coin, chains.network).ok_or("unsupported coin")?;
+    let handle = if on { chains.follower(coin, p) } else { None };
+    let runtime = chains.runtime();
+    let mut ears = EARS.lock().unwrap_or_else(|e| e.into_inner());
+    ears.gather();
+    if !on {
+        ears.on = None;
+    } else if !ears.on.as_ref().is_some_and(|(c, s, _)| *c == coin && s == scripts)
+        && let (Some(handle), Some(runtime)) = (handle, runtime)
+    {
+        let wanted = scripts.iter().map(|s| hex::decode(s).map(bitcoin::ScriptBuf::from_bytes)).collect::<Result<_, _>>().map_err(|_| "a script is not hex")?;
+        let _inside = runtime.enter();
+        ears.on = Some((coin, scripts.to_vec(), handle.listen(wanted)));
+    }
+    let listening = ears.on.as_ref().is_some_and(|(c, _, l)| *c == coin && l.connected() > 0);
+    Ok(ListenResult { listening, seen: ears.seen.get(&coin).cloned().unwrap_or_default() })
 }
 
 /// The offers other dexd users make, heard directly from them (see `peers`).
