@@ -775,3 +775,7 @@ Follows `docs/pairing-proposal.md` and the choices of the same day. What exists 
 - **Found while preparing phone swaps; present in dexd up to and including 0.2.0**, for whoever locks first (today, the maker). With no connection at the moment of claiming, the engine still counted the claim as sent. Back online too late, it either showed the secret after its safe deadline, or, if the other side had already taken its coins back, ended as `Failed` and never refunded its own. Reproduced in `crates/dex-swap/tests/exec.rs` (cut off for 10 and for 20 hours) before it was fixed.
 - **Fixed:** see "Did the claim get out?" in `docs/spec/04-swap-engine.md`. Swaps saved by an older dexd are taken to have sent what they began to send, as before.
 - **Tests:** the first locker without a connection, and killed in the middle of any send (with the transaction getting out or not), at every few minutes of a swap and for up to 5 days: both paid or both refunded, always.
+
+## 2026-12-23: a wallet being read again is no longer taken for empty (0.2.1)
+
+- When dexd began to read its wallet again (new addresses to watch), it could for a moment take the empty wallet for a complete one, and a swap or payment was refused with "0 available". Nothing was locked and no coins were at risk. The check now looks at the reading itself; a swap waits up to 20 seconds for it. The fault is in 0.2.0.
