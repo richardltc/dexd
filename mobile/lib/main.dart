@@ -2881,6 +2881,75 @@ class _NetworkCard extends StatelessWidget {
   }
 }
 
+/// Trial: offers heard straight from other dexd users, with no gateway in between. Runs only once this is looked at.
+class _PeersCard extends StatefulWidget {
+  const _PeersCard();
+
+  @override
+  State<_PeersCard> createState() => _PeersCardState();
+}
+
+class _PeersCardState extends State<_PeersCard> {
+  Timer? _timer;
+  Map<String, dynamic>? _result;
+  bool _asking = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _ask();
+    _timer = Timer.periodic(const Duration(seconds: 5), (_) => _ask());
+  }
+
+  Future<void> _ask() async {
+    final state = WidgetsBinding.instance.lifecycleState;
+    // never restarts the connections behind the user's back
+    if (_asking || (state != null && state != AppLifecycleState.resumed)) return;
+    _asking = true;
+    try {
+      final result = await peerOffersInBackground();
+      if (mounted && result != null) setState(() => _result = result);
+    } finally {
+      _asking = false;
+    }
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final text = Theme.of(context).textTheme;
+    final peers = (_result?['peers'] as num?)?.toInt() ?? 0;
+    final offers = (_result?['offers'] as List<dynamic>? ?? const []).cast<Map<String, dynamic>>();
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('Direct from the dexd network (trial)', style: text.titleSmall),
+            const SizedBox(height: 6),
+            Text(
+              peers == 0 ? 'Connecting…' : 'Connected to $peers dexd ${peers == 1 ? 'peer' : 'peers'}, no gateway in between.',
+              style: text.bodySmall,
+            ),
+            if (peers > 0 && offers.isEmpty) Text('No offers heard yet.', style: text.bodySmall),
+            for (final o in offers)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text('${o['pair']}: ${o['summary']}', style: text.bodySmall),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _ActivityTab extends StatelessWidget {
   const _ActivityTab({required this.gatewayInfo, required this.offers});
 
@@ -2903,6 +2972,7 @@ class _ActivityTab extends StatelessWidget {
         ),
         const SizedBox(height: 16),
         _NetworkCard(gatewayInfo: gatewayInfo, offers: offers),
+        const _PeersCard(),
         const Card(
           child: ListTile(
             leading: Icon(Icons.shield_outlined),

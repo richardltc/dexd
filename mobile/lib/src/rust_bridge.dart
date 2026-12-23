@@ -109,6 +109,7 @@ class DexRustCore {
     this._chainsStop,
     this._checkCoinsJson,
     this._ownCoinsJson,
+    this._peerOffersJson,
     this._walletScriptsJson,
     this._alloc,
     this._dealloc,
@@ -131,6 +132,7 @@ class DexRustCore {
   final void Function() _chainsStop;
   final _QrRowsDart _checkCoinsJson;
   final _QrRowsDart _ownCoinsJson;
+  final _StringFnDart _peerOffersJson;
   final _QrRowsDart _walletScriptsJson;
   final _AllocDart _alloc;
   final _DeallocDart _dealloc;
@@ -197,6 +199,9 @@ class DexRustCore {
         lib
             .lookup<NativeFunction<_QrRowsNative>>('dex_own_coins_json')
             .asFunction<_QrRowsDart>(),
+        lib
+            .lookup<NativeFunction<_StringFnNative>>('dex_peer_offers_json')
+            .asFunction<_StringFnDart>(),
         lib
             .lookup<NativeFunction<_QrRowsNative>>('dex_wallet_scripts_json')
             .asFunction<_QrRowsDart>(),
@@ -394,6 +399,13 @@ class DexRustCore {
 
   Map<String, dynamic>? ownCoins(String request) => _json(_ownCoinsJson, request);
 
+  /// Starts the phone's own peer connections if need be; offers heard so far.
+  Map<String, dynamic>? peerOffers() {
+    final ptr = _peerOffersJson();
+    if (ptr == nullptr) return null;
+    return jsonDecode(_readAndFreeCString(ptr, _free)) as Map<String, dynamic>;
+  }
+
   Map<String, dynamic>? walletScripts(String request) => _json(_walletScriptsJson, request);
 
   List<String> qrRows(String text) {
@@ -416,6 +428,9 @@ Future<Map<String, dynamic>?> checkCoinsInBackground(String request) =>
 /// The wallet's own coins as far as this phone has read the chain (JSON in, map out).
 Future<Map<String, dynamic>?> ownCoinsInBackground(String request) =>
     Isolate.run(() => DexRustCore.tryOpen()?.ownCoins(request));
+Future<Map<String, dynamic>?> peerOffersInBackground() =>
+    Isolate.run(() => DexRustCore.tryOpen()?.peerOffers());
+
 Future<void> chainsStopInBackground() =>
     Isolate.run(() => DexRustCore.tryOpen()?.chainsStop());
 

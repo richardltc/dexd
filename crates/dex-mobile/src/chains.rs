@@ -160,6 +160,7 @@ pub fn init(dir: &str, network: &str) -> Result<(), String> {
 pub fn stop() {
     let Some(chains) = CHAINS.get() else { return };
     crate::own::stop(&chains.dir, chains.network);
+    crate::peers::stop();
     let Some((runtime, followers)) = chains.running.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
     for f in followers.lock().unwrap_or_else(|e| e.into_inner()).values() {
         if let Follower::Running(h) = f {
@@ -203,6 +204,12 @@ impl Chains {
         });
         None
     }
+}
+
+/// The offers other dexd users make, heard directly from them (see `peers`).
+pub fn peer_offers() -> Result<crate::peers::PeersResult, String> {
+    let chains = CHAINS.get().ok_or("the header check has not been started")?;
+    crate::peers::offers(&chains.dir, chains.network)
 }
 
 /// Reads the chain for the wallet's own coins (see `own::scan`). Returns at once with what is known so far.

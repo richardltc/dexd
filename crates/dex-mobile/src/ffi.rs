@@ -247,6 +247,16 @@ pub unsafe extern "C" fn dex_own_coins_json(req_json: *const c_char) -> *mut c_c
     }
 }
 
+/// Trial: starts the phone's own dexd peer connections if need be and returns a JSON `PeersResult` with the offers heard
+/// so far, or null on failure. Caller must free with `dex_string_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn dex_peer_offers_json() -> *mut c_char {
+    match crate::chains::peer_offers().ok().and_then(|r| serde_json::to_string(&r).ok()) {
+        Some(json) => into_c_string(json),
+        None => ptr::null_mut(),
+    }
+}
+
 /// `{"receive": [script hex], "change": [script hex]}` for a JSON `{words, coin, network,
 /// receive, change}`, or null. Caller must free with `dex_string_free`.
 #[unsafe(no_mangle)]

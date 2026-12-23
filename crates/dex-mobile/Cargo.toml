@@ -11,6 +11,9 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 dex-types.workspace = true
 dex-chain.workspace = true
+dex-net.workspace = true
+dex-node.workspace = true
+dex-store.workspace = true
 dex-spv.workspace = true
 dex-swap.workspace = true
 dex-wallet.workspace = true

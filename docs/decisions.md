@@ -759,3 +759,9 @@ Follows `docs/pairing-proposal.md` and the choices of the same day. What exists 
 - **20 unused receive addresses** are watched beyond the newest one given out.
 - **Cost.** RDD and DIVI peers serve no filters, so their blocks are downloaded whole (about 0.65 MB a day each). They are asked for 128 at a time per peer (8 before; BTC and LTC stay at 8), so the wait for the network is not paid for every few blocks. One run from a computer, four days of blocks: RDD 60 s before, 8.5 s after; DIVI 54 s before, 5.3 s after, not counting headers.
 - **A locked wallet shows the last balances** (user, 2026-12-23, over showing "Locked"), each marked with when it was seen. Anyone holding the unlocked phone can see them. They are kept in the app's private no-backup folder, only figures whose coins were all checked, and are cleared when a wallet is created or restored. Nothing spends from them.
+
+## 2026-12-23: the aim is to retire the gateway (trial started)
+
+- **Decision (user, 2026-12-23):** work towards retiring `dex-gateway`, sharing the existing Rust code as much as possible: the phone runs dexd's own core and is a dexd peer. The gateway stays in use until each of its jobs has a tested replacement. The one new part dexd needs is watching a phone's pre-signed claim and refund (off unless switched on; not built). This replaces the gateway design of 2026-12-19 once done.
+- **Trial (built, no coins move):** `crates/dex-mobile/src/peers.rs` runs `dex-node`'s peer network and order book in the app; the Activity tab lists the offers heard. 4 outbound peers, no relaying for others, no chains or wallet.
+- **Measured (computer, mainnet, 6 minutes):** 21 offers within 3 s from 2 peers; about 12 MB of memory in a test process; about 210 KB of traffic on the open connections (roughly 2 MB an hour). The app's library grew from 1.8 to 9.2 MB and the APK from 19.6 to 27.0 MB, partly from dexd's price and update code, which a phone does not use.
