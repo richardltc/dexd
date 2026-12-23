@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'src/gateway_client.dart';
+import 'src/rate.dart';
 import 'src/rust_bridge.dart';
 
 const _appChannel = MethodChannel('io.dexd/app');
@@ -1172,6 +1173,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
         gatewayConnected: _gatewayInfo != null,
         offers: _offers,
         balances: _confirmedBalances,
+        checking: _waiting.keys.toSet(),
         locked: _walletExists && _walletWords == null,
         lastBalances: _lastBalances,
         onOpenWallet: () => setState(() => _tab = 1),
@@ -1325,6 +1327,7 @@ class _SwapTab extends StatefulWidget {
     required this.gatewayConnected,
     required this.offers,
     required this.balances,
+    required this.checking,
     required this.locked,
     required this.lastBalances,
     required this.onOpenWallet,
@@ -1333,6 +1336,7 @@ class _SwapTab extends StatefulWidget {
   final bool gatewayConnected;
   final List<MarketOrder> offers;
   final Map<String, BigInt> balances;
+  final Set<String> checking;
   final bool locked;
   final Map<String, (BigInt, int)> lastBalances;
   final VoidCallback onOpenWallet;
@@ -1347,6 +1351,86 @@ class _SwapTabState extends State<_SwapTab> {
   String _toCoin = 'RDD';
   final _fromAmount = TextEditingController();
   final _toAmount = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    // the suggestion follows what is typed
+    _fromAmount.addListener(_limitSend);
+    _fromAmount.addListener(_retype);
+    _toAmount.addListener(_retype);
+  }
+
+  /// The most that can be sent: the wallet's balance. A coin still being checked may show too little for now, so the
+  /// last figure seen counts too. `null` when no balance is known yet.
+  BigInt? _maxSend() {
+    final now = widget.balances[_fromCoin];
+    final last = widget.lastBalances[_fromCoin]?.$1;
+    if (now != null && !widget.checking.contains(_fromCoin)) return now;
+    if (last == null) return null;
+    return now != null && now > last ? now : last;
+  }
+
+  /// More than the wallet holds becomes all that it holds.
+  void _limitSend() {
+    final max = _maxSend();
+    final typed = parseAmount(_fromAmount.text);
+    if (max == null || typed == null || typed <= max) return;
+    final text = formatUnits(max);
+    _fromAmount.value = TextEditingValue(text: text, selection: TextSelection.collapsed(offset: text.length));
+  }
+
+  @override
+  void didUpdateWidget(_SwapTab old) {
+    super.didUpdateWidget(old);
+    // a balance can go down: after the frame, as changing the text rebuilds
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _limitSend();
+    });
+  }
+
+  void _retype() {
+    if (_mode == _SwapMode.offer) setState(() {});
+  }
+
+  /// Under "You get" when setting a rate: an amount to start from, and a warning when what is typed is far from it.
+  Widget _suggestion(TextStyle? style, TextStyle? link) {
+    final rate = suggestedRate(widget.offers, _fromCoin, _toCoin);
+    if (rate == null) {
+      return Text('Nobody has offered on these coins yet, so there is nothing to suggest. Check a price on an exchange first.', style: style);
+    }
+    final send = parseAmount(_fromAmount.text);
+    if (send == null) return Text('Enter what you send to see a suggested amount.', style: style);
+    final suggested = tidyAmount(rate.amountFor(send));
+    if (suggested <= BigInt.zero) return const SizedBox.shrink();
+    final typed = parseAmount(_toAmount.text);
+    final percent = typed == null ? BigInt.zero : (typed - suggested).abs() * BigInt.from(100) ~/ suggested;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Wrap(
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 6,
+          children: [
+            Text('Suggested: ${formatUnits(suggested)} $_toCoin', style: style),
+            if (typed != suggested)
+              InkWell(
+                onTap: () => _toAmount.text = formatUnits(suggested),
+                child: Padding(padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 2), child: Text('Use this', style: link)),
+              ),
+          ],
+        ),
+        Text('From ${rate.basis}. A starting point, not advice.', style: style),
+        if (typed != null && percent > BigInt.from(10))
+          Text(
+            typed > suggested
+                ? 'You ask $percent% more than suggested, so nobody may take it.'
+                : 'You ask $percent% less than suggested. Check before you publish.',
+            style: style?.copyWith(color: Theme.of(context).colorScheme.error),
+          ),
+      ],
+    );
+  }
 
   @override
   void dispose() {
@@ -1364,6 +1448,7 @@ class _SwapTabState extends State<_SwapTab> {
       _fromAmount.text = _toAmount.text;
       _toAmount.text = oldFromText;
     });
+    _limitSend();
   }
 
   void _selectFrom(String coin) {
@@ -1373,6 +1458,7 @@ class _SwapTabState extends State<_SwapTab> {
       }
       _fromCoin = coin;
     });
+    _limitSend();
   }
 
   void _selectTo(String coin) {
@@ -1382,6 +1468,7 @@ class _SwapTabState extends State<_SwapTab> {
       }
       _toCoin = coin;
     });
+    _limitSend();
   }
 
   void _onPrimaryAction() {
@@ -1539,8 +1626,7 @@ class _SwapTabState extends State<_SwapTab> {
                 'Available: ${formatUnits(availableToUnits)} $_toCoin (${matching.length} ${matching.length == 1 ? 'offer' : 'offers'})',
                 style: smallStyle,
               )
-            : _mode == _SwapMode.now
-                ? Wrap(
+            : Wrap(
                     crossAxisAlignment: WrapCrossAlignment.center,
                     spacing: 4,
                     children: [
@@ -1554,10 +1640,6 @@ class _SwapTabState extends State<_SwapTab> {
                         style: smallStyle,
                       ),
                     ],
-                  )
-                : Text(
-                    'Be the first to offer $_fromCoin → $_toCoin. Your coins stay in your wallet until someone takes it.',
-                    style: smallStyle,
                   );
 
     return ListView(
@@ -1588,7 +1670,15 @@ class _SwapTabState extends State<_SwapTab> {
                 const SizedBox(height: 20),
                 _CoinAmountCard(
                   label: 'You get',
-                  meta: toMetaWidget,
+                  meta: _mode == _SwapMode.now
+                      ? toMetaWidget
+                      : Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            if (matching.isNotEmpty || !widget.gatewayConnected) toMetaWidget,
+                            _suggestion(smallStyle, linkStyle),
+                          ],
+                        ),
                   coin: _toCoin,
                   controller: _toAmount,
                   hint: _mode == _SwapMode.now ? 'Quoted automatically' : '0.0',
@@ -1660,6 +1750,12 @@ class _SwapTabState extends State<_SwapTab> {
   }
 }
 
+/// Digits and one decimal point, at most 8 decimals (a comma is taken as the point).
+final _amountOnly = TextInputFormatter.withFunction((old, next) {
+  final text = next.text.replaceAll(',', '.');
+  return RegExp(r'^\d*(\.\d{0,8})?$').hasMatch(text) ? next.copyWith(text: text) : old;
+});
+
 class _CoinAmountCard extends StatelessWidget {
   const _CoinAmountCard({
     required this.label,
@@ -1718,6 +1814,7 @@ class _CoinAmountCard extends StatelessWidget {
                 Expanded(
                   child: TextField(
                     controller: controller,
+                    inputFormatters: [_amountOnly],
                     keyboardType: const TextInputType.numberWithOptions(decimal: true),
                     textAlign: TextAlign.end,
                     style: textTheme.headlineSmall?.copyWith(
@@ -1983,16 +2080,6 @@ class _WalletTab extends StatelessWidget {
     SignedPayment? preview;
     bool broadcasting = false;
 
-    BigInt? parseUnits(String raw) {
-      final cleaned = raw.trim();
-      if (!RegExp(r'^\d+(\.\d{0,8})?$').hasMatch(cleaned)) return null;
-      final parts = cleaned.split('.');
-      final whole = BigInt.parse(parts[0]);
-      final fracStr = parts.length > 1 ? parts[1].padRight(8, '0') : '00000000';
-      final units = whole * BigInt.from(100000000) + BigInt.parse(fracStr);
-      return units > BigInt.zero ? units : null;
-    }
-
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -2046,7 +2133,7 @@ class _WalletTab extends StatelessWidget {
                   FilledButton.icon(
                     onPressed: () {
                       final dest = addrCtrl.text.trim();
-                      final amtUnits = parseUnits(amtCtrl.text);
+                      final amtUnits = parseAmount(amtCtrl.text);
                       if (dest.isEmpty || amtUnits == null) {
                         setSheetState(() => errorText = 'Enter a valid destination address and amount.');
                         return;

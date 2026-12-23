@@ -1,0 +1,29 @@
+import 'package:dex_mobile/src/gateway_client.dart';
+import 'package:dex_mobile/src/rate.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+BigInt coins(String s) => parseAmount(s)!;
+
+MarketOrder offer(String give, String giveAmount, String get, String getAmount) => MarketOrder(
+      orderId: '', pair: '', giveCoin: give, giveUnits: coins(giveAmount), getCoin: get, getUnits: coins(getAmount), expiresAt: 0);
+
+void main() {
+  test('nobody has offered: nothing is suggested', () {
+    expect(suggestedRate([offer('BTC', '1', 'RDD', '5')], 'LTC', 'RDD'), isNull);
+  });
+
+  test('uses the lowest asked and the highest given, halfway when both exist', () {
+    final asked = [offer('LTC', '1', 'RDD', '120'), offer('LTC', '2', 'RDD', '220')]; // 120 and 110 RDD per LTC
+    final given = [offer('RDD', '90', 'LTC', '1'), offer('RDD', '50', 'LTC', '0.5')]; // 90 and 100 RDD per LTC
+    expect(suggestedRate(asked, 'LTC', 'RDD')!.amountFor(coins('3')), coins('330'));
+    expect(suggestedRate(given, 'LTC', 'RDD')!.amountFor(coins('3')), coins('300'));
+    expect(suggestedRate([...asked, ...given], 'LTC', 'RDD')!.amountFor(coins('3')), coins('315'));
+  });
+
+  test('suggestions are rounded to read easily', () {
+    expect(tidyAmount(coins('1234.56789')), coins('1235'));
+    expect(tidyAmount(coins('12.3456')), coins('12.35'));
+    expect(tidyAmount(coins('0.00123456')), coins('0.001235'));
+    expect(tidyAmount(BigInt.from(7)), BigInt.from(7));
+  });
+}

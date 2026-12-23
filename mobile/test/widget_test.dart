@@ -1,4 +1,5 @@
 import 'package:dex_mobile/main.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -19,6 +20,7 @@ void main() {
     // Switching to "Set my rate" updates primary button without Buy/Sell jargon.
     await tester.tap(find.text('Set my rate'));
     await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(find.text('Create offer'), 200, scrollable: find.byType(Scrollable).first);
     expect(find.text('Create offer'), findsOneWidget);
 
     // Navigates across Wallet, Activity, and Settings tabs.
