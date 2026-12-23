@@ -13,7 +13,7 @@ This folder tells an implementing agent exactly what to build at each stage. Giv
 | M6 Ease-of-use layer and web UI | [06-ease-of-use.md](06-ease-of-use.md) | M4, M5 | To do |
 | M7 Hardening and Linux release | [07-release.md](07-release.md) | M6 | To do |
 | M8 Mobile app and public gateway | [08-mobile-gateway.md](08-mobile-gateway.md) | M4, M5, M6 | Spec written 2026-12-19 |
-| Swaps on the phone | [09-phone-swaps.md](09-phone-swaps.md) | swap watchers | Approved 2026-12-23, not built |
+| Swaps on the phone | [09-phone-swaps.md](09-phone-swaps.md) | swap watchers | Stage 1 of 5 (the taker locks first) built 2026-12-23, test coins only |
 | Swap watchers (desktop) | [10-swap-watchers.md](10-swap-watchers.md) | M4, M5 | Built 2026-12-23, test coins only |
 
 M0 is numbered first, but M1 was built first because it needs no chain facts.

@@ -104,6 +104,10 @@ pub struct Record {
     /// Signed together with our funding, so it can be handed out again after a restart with the wallet locked.
     #[serde(default)]
     pub watch_job: Option<Vec<u8>>,
+    /// The one who took the offer locks first, and the offer's owner second. The engine's roles are about who locks first
+    /// (`Role::Maker`), so in such a swap they are not about who made the offer.
+    #[serde(default)]
+    pub taker_first: bool,
 }
 
 /// A claim or refund signed in advance. The signature does not cover the unlock script, so for a claim the secret
@@ -169,6 +173,8 @@ pub fn export_json(rec: &Record) -> serde_json::Value {
         "swap_id": hex(&st.swap_id()),
         "network": rec.network.name(),
         "role": if st.role == Role::Maker { "maker" } else { "taker" },
+        // `role` says who locks first (the maker's part); normally that is also who made the offer
+        "taker_locks_first": rec.taker_first,
         "phase": st.phase.name(),
         "reason": st.reason,
         "created_at": st.created_at,
@@ -314,6 +320,11 @@ impl Swap {
     /// The maker accepts a proposal that already passed the order checks: it picks its keys, derives the secret
     /// and the timelocks, saves the swap and answers with `Accept`.
     pub async fn accept(env: Arc<Env>, proposal: Proposal, n_a: u32, n_b: u32) -> Result<Swap, DexError> {
+        Swap::accept_as(env, proposal, n_a, n_b, false).await
+    }
+
+    /// `accept`, saying whether it is the one who took the offer that locks first (see `Record::taker_first`).
+    pub async fn accept_as(env: Arc<Env>, proposal: Proposal, n_a: u32, n_b: u32, taker_first: bool) -> Result<Swap, DexError> {
         let idx = env.wallet.next_swap_index()?;
         let secret = env.wallet.swap_secret(proposal.coin_a, idx, &proposal.swap_id)?;
         let secret_hash = sha256::Hash::hash(&secret[..]).to_byte_array();
@@ -327,7 +338,7 @@ impl Swap {
         let terms = Terms { secret_hash, maker_refund_pk_a: pubkey(&ka)?, maker_recipient_pk_b: pubkey(&kb)?, t1, t2, n_a, n_b };
         let now = (env.clock)();
         let (state, actions) = SwapState::new_maker(proposal, terms, now);
-        let rec = Record { state, swap_index: idx, network: env.network, fund_a: None, fund_b: None, watch_from: [ta.height.saturating_sub(6), tb.height.saturating_sub(6)], presigned: BTreeMap::new(), payout: BTreeMap::new(), watch_job: None };
+        let rec = Record { state, swap_index: idx, network: env.network, fund_a: None, fund_b: None, watch_from: [ta.height.saturating_sub(6), tb.height.saturating_sub(6)], presigned: BTreeMap::new(), payout: BTreeMap::new(), watch_job: None, taker_first };
         let mut swap = Swap { env, rec, caught_up: [false; 2], sent: HashSet::new(), may_lock: false };
         swap.save("created")?;
         swap.run_actions(actions).await?;
@@ -336,13 +347,18 @@ impl Swap {
 
     /// The taker proposes a swap for an order.
     pub async fn propose(env: Arc<Env>, swap_id: [u8; 32], order_id: [u8; 32], coin_a: CoinId, coin_b: CoinId, amount_a: u64, amount_b: u64) -> Result<Swap, DexError> {
+        Swap::propose_as(env, swap_id, order_id, (coin_a, amount_a), (coin_b, amount_b), false).await
+    }
+
+    /// `propose`, saying whether it is the one who took the offer that locks first (see `Record::taker_first`).
+    pub async fn propose_as(env: Arc<Env>, swap_id: [u8; 32], order_id: [u8; 32], (coin_a, amount_a): (CoinId, u64), (coin_b, amount_b): (CoinId, u64), taker_first: bool) -> Result<Swap, DexError> {
         let idx = env.wallet.next_swap_index()?;
         let ka = env.wallet.swap_key(coin_a, idx)?;
         let kb = env.wallet.swap_key(coin_b, idx)?;
         let proposal = Proposal { swap_id, order_id, coin_a, coin_b, amount_a, amount_b, taker_recipient_pk_a: pubkey(&ka)?, taker_refund_pk_b: pubkey(&kb)? };
         let (ta, tb) = (env.a.tip().await.map_err(chain_err)?, env.b.tip().await.map_err(chain_err)?);
         let (state, actions) = SwapState::new_taker(proposal, (env.clock)());
-        let rec = Record { state, swap_index: idx, network: env.network, fund_a: None, fund_b: None, watch_from: [ta.height.saturating_sub(6), tb.height.saturating_sub(6)], presigned: BTreeMap::new(), payout: BTreeMap::new(), watch_job: None };
+        let rec = Record { state, swap_index: idx, network: env.network, fund_a: None, fund_b: None, watch_from: [ta.height.saturating_sub(6), tb.height.saturating_sub(6)], presigned: BTreeMap::new(), payout: BTreeMap::new(), watch_job: None, taker_first };
         let mut swap = Swap { env, rec, caught_up: [false; 2], sent: HashSet::new(), may_lock: false };
         swap.save("created")?;
         swap.run_actions(actions).await?;

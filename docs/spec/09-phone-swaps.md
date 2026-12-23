@@ -1,4 +1,4 @@
-# Swaps on the phone (approved 2026-12-23; not built)
+# Swaps on the phone (approved 2026-12-23; stage 1 built, test coins only)
 
 **Build order (user, 2026-12-23):** first, in the desktop dexd, watchers and a longer gap between the refund times
 ([10-swap-watchers.md](10-swap-watchers.md)); then the reversed order for phones described here.
@@ -13,7 +13,16 @@ Stage one is **taking an offer** ("Swap now"). Publishing offers comes later.
 In dexd today the offer's publisher (maker) locks first and holds the secret. Whoever locks second must be running to
 claim once the secret appears, or loses. A phone cannot promise that. So when a phone takes an offer the order is
 reversed: **the phone locks first and holds the secret; the maker's dexd locks second.** In the engine the phone plays
-today's maker part and the desktop plays today's taker part; the agreement messages need to be new.
+today's maker part and the desktop plays today's taker part.
+
+**How it begins (built, `crates/dex-node/src/lock_first.rs`).** The taker sends the offer's owner an ask: a new swap id,
+the offer, both coins and both amounts (order-book protocol, first byte 4, then CBOR `[1, ask]`). The owner checks it
+against its offer to the unit, that it holds the coins, and that watchers can be found if it requires them. It answers
+yes (1) or no (3 and a reason), and on yes sends the ordinary `Propose` with that swap id. The taker accepts it only if it
+is exactly what it asked for, from the same peer, once. The rest is the ordinary swap, with the same saved steps,
+deadlines and watchers. Older dexds answer with nothing, and the taker is told the owner cannot do this.
+
+`swaps.take` has `lock_first`; the owner must set `[swaps] taker_locks_first = true`. **Both sides refuse on mainnet.**
 
 Nobody can learn the secret unless the phone itself chooses to claim, while it is awake. Until then a switched-off
 phone only delays things: the maker gets its coins back after T2, and the phone can take its own back after T1, a day
@@ -57,8 +66,9 @@ phone before locking** (a watcher, or a file the user saves). Otherwise a lost p
 
 ## Stages (each tested on regtest before the next)
 
-1. **Reversed swap between two desktop-style nodes**, in the engine. Kill either side at every step: each run must end
-   with both sides paid or both refunded.
+1. **Reversed swap between two desktop-style nodes. Done 2026-12-23.** The first locker switched off at 75 moments of a
+   swap, for 10 minutes to 3 weeks (750 runs, simulated): always both paid or both refunded. On real regtest nodes, from
+   an offer in the book, with the first locker switched off and restarted while its coins were locked.
 2. **Engine in the app**, the same tests with the app killed. No real coins.
 3. **The off-phone refund and the watcher.** Tests: phone destroyed; watcher restarted; fee spike; reorg.
 4. **Screens, a notification and Android's foreground service**, tried on a real phone with the screen off.

@@ -39,7 +39,7 @@ fn forget_stale(props: &mut HashMap<SwapId, (Proposal, Option<PeerId>, std::time
 /// Everything the node keeps in memory about swaps. The durable truth is in the store.
 #[derive(Default)]
 pub struct SwapHub {
-    active: Mutex<HashMap<SwapId, Arc<Mutex<Swap>>>>,
+    pub(crate) active: Mutex<HashMap<SwapId, Arc<Mutex<Swap>>>>,
     /// Proposals from other parties, waiting for the user to accept them. Nothing is locked for these.
     proposals: std::sync::Mutex<HashMap<SwapId, (Proposal, Option<PeerId>, std::time::Instant)>>,
     /// The counterparty of each swap that runs over the peer network. Only messages from this peer are accepted.
@@ -112,7 +112,10 @@ pub struct OutMessage {
 #[derive(Clone, Debug, Serialize)]
 pub struct SwapInfo {
     pub swap_id: String,
+    /// `maker` if you made the offer, `taker` if you took it (or proposed the swap).
     pub role: String,
+    /// Do you lock your coins first? Then you give coin A and hold the secret. Usually the one who made the offer does.
+    pub locks_first: bool,
     /// A short fixed name for the phase.
     pub state: String,
     pub coin_a: String,
@@ -192,11 +195,9 @@ fn info_of(rec: &dex_swap::exec::Record) -> SwapInfo {
     }
     SwapInfo {
         swap_id: hex::encode(st.swap_id()),
-        role: match st.role {
-            Role::Maker => "maker",
-            Role::Taker => "taker",
-        }
-        .into(),
+        // who made the offer, which is not always who locks first
+        role: if (st.role == Role::Maker) != rec.taker_first { "maker" } else { "taker" }.into(),
+        locks_first: st.role == Role::Maker,
         state: st.phase.name().into(),
         coin_a: st.proposal.coin_a.ticker().into(),
         coin_b: st.proposal.coin_b.ticker().into(),
@@ -343,7 +344,7 @@ struct NodeWallet(Arc<Node>);
 
 /// Runs `op` again while it fails only because something else holds the wallet for a moment (swaps starting side by
 /// side). Only for steps that have saved nothing when they fail that way.
-async fn when_wallet_free<T, F: std::future::Future<Output = Result<T, DexError>>>(mut op: impl FnMut() -> F) -> Result<T, DexError> {
+pub(crate) async fn when_wallet_free<T, F: std::future::Future<Output = Result<T, DexError>>>(mut op: impl FnMut() -> F) -> Result<T, DexError> {
     let busy = busy().message;
     let mut tries = 0;
     loop {
@@ -444,7 +445,7 @@ impl SwapTransport for Outbox {
 }
 
 impl Node {
-    fn swap_env(self: &Arc<Self>, coin_a: CoinId, coin_b: CoinId) -> Result<Arc<Env>, DexError> {
+    pub(crate) fn swap_env(self: &Arc<Self>, coin_a: CoinId, coin_b: CoinId) -> Result<Arc<Env>, DexError> {
         let a = SpvBackend::new(self.handle(coin_a)?.clone());
         let b = SpvBackend::new(self.handle(coin_b)?.clone());
         let node = self.clone();
@@ -459,6 +460,14 @@ impl Node {
             copy_dir: Some(self.settings.data_dir.join("swaps")),
             guard: Some(Arc::new(crate::watcher::Guard(self.clone()))),
         }))
+    }
+
+    /// Adds a swap that has just begun to the running ones.
+    pub(crate) fn list_swap(&self, active: &mut HashMap<SwapId, Arc<Mutex<Swap>>>, swap: Swap) -> SwapInfo {
+        let info = info_of(&swap.rec);
+        active.insert(swap.id(), Arc::new(Mutex::new(swap)));
+        self.recount_swaps(active);
+        info
     }
 
     pub(crate) fn recount_swaps(&self, active: &HashMap<SwapId, Arc<Mutex<Swap>>>) {
@@ -674,6 +683,12 @@ impl Node {
             let info = proposal_info(&p);
             if self.swaps.active.lock().await.contains_key(&id) || self.store.load_swap(&id)?.is_some() {
                 return Err(DexError::new(ErrorCode::InvalidSwapMessage, "a swap with this id already exists"));
+            }
+            // the owner of an offer answering our own ask to lock first
+            if let Some(peer) = from
+                && let Some(r) = self.proposal_we_asked_for(&p, peer).await
+            {
+                return r.map(|i| ReceiveResult { swap_id: hex::encode(id), kind: "swap".into(), info: Some(i), proposal: None });
             }
             let mut props = self.swaps.proposals.lock().unwrap_or_else(|e| e.into_inner());
             forget_stale(&mut props);
@@ -977,6 +992,8 @@ impl Node {
                 if matches!(r.data.first(), Some(&crate::watcher::REQ_WATCH | &crate::watcher::REQ_WATCH_ASK)) {
                     // looks at the chains, so it must not hold up other requests
                     tokio::spawn(n.handle_watch_request(r));
+                } else if r.data.first() == Some(&crate::lock_first::REQ_LOCK_FIRST) {
+                    tokio::spawn(n.handle_lock_first(r));
                 } else {
                     n.handle_book_request(r);
                 }

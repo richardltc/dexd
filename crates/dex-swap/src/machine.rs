@@ -204,13 +204,13 @@ fn valid_key(k: &Key33) -> bool {
 /// The taker's checks of the maker's terms (docs/spec/04-swap-engine.md). `Err` carries a plain-English reason.
 pub fn validate_terms(p: &Proposal, t: &Terms, ctx: &StepContext) -> Result<(), String> {
     if !valid_key(&t.maker_refund_pk_a) || !valid_key(&t.maker_recipient_pk_b) {
-        return Err("the maker sent an invalid public key".into());
+        return Err("the other side sent an invalid public key".into());
     }
     if t.t1 < 500_000_000 || t.t2 < 500_000_000 {
         return Err("a locktime is not a timestamp".into());
     }
     if t.n_a < ctx.a.min_conf || t.n_b < ctx.b.min_conf || t.n_a > 1000 || t.n_b > 1000 {
-        return Err("the maker's confirmation counts are outside the allowed range".into());
+        return Err("the other side's confirmation counts are outside the allowed range".into());
     }
     let ct_b = ctx.conf_time(Side::B);
     let Some(deadline) = timing::taker_lock_deadline(t.t1, t.t2, ct_b) else {
@@ -223,7 +223,7 @@ pub fn validate_terms(p: &Proposal, t: &Terms, ctx: &StepContext) -> Result<(), 
     let (_, expected_t2) = timing::propose_timelocks(ctx.now, ctx.conf_time(Side::A), ct_b);
     let allowed = (ctx.now as u64) + (24 * HOUR as u64).max(2 * (expected_t2.saturating_sub(ctx.now)) as u64);
     if t.t2 as u64 > allowed {
-        return Err("the maker's refund time is too far in the future".into());
+        return Err("the other side's refund time is too far in the future".into());
     }
     if p.amount_a == 0 || p.amount_b == 0 {
         return Err("an amount is zero".into());
@@ -338,15 +338,15 @@ fn on_message(st: &mut SwapState, m: &SwapMessage, ctx: &StepContext, actions: &
                 actions.push(Action::Watch { side: Side::B });
                 actions.push(Action::Send(SwapMessage::Ack { swap_id: st.swap_id() }));
             }
-            Err(why) => abort(st, actions, &format!("the maker's terms were refused: {why}"), true),
+            Err(why) => abort(st, actions, &format!("the terms were refused: {why}"), true),
         },
-        (Role::Taker, Phase::Proposed, SwapMessage::Reject { message, .. }) => st.go(Phase::Aborted, format!("the maker rejected the swap: {message}")),
+        (Role::Taker, Phase::Proposed, SwapMessage::Reject { message, .. }) => st.go(Phase::Aborted, format!("the other side rejected the swap: {message}")),
         (Role::Maker, Phase::Accepted, SwapMessage::Ack { .. }) => {
-            st.go(Phase::FundingA { tx: None }, "the taker confirmed the terms");
+            st.go(Phase::FundingA { tx: None }, "the other side confirmed the terms");
         }
         // an abort is only valid before the sender has locked funds
-        (Role::Maker, Phase::Accepted, SwapMessage::Abort { message, .. }) => st.go(Phase::Aborted, format!("the taker cancelled: {message}")),
-        (Role::Taker, Phase::Proposed | Phase::WaitingForA, SwapMessage::Abort { message, .. }) => st.go(Phase::Aborted, format!("the maker cancelled: {message}")),
+        (Role::Maker, Phase::Accepted, SwapMessage::Abort { message, .. }) => st.go(Phase::Aborted, format!("the other side cancelled: {message}")),
+        (Role::Taker, Phase::Proposed | Phase::WaitingForA, SwapMessage::Abort { message, .. }) => st.go(Phase::Aborted, format!("the other side cancelled: {message}")),
         _ => {}
     }
 }
@@ -470,7 +470,7 @@ fn advance(st: &mut SwapState, ctx: &StepContext, actions: &mut Vec<Action>) {
             } else if ctx.act_time(Side::B) >= claim_deadline {
                 st.go(Phase::WaitingToRefundA, "too late to claim safely: not revealing the secret; refunding instead");
             } else if st.unspent_and_confirmed(Side::B, terms.n_b) && !ctx.b.paused && !ctx.a.paused {
-                st.go(Phase::ClaimingB { tx: None }, "the taker's coins are locked: claiming them");
+                st.go(Phase::ClaimingB { tx: None }, "the other side's coins are locked: claiming them");
             }
         }
         Phase::ClaimingB { tx } => {
@@ -491,8 +491,8 @@ fn advance(st: &mut SwapState, ctx: &StepContext, actions: &mut Vec<Action>) {
                         }
                     }
                 }
-                Some(_) if !st.broadcast_started => st.go(Phase::WaitingToRefundA, "the taker refunded its coins before we claimed"),
-                Some(_) => st.go(Phase::Failed, "the taker refunded its coins after our claim revealed the secret"),
+                Some(_) if !st.broadcast_started => st.go(Phase::WaitingToRefundA, "the other side refunded its coins before we claimed"),
+                Some(_) => st.go(Phase::Failed, "the other side refunded its coins after our claim revealed the secret"),
                 None => match tx {
                     None => {
                         if !st.broadcast_started && ctx.act_time(Side::B) >= claim_deadline {
@@ -560,7 +560,7 @@ fn advance(st: &mut SwapState, ctx: &StepContext, actions: &mut Vec<Action>) {
             Some(d) if ctx.act_time(Side::B) >= d => abort(st, actions, "too late to lock our coins safely", true),
             Some(_) => {
                 if st.unspent_and_confirmed(Side::A, terms.n_a) && !ctx.a.paused && !ctx.b.paused {
-                    st.go(Phase::FundingB { tx: None }, "the maker's coins are locked: locking ours");
+                    st.go(Phase::FundingB { tx: None }, "the other side's coins are locked: locking ours");
                 }
             }
         },
@@ -581,7 +581,7 @@ fn advance(st: &mut SwapState, ctx: &StepContext, actions: &mut Vec<Action>) {
                 if late {
                     abort(st, actions, "too late to lock our coins safely", true);
                 } else if !a_still_good {
-                    abort(st, actions, "the maker's coins are no longer safely locked", true);
+                    abort(st, actions, "the other side's coins are no longer safely locked", true);
                 } else if let Some(raw) = tx {
                     // signed and saved, but it only leaves once the swap's watchers have what they need
                     if !ctx.hold_lock {
@@ -595,7 +595,7 @@ fn advance(st: &mut SwapState, ctx: &StepContext, actions: &mut Vec<Action>) {
         Phase::WaitingForSecret => {
             let secret = st.b.as_ref().and_then(|o| o.spend.as_ref()).and_then(|s| s.secret).filter(|s| hash_of(s) == terms.secret_hash);
             if let Some(s) = secret {
-                st.go(Phase::ClaimingA { secret: s, tx: None }, "the secret was revealed: claiming the maker's coins");
+                st.go(Phase::ClaimingA { secret: s, tx: None }, "the secret was revealed: claiming the other side's coins");
             } else if b_refundable {
                 st.go(Phase::WaitingToRefundB, "the refund time has come");
             }
@@ -610,7 +610,7 @@ fn advance(st: &mut SwapState, ctx: &StepContext, actions: &mut Vec<Action>) {
                         want_build(st, ctx, BuildPurpose::ClaimA, Some(secret), actions);
                     }
                 }
-                Some(_) => st.go(Phase::Failed, "the maker refunded its coins after revealing the secret"),
+                Some(_) => st.go(Phase::Failed, "the other side refunded its coins after revealing the secret"),
                 None => match tx {
                     None => want_build(st, ctx, BuildPurpose::ClaimA, Some(secret), actions),
                     Some(raw) => {
@@ -624,10 +624,10 @@ fn advance(st: &mut SwapState, ctx: &StepContext, actions: &mut Vec<Action>) {
             }
         }
         Phase::WaitingToRefundB | Phase::RefundingB { .. } => {
-            // the secret may still show up: claiming the maker's coins always comes first
+            // the secret may still show up: claiming the other side's coins always comes first
             let secret = st.b.as_ref().and_then(|o| o.spend.as_ref()).and_then(|s| s.secret).filter(|s| hash_of(s) == terms.secret_hash);
             if let Some(s) = secret {
-                st.go(Phase::ClaimingA { secret: s, tx: None }, "the secret was revealed: claiming the maker's coins");
+                st.go(Phase::ClaimingA { secret: s, tx: None }, "the secret was revealed: claiming the other side's coins");
                 return;
             }
             let spend = st.b.as_ref().and_then(|o| o.spend.clone());

@@ -27,7 +27,7 @@ async fn start() -> (tempfile::TempDir, Arc<Node>, SocketAddr, jsonrpsee::server
 fn info() -> SwapInfo {
     SwapInfo {
         swap_id: "ab".repeat(32),
-        role: "maker".into(),
+        role: "maker".into(), locks_first: true,
         state: "waiting_for_b".into(),
         coin_a: "LTC".into(),
         coin_b: "RDD".into(),

@@ -84,13 +84,16 @@ pub trait CoinsRpc {
 
 #[rpc(server, namespace = "swaps", namespace_separator = ".")]
 pub trait SwapsRpc {
+    /// Starts a swap by taking an offer from the book. `amount` is in the pair's first coin. With `lock_first` (default
+    /// false) you lock your coins before the offer's owner does and hold the swap's secret, so your dexd may be off for a
+    /// while without risk; the owner must allow it, and it is refused on mainnet for now.
+    #[method(name = "take")]
+    async fn take(&self, order_id: String, amount: String, lock_first: Option<bool>) -> RpcResult<SwapInfo>;
+
     /// Starts a swap as the taker: you give `amount_b` of `coin_b` and get `amount_a` of `coin_a`. Amounts are decimal
     /// strings. With `peer` (the other dexd's address from its `net.info`, ending in `/p2p/<peer id>`) the proposal is sent over
     /// the peer network; without it the proposal is queued for you to carry (see `swaps.outbox`).
-    #[method(name = "take")]
-    async fn take(&self, order_id: String, amount: String) -> RpcResult<SwapInfo>;
-
-    /// (manual proposal, see `swaps.take` for the usual way)
+    /// This is the manual way; see `swaps.take` for the usual one.
     #[method(name = "propose")]
     async fn propose(&self, coin_a: String, coin_b: String, amount_a: String, amount_b: String, peer: Option<String>) -> RpcResult<SwapInfo>;
 

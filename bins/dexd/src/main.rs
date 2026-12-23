@@ -156,6 +156,7 @@ fn run(args: Args) -> Result<bool, String> {
 
     let watch_peers = cfg.watch.peers.iter().map(|a| dex_net::parse_address(a).map_err(|e| format!("[watch] peers {e}"))).collect::<Result<_, _>>()?;
     node.configure_watch(WatchSettings { serve: cfg.watch.serve, max_swaps: cfg.watch.max_swaps, peers: watch_peers, require: cfg.watch.require });
+    node.allow_lock_first(cfg.swaps.taker_locks_first);
     let cfg_remote = cfg.remote;
     let cfg_prices = cfg.prices;
     let cfg_update = cfg.update;

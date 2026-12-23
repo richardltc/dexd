@@ -69,13 +69,15 @@ impl<'de> Deserialize<'de> for Key33 {
     }
 }
 
-/// Which of the two coins in a swap. The maker gives coin A and the taker gives coin B.
+/// Which of the two coins in a swap. Whoever locks first (`Role::Maker`) gives coin A, the other coin B.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Side {
     A,
     B,
 }
 
+/// Which part a party plays. `Maker` locks first and holds the secret; `Taker` locks second. Usually the maker is also the
+/// one who made the offer, but not when the taker of an offer locks first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Role {
     Maker,

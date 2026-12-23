@@ -851,8 +851,8 @@
     },
     {
       "name": "swaps.propose",
-      "summary": "(manual proposal, see `swaps.take` for the usual way).",
-      "description": "(manual proposal, see `swaps.take` for the usual way)",
+      "summary": "Starts a swap as the taker: you give `amount_b` of `coin_b` and get `amount_a` of `coin_a`.",
+      "description": "Starts a swap as the taker: you give `amount_b` of `coin_b` and get `amount_a` of `coin_a`. Amounts are decimal strings. With `peer` (the other dexd's address from its `net.info`, ending in `/p2p/<peer id>`) the proposal is sent over the peer network; without it the proposal is queued for you to carry (see `swaps.outbox`). This is the manual way; see `swaps.take` for the usual one.",
       "paramStructure": "either",
       "params": [
         {
@@ -1005,8 +1005,8 @@
     },
     {
       "name": "swaps.take",
-      "summary": "Starts a swap as the taker: you give `amount_b` of `coin_b` and get `amount_a` of `coin_a`.",
-      "description": "Starts a swap as the taker: you give `amount_b` of `coin_b` and get `amount_a` of `coin_a`. Amounts are decimal strings. With `peer` (the other dexd's address from its `net.info`, ending in `/p2p/<peer id>`) the proposal is sent over the peer network; without it the proposal is queued for you to carry (see `swaps.outbox`).",
+      "summary": "Starts a swap by taking an offer from the book.",
+      "description": "Starts a swap by taking an offer from the book. `amount` is in the pair's first coin. With `lock_first` (default false) you lock your coins before the offer's owner does and hold the swap's secret, so your dexd may be off for a while without risk; the owner must allow it, and it is refused on mainnet for now.",
       "paramStructure": "either",
       "params": [
         {
@@ -1021,6 +1021,20 @@
           "required": true,
           "schema": {
             "type": "string"
+          }
+        },
+        {
+          "name": "lock_first",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       ],
@@ -2725,7 +2739,12 @@
             "type": "string"
           },
           "role": {
-            "type": "string"
+            "type": "string",
+            "description": "`maker` if you made the offer, `taker` if you took it (or proposed the swap)."
+          },
+          "locks_first": {
+            "type": "boolean",
+            "description": "Do you lock your coins first? Then you give coin A and hold the secret. Usually the one who made the offer does."
           },
           "state": {
             "type": "string",
@@ -2813,6 +2832,7 @@
         "required": [
           "swap_id",
           "role",
+          "locks_first",
           "state",
           "coin_a",
           "coin_b",

@@ -781,3 +781,10 @@ Follows `docs/pairing-proposal.md` and the choices of the same day. What exists 
 - **The refund is left with watchers too.** Without it, a first locker could wait until T1, refund, and then claim the other side's coins as well.
 - **Chosen while building, open to change:** the owner's dexd has 15 minutes before a watcher acts; four fee versions, none above 10% of the amount; 200 swaps per watcher and 20 per peer; watchers asked again every 30 minutes.
 - **Open:** whether watchers are required by default (`require = false` for now, because no public dexd serves yet); which dexds serve; the size limit for phone swaps.
+
+## 2026-12-23: the taker of an offer can lock first (stage 1 of phone swaps)
+
+- **Built (user, 2026-12-23: "start on the reversed swap"; test coins only):** `crates/dex-node/src/lock_first.rs`. The engine is unchanged: its two roles are about who locks first, so the taker of the offer plays the maker's part. `SwapInfo.role` still says who made the offer; the new `locks_first` says who locks first.
+- **Off unless the offer's owner switches it on** (`[swaps] taker_locks_first`), because the one with the secret can wait and see how the price moves before finishing. **Refused on mainnet by both sides** until the later stages are done.
+- **The owner refuses what it could not follow:** it counts coins already promised to swaps that have not locked yet. Otherwise the first locker's coins would sit locked for about 60 hours for nothing.
+- **Open:** the default of that setting once phones can swap; whether such swaps should have a shorter first refund time (T2) to limit the waiting.

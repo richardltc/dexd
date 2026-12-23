@@ -77,7 +77,7 @@ pub struct OrdersHub {
     /// Held while one of our orders is being replaced (part filled, renewed, restored, cancelled) and while a proposal
     /// is matched against it. An order is taken out before its successor exists, and a proposal arriving just then
     /// would match nothing and be left waiting.
-    replacing: tokio::sync::Mutex<()>,
+    pub(crate) replacing: tokio::sync::Mutex<()>,
     /// Live notifications for `book.subscribe`.
     pushes: BookPushes,
 }
@@ -993,6 +993,11 @@ impl Node {
     /// Starts a swap by taking an order. `amount` is in the pair's first coin (BASE) and must be between the order's
     /// minimum and what it offers. The maker is connected to first if needed.
     pub async fn swaps_take(self: &Arc<Self>, order_id: String, amount: String) -> Result<crate::SwapInfo, DexError> {
+        self.swaps_take_as(order_id, amount, false).await
+    }
+
+    /// `swaps_take`; with `lock_first` we lock our coins before the offer's owner does (see `lock_first.rs`).
+    pub async fn swaps_take_as(self: &Arc<Self>, order_id: String, amount: String, lock_first: bool) -> Result<crate::SwapInfo, DexError> {
         let id = parse_order_id(&order_id)?;
         let order = lock(&self.orders.book).get(&id).cloned().ok_or_else(|| DexError::new(ErrorCode::SwapNotFound, "this order is not in the book (it may have expired or been taken)"))?;
         if lock(&self.orders.own).contains_key(&id) {
@@ -1034,11 +1039,20 @@ impl Node {
         let give_coin = coin_b;
         let give = b;
         let have = self.wallet_balance(Some(give_coin))?.first().map_or(0, |x| x.confirmed_units);
-        let lock_fee = self.fee_per_kb(give_coin).0.saturating_mul(quote::FUND_SIZE) / 1000;
+        let lock_fee = self.fund_fee(give_coin);
         if have < give.0.saturating_add(lock_fee) {
             return Err(DexError::new(ErrorCode::InsufficientFunds, format!("this swap needs {} {give_coin} plus network fees, but {} {give_coin} are spendable", give.format(give_coin.decimals()), Amount(have).format(give_coin.decimals()))));
         }
+        if lock_first {
+            // whoever locks first gives the engine's coin A
+            return self.take_locking_first(maker, id, coin_b, coin_a, b, a).await;
+        }
         self.propose_inner(coin_a, coin_b, a, b, id, Some(PeerTarget::Connected(maker))).await
+    }
+
+    /// The network fee expected for locking coins.
+    pub(crate) fn fund_fee(&self, coin: CoinId) -> u64 {
+        self.fee_per_kb(coin).0.saturating_mul(quote::FUND_SIZE) / 1000
     }
 
     /// If a proposal fits one of our own orders exactly, accepts it without asking (the order is our standing
@@ -1056,15 +1070,7 @@ impl Node {
         match self.swaps_accept(hex::encode(p.swap_id)).await {
             Ok(_) => {
                 tracing::info!("swap {}: accepted automatically for order {}", hex::encode(&p.swap_id[..4]), hex::encode(&p.order_id[..4]));
-                // remember what this swap took, so that it goes back into the order if the swap ends without a trade
-                let order = lock(&self.orders.own).get(&p.order_id).map(|o| o.order.to_bytes());
-                if let Some(order) = order {
-                    let mut rec = taken.to_le_bytes().to_vec();
-                    rec.extend_from_slice(&order);
-                    if let Err(e) = self.store.set_meta(&fill_key(&p.swap_id), &rec) {
-                        tracing::warn!("cannot save which order swap {} filled: {e}", hex::encode(&p.swap_id[..4]));
-                    }
-                }
+                self.save_fill(&p.swap_id, p.order_id, taken);
                 self.after_fill(p.order_id).await;
             }
             Err(e) => {
@@ -1076,8 +1082,28 @@ impl Node {
         }
     }
 
+    /// Remembers what a swap took from an order, so that it goes back on offer if the swap ends without a trade.
+    pub(crate) fn save_fill(&self, swap_id: &[u8; 32], order_id: OrderId, taken: u64) {
+        let order = lock(&self.orders.own).get(&order_id).map(|o| o.order.to_bytes());
+        if let Some(order) = order {
+            let mut rec = taken.to_le_bytes().to_vec();
+            rec.extend_from_slice(&order);
+            if let Err(e) = self.store.set_meta(&fill_key(swap_id), &rec) {
+                tracing::warn!("cannot save which order swap {} filled: {e}", hex::encode(&swap_id[..4]));
+            }
+        }
+    }
+
+    /// Undoes `reserve_from_order` and `save_fill` for a swap that did not begin after all.
+    pub(crate) fn unreserve(&self, swap_id: &[u8; 32], order_id: OrderId, taken: u64) {
+        let _ = self.store.set_meta(&fill_key(swap_id), &[]);
+        if let Some(o) = lock(&self.orders.own).get_mut(&order_id) {
+            o.remaining = o.remaining.saturating_add(taken);
+        }
+    }
+
     /// The id an order has now: itself, or what it was signed again as in the last two minutes.
-    fn current_order_id(&self, id: OrderId) -> OrderId {
+    pub(crate) fn current_order_id(&self, id: OrderId) -> OrderId {
         // an order signed again twice in two minutes (renewed, or part-filled by two swaps in a row) is followed to its
         // newest id; the answer is only used if that order is still ours
         let replaced = lock(&self.orders.replaced);
@@ -1093,18 +1119,23 @@ impl Node {
 
     /// Does the proposal match our order to the unit? If so, takes its amount out of the order and returns it.
     fn reserve_for_proposal(&self, p: &Proposal) -> Option<u64> {
+        self.reserve_from_order(p.order_id, (p.coin_a, p.amount_a), (p.coin_b, p.amount_b))
+    }
+
+    /// Takes a trade in which we give `gives` and get `gets` out of our order, if it matches it to the unit.
+    pub(crate) fn reserve_from_order(&self, order_id: OrderId, gives: (CoinId, u64), gets: (CoinId, u64)) -> Option<u64> {
         let mut own = lock(&self.orders.own);
-        let o = own.get_mut(&p.order_id)?;
+        let o = own.get_mut(&order_id)?;
         let (base, quote) = coins_of(&o.order)?;
         let price = price_of(&o.order)?;
         let taken = match o.order.body.side {
             Side::Sell => {
-                let ok = p.coin_a == base && p.coin_b == quote && price.quote_for_base(Amount(p.amount_a), Rounding::Up)?.0 == p.amount_b;
-                ok.then_some(p.amount_a)?
+                let ok = gives.0 == base && gets.0 == quote && price.quote_for_base(Amount(gives.1), Rounding::Up)?.0 == gets.1;
+                ok.then_some(gives.1)?
             }
             Side::Buy => {
-                let ok = p.coin_a == quote && p.coin_b == base && price.quote_for_base(Amount(p.amount_b), Rounding::Down)?.0 == p.amount_a;
-                ok.then_some(p.amount_b)?
+                let ok = gives.0 == quote && gets.0 == base && price.quote_for_base(Amount(gets.1), Rounding::Down)?.0 == gives.1;
+                ok.then_some(gets.1)?
             }
         };
         if taken < o.order.body.min_base_amount || taken > o.remaining || o.order.body.expires_at <= unix_now() {
@@ -1115,7 +1146,7 @@ impl Node {
     }
 
     /// After a fill: re-announce what is left under a new id, or take the order down if too little is left.
-    async fn after_fill(self: &Arc<Self>, order_id: OrderId) {
+    pub(crate) async fn after_fill(self: &Arc<Self>, order_id: OrderId) {
         let Some(own) = lock(&self.orders.own).remove(&order_id) else { return };
         self.publish_cancel(&own.order.body.pair, order_id).await;
         if own.remaining >= own.order.body.min_base_amount

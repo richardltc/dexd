@@ -226,8 +226,8 @@ impl SwapsRpcServer for Arc<RpcApi> {
         self.node.swaps_events(swap_id, after).map_err(rpc_err)
     }
 
-    async fn take(&self, order_id: String, amount: String) -> RpcResult<SwapInfo> {
-        self.node.swaps_take(order_id, amount).await.map_err(rpc_err)
+    async fn take(&self, order_id: String, amount: String, lock_first: Option<bool>) -> RpcResult<SwapInfo> {
+        self.node.swaps_take_as(order_id, amount, lock_first.unwrap_or(false)).await.map_err(rpc_err)
     }
 
     async fn outbox(&self) -> RpcResult<Vec<OutMessage>> {

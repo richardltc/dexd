@@ -63,6 +63,12 @@ relay = true
 # external = ["/ip4/203.0.113.5/tcp/7651"]
 external = []
 
+[swaps]
+# Let people who take your offers lock their coins first and hold the swap's secret, with you locking second. Made for
+# phones, which may be switched off at any moment. The one with the secret can wait and see how the price moves before
+# finishing, so only switch it on if you accept that. Test networks only for now: it does nothing on mainnet.
+taker_locks_first = false
+
 [watch]
 # In a swap, whoever locks their coins second must be running to finish it, or can lose them. So before your coins are
 # locked second, dexd leaves the finishing transactions, already signed, with two other dexds that stay on. They hold no
@@ -124,6 +130,7 @@ pub struct Config {
     pub rpc: Rpc,
     pub coins: Coins,
     pub p2p: P2p,
+    pub swaps: Swaps,
     pub watch: Watch,
     pub remote: Remote,
     pub prices: Prices,
@@ -180,6 +187,12 @@ impl Default for P2p {
     fn default() -> Self {
         Self { enabled: true, listen: vec!["/ip4/0.0.0.0/tcp/7651".into()], bootstrap: vec![], default_seeds: true, mdns: true, target_peers: 8, max_inbound: 128, max_connections: 160, upnp: true, relay: true, external: vec![] }
     }
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Swaps {
+    pub taker_locks_first: bool,
 }
 
 #[derive(Debug, Deserialize)]
