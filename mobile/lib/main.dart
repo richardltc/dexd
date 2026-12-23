@@ -106,6 +106,8 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
   bool _singleHomeGateway = false;
   bool _walletExists = false;
   bool _backupConfirmed = false;
+  /// The recovery words are on screen only after the user asks for them.
+  bool _showWords = false;
   bool _biometricsAvailable = false;
   bool _biometricsEnabled = false;
   int _autoLockMinutes = 5;
@@ -129,6 +131,10 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
   Map<String, String> _addresses = const {};
   Map<String, BigInt> _confirmedBalances = const {};
   Map<String, BigInt> _pendingBalances = const {};
+  /// The last checked balance of each coin and when it was seen (seconds since 1970), to show while the wallet is
+  /// locked. Display only: nothing spends from it.
+  Map<String, (BigInt, int)> _lastBalances = {};
+  String? _lastBalancesPath;
   Map<String, List<GatewayUtxo>> _confirmedUtxos = const {};
   List<GatewayTxHistoryItem> _txHistory = const [];
   bool _syncingBalances = false;
@@ -158,6 +164,8 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.paused || state == AppLifecycleState.inactive) {
       _pausedAt ??= DateTime.now();
+      // gone before the app switcher takes its picture
+      if (_showWords) setState(() => _showWords = false);
     }
     if (state == AppLifecycleState.paused) {
       // In the background nothing is polled. Header connections are kept for a short while, so that
@@ -190,6 +198,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       final walletPath = '$dir/wallet.dexw';
       core?.chainsInit(dir);
       final settingsPath = '$dir/settings.json';
+      await _loadLastBalances();
       String savedUrl = _gatewayUrl;
       String savedWebhook = _webhookUrl;
       String savedPin = _gatewayPin;
@@ -197,6 +206,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       int savedAutoLock = _autoLockMinutes;
       final savedIndexes = <String, int>{};
       int? savedSince;
+      bool savedBackup = false;
       final savedGuesses = <String, int>{};
       final settingsFile = File(settingsPath);
       if (await settingsFile.exists()) {
@@ -210,6 +220,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
         savedHome = (map['single_home_gateway'] as bool?) ?? false;
         savedAutoLock = (map['auto_lock_mins'] as num?)?.toInt() ?? 5;
         savedSince = (map['wallet_since'] as num?)?.toInt();
+        savedBackup = (map['backup_confirmed'] as bool?) ?? false;
         final rawGuesses = map['guessed_since'];
         if (rawGuesses is Map) {
           rawGuesses.forEach((k, v) => savedGuesses[k as String] = (v as num).toInt());
@@ -244,6 +255,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
         _autoLockMinutes = savedAutoLock;
         _addressIndexes = savedIndexes;
         _walletSince = savedSince;
+        _backupConfirmed = savedBackup;
         _guessedSince = savedGuesses;
         _biometricsAvailable = bioAvailable;
         _biometricsEnabled = bioEnabled;
@@ -281,6 +293,44 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
     } catch (_) {}
   }
 
+  Future<void> _loadLastBalances() async {
+    try {
+      final dir = await _appChannel.invokeMethod<String>('getNoBackupDir');
+      if (dir == null || dir.isEmpty) return;
+      _lastBalancesPath = '$dir/balances.json';
+      final map = jsonDecode(await File(_lastBalancesPath!).readAsString()) as Map<String, dynamic>;
+      final saved = <String, (BigInt, int)>{
+        for (final e in map.entries) e.key: (BigInt.parse(e.value['units'] as String), (e.value['at'] as num).toInt()),
+      };
+      if (mounted) setState(() => _lastBalances = saved);
+    } catch (_) {
+      // nothing saved yet
+    }
+  }
+
+  /// Notes a balance whose coins have all been checked. Written to disk only when the figure changes.
+  void _remember(String ticker, BigInt total) {
+    final changed = _lastBalances[ticker]?.$1 != total;
+    _lastBalances = {..._lastBalances, ticker: (total, DateTime.now().millisecondsSinceEpoch ~/ 1000)};
+    if (changed) unawaited(_saveLastBalances());
+  }
+
+  Future<void> _saveLastBalances() async {
+    final path = _lastBalancesPath;
+    if (path == null) return;
+    try {
+      await File(path).writeAsString(jsonEncode({
+        for (final e in _lastBalances.entries) e.key: {'units': e.value.$1.toString(), 'at': e.value.$2},
+      }));
+    } catch (_) {}
+  }
+
+  /// For another wallet: what was seen belongs to the old one.
+  void _forgetLastBalances() {
+    _lastBalances = {};
+    unawaited(_saveLastBalances());
+  }
+
   Future<void> _persistSettings() async {
     final path = _settingsPath;
     if (path == null) return;
@@ -294,6 +344,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
         'address_indexes': _addressIndexes,
         if (_walletSince != null) 'wallet_since': _walletSince,
         'guessed_since': _guessedSince,
+        'backup_confirmed': _backupConfirmed,
       }));
     } catch (_) {}
   }
@@ -401,6 +452,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
           _confirmedUtxos = {..._confirmedUtxos, ticker: result.checked};
           _confirmedBalances = {..._confirmedBalances, ticker: _sum(result.checked)};
           _pendingBalances = {..._pendingBalances, ticker: _sum(result.unchecked)};
+          if (result.unchecked.isEmpty) _remember(ticker, _sum(result.checked));
           if (rescan && highestUsed > currentIdx) {
             _addressIndexes = {..._addressIndexes, ticker: highestUsed};
             _addresses = {
@@ -606,6 +658,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
           _confirmedUtxos = {..._confirmedUtxos, ticker: checked};
           _confirmedBalances = {..._confirmedBalances, ticker: _sum(checked)};
           _pendingBalances = {..._pendingBalances, ticker: _sum(result.unchecked)};
+          if (result.unchecked.isEmpty) _remember(ticker, _sum(checked));
         });
       }
     } finally {
@@ -629,7 +682,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
     unawaited(_refreshBalances());
   }
 
-  void _applyUnlockedWords(DexRustCore core, String words, {bool markConfirmed = false}) {
+  void _applyUnlockedWords(DexRustCore core, String words) {
     final addrs = <String, String>{};
     for (final (ticker, _) in _supportedCoins) {
       final idx = _addressIndexes[ticker] ?? 0;
@@ -639,7 +692,6 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       _walletExists = true;
       _walletWords = words;
       _addresses = addrs;
-      if (markConfirmed) _backupConfirmed = true;
     });
     unawaited(_refreshBalances());
   }
@@ -768,10 +820,12 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       return;
     }
     final since = await _promptFirstUse();
+    _forgetLastBalances();
     _walletSince = since == null ? null : since.millisecondsSinceEpoch ~/ 1000 - 7 * 86400;
     _guessedSince = {};
+    _backupConfirmed = true;
     await _persistSettings();
-    _applyUnlockedWords(core, normalized, markConfirmed: true);
+    _applyUnlockedWords(core, normalized);
   }
 
   Future<void> _confirmBackup() async {
@@ -779,6 +833,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
     if (wordsText == null) return;
     final words = wordsText.split(RegExp(r'\s+')).where((w) => w.isNotEmpty).toList();
     if (words.length < 3) return;
+    setState(() => _showWords = false); // not left readable behind the questions
     // 3 evenly spaced 1-based positions, smallest first.
     final positions = <int>[1, (words.length ~/ 2) + 1, words.length];
     final ctrls = [for (var i = 0; i < 3; i++) TextEditingController()];
@@ -826,6 +881,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
     if (!mounted || ok == null) return;
     if (ok) {
       setState(() => _backupConfirmed = true);
+      unawaited(_persistSettings());
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Backup confirmed.')),
       );
@@ -978,8 +1034,10 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       );
       return;
     }
+    _forgetLastBalances();
     _walletSince = DateTime.now().millisecondsSinceEpoch ~/ 1000;
     _guessedSince = {};
+    _backupConfirmed = false;
     await _persistSettings();
     _applyUnlockedWords(core, words);
   }
@@ -1076,8 +1134,10 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
   }
 
   void _lockWallet() {
+    unawaited(_saveLastBalances()); // with the latest times
     setState(() {
       _walletWords = null;
+      _showWords = false;
       _scripts.clear();
       _checkNotes = const {};
       _waiting = const {};
@@ -1112,6 +1172,8 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
         gatewayConnected: _gatewayInfo != null,
         offers: _offers,
         balances: _confirmedBalances,
+        locked: _walletExists && _walletWords == null,
+        lastBalances: _lastBalances,
         onOpenWallet: () => setState(() => _tab = 1),
       ),
       _WalletTab(
@@ -1119,6 +1181,8 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
         tips: _tips,
         walletExists: _walletExists,
         backupConfirmed: _backupConfirmed,
+        showWords: _showWords,
+        onToggleWords: () => setState(() => _showWords = !_showWords),
         biometricsAvailable: _biometricsAvailable,
         biometricsEnabled: _biometricsEnabled,
         autoLockMinutes: _autoLockMinutes,
@@ -1127,6 +1191,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
         addressIndexes: _addressIndexes,
         confirmedBalances: _confirmedBalances,
         pendingBalances: _pendingBalances,
+        lastBalances: _lastBalances,
         checkNotes: _checkNotes,
         checking: {
           ..._waiting.keys,
@@ -1211,7 +1276,10 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       body: SafeArea(child: pages[_tab]),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _tab,
-        onDestinationSelected: (index) => setState(() => _tab = index),
+        onDestinationSelected: (index) => setState(() {
+          _tab = index;
+          _showWords = false;
+        }),
         destinations: const [
           NavigationDestination(
             icon: Icon(Icons.swap_horiz_outlined),
@@ -1241,17 +1309,32 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
 
 enum _SwapMode { now, offer }
 
+/// "as of 14:05" today, "as of 22 Dec 14:05" before.
+String _asOf(int seconds) {
+  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  final t = DateTime.fromMillisecondsSinceEpoch(seconds * 1000);
+  final now = DateTime.now();
+  final time = '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}';
+  final today = t.year == now.year && t.month == now.month && t.day == now.day;
+  final date = '${t.day} ${months[t.month - 1]}${t.year == now.year ? '' : ' ${t.year}'}';
+  return today ? 'as of $time' : 'as of $date $time';
+}
+
 class _SwapTab extends StatefulWidget {
   const _SwapTab({
     required this.gatewayConnected,
     required this.offers,
     required this.balances,
+    required this.locked,
+    required this.lastBalances,
     required this.onOpenWallet,
   });
 
   final bool gatewayConnected;
   final List<MarketOrder> offers;
   final Map<String, BigInt> balances;
+  final bool locked;
+  final Map<String, (BigInt, int)> lastBalances;
   final VoidCallback onOpenWallet;
 
   @override
@@ -1418,7 +1501,20 @@ class _SwapTabState extends State<_SwapTab> {
     );
 
     final fromBalance = widget.balances[_fromCoin] ?? BigInt.zero;
-    final Widget fromMetaWidget = Wrap(
+    final last = widget.lastBalances[_fromCoin];
+    final Widget fromMetaWidget = widget.locked
+        ? Wrap(
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 4,
+            children: [
+              Text(
+                last == null ? 'Wallet locked' : 'Wallet locked · ${formatUnits(last.$1)} $_fromCoin ${_asOf(last.$2)}',
+                style: smallStyle,
+              ),
+              InkWell(onTap: widget.onOpenWallet, child: Text('Unlock', style: linkStyle)),
+            ],
+          )
+        : Wrap(
       crossAxisAlignment: WrapCrossAlignment.center,
       spacing: 4,
       children: [
@@ -1682,6 +1778,8 @@ class _WalletTab extends StatelessWidget {
     required this.tips,
     required this.walletExists,
     required this.backupConfirmed,
+    required this.showWords,
+    required this.onToggleWords,
     required this.biometricsAvailable,
     required this.biometricsEnabled,
     required this.autoLockMinutes,
@@ -1690,6 +1788,7 @@ class _WalletTab extends StatelessWidget {
     required this.addressIndexes,
     required this.confirmedBalances,
     required this.pendingBalances,
+    required this.lastBalances,
     required this.checkNotes,
     required this.checking,
     required this.confirmedUtxos,
@@ -1713,6 +1812,8 @@ class _WalletTab extends StatelessWidget {
   final Map<String, ChainTip?> tips;
   final bool walletExists;
   final bool backupConfirmed;
+  final bool showWords;
+  final VoidCallback onToggleWords;
   final bool biometricsAvailable;
   final bool biometricsEnabled;
   final int autoLockMinutes;
@@ -1722,6 +1823,7 @@ class _WalletTab extends StatelessWidget {
   final Map<String, BigInt> confirmedBalances;
   final Map<String, BigInt> pendingBalances;
   final Map<String, String> checkNotes;
+  final Map<String, (BigInt, int)> lastBalances;
   final Set<String> checking;
   final Map<String, List<GatewayUtxo>> confirmedUtxos;
   final List<GatewayTxHistoryItem> txHistory;
@@ -2171,7 +2273,7 @@ class _WalletTab extends StatelessWidget {
                     children: [
                       Expanded(
                         child: Text(
-                          backupConfirmed ? 'Wallet unlocked' : 'Recovery words (write these down)',
+                          'Wallet unlocked',
                           style: textTheme.titleSmall,
                         ),
                       ),
@@ -2182,7 +2284,30 @@ class _WalletTab extends StatelessWidget {
                       ),
                     ],
                   ),
-                  if (!backupConfirmed) ...[
+                  const SizedBox(height: 4),
+                  if (backupConfirmed)
+                    Row(
+                      children: [
+                        Icon(Icons.verified_rounded, size: 18, color: Colors.green.shade700),
+                        const SizedBox(width: 6),
+                        Text(
+                          'Backup confirmed',
+                          style: textTheme.bodySmall?.copyWith(color: Colors.green.shade700),
+                        ),
+                      ],
+                    )
+                  else
+                    Text(
+                      'Write down your recovery words and keep them safe. They are the only way to get your coins back.',
+                      style: textTheme.bodySmall,
+                    ),
+                  const SizedBox(height: 8),
+                  OutlinedButton.icon(
+                    onPressed: onToggleWords,
+                    icon: Icon(showWords ? Icons.visibility_off_outlined : Icons.visibility_outlined, size: 18),
+                    label: Text(showWords ? 'Hide recovery words' : 'Show recovery words'),
+                  ),
+                  if (showWords) ...[
                     const SizedBox(height: 8),
                     Builder(
                       builder: (ctx) {
@@ -2218,23 +2343,13 @@ class _WalletTab extends StatelessWidget {
                         );
                       },
                     ),
-                    const SizedBox(height: 12),
+                  ],
+                  if (!backupConfirmed) ...[
+                    const SizedBox(height: 8),
                     FilledButton.tonalIcon(
                       onPressed: onConfirmBackup,
                       icon: const Icon(Icons.verified_outlined, size: 18),
                       label: const Text('Confirm backup'),
-                    ),
-                  ] else ...[
-                    const SizedBox(height: 4),
-                    Row(
-                      children: [
-                        Icon(Icons.verified_rounded, size: 18, color: Colors.green.shade700),
-                        const SizedBox(width: 6),
-                        Text(
-                          'Backup confirmed',
-                          style: textTheme.bodySmall?.copyWith(color: Colors.green.shade700),
-                        ),
-                      ],
                     ),
                   ],
                   if (biometricsAvailable || biometricsEnabled) ...[
@@ -2323,12 +2438,24 @@ class _WalletTab extends StatelessWidget {
                       crossAxisAlignment: CrossAxisAlignment.end,
                       children: [
                         Text(
-                          '${formatUnits(confirmedBalances[ticker] ?? BigInt.zero)} $ticker',
+                          // until this coin has been looked up, the figure last seen
+                          confirmedBalances.containsKey(ticker) || !walletExists
+                              ? '${formatUnits(confirmedBalances[ticker] ?? BigInt.zero)} $ticker'
+                              : lastBalances[ticker] != null
+                                  ? '${formatUnits(lastBalances[ticker]!.$1)} $ticker'
+                                  : walletWords == null
+                                      ? 'Locked'
+                                      : '0 $ticker',
                           style: const TextStyle(
                             fontWeight: FontWeight.w600,
                             fontFeatures: [FontFeature.tabularFigures()],
                           ),
                         ),
+                        if (!confirmedBalances.containsKey(ticker) && lastBalances[ticker] != null)
+                          Text(
+                            _asOf(lastBalances[ticker]!.$2),
+                            style: textTheme.bodySmall?.copyWith(fontSize: 11),
+                          ),
                         if ((pendingBalances[ticker] ?? BigInt.zero) > BigInt.zero)
                           Text(
                             '+${formatUnits(pendingBalances[ticker]!)} not checked yet',

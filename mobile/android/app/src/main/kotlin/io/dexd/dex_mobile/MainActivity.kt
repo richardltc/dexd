@@ -35,6 +35,8 @@ class MainActivity : FlutterActivity() {
             .setMethodCallHandler { call, result ->
                 when (call.method) {
                     "getFilesDir" -> result.success(filesDir.absolutePath)
+                    // never copied into Android's backups
+                    "getNoBackupDir" -> result.success(noBackupFilesDir.absolutePath)
                     "canUseBiometrics" -> result.success(canUseBiometrics())
                     "hasBiometricKey" -> result.success(hasBiometricKey())
                     "biometricClear" -> {
