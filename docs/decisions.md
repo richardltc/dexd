@@ -811,7 +811,7 @@ Follows `docs/pairing-proposal.md` and the choices of the same day. What exists 
 - **Built (user, 2026-12-23: "yes please"; test coins only):** see stage 4 in `docs/spec/09-phone-swaps.md`. The app uses `swap.quote` and `swap.start`, so choosing offers and rounding are dexd's own.
 - A build for test coins has its own Android id (`.regtest`), name and wallet, so trying swaps cannot touch real coins.
 - The Android service is of the type "special use": the ordinary type for syncing is stopped by Android after 6 hours a day.
-- **Not done yet:** a try on a real phone.
+- **Tried on a real phone (user, 2026-12-23: "they all worked"):** three swaps over Wi-Fi, all completed. **Not done yet:** a swap lasting over an hour, as with real coins.
 - **Open:** whether dexd should let takers lock first by default, or offers should say whether their owner does.
 - **Trying it over Wi-Fi (user, 2026-12-23: no USB cable):** the playground can listen on the home network (`LISTEN`), and the build for test coins has a "Get test coins" button. The nodes' control ports stay on the computer itself.
 - **Fault found and fixed, in dexd too:** when dexd began to read its wallet again (new addresses to watch), it could for a moment take the empty wallet for a complete one, and a swap or payment was refused with "0 available". Nothing was locked and no coins were at risk. The check now looks at the reading itself; a swap waits up to 20 seconds for it. It is in 0.2.0 as well.

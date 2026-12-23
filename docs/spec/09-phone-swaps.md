@@ -1,4 +1,4 @@
-# Swaps on the phone (approved 2026-12-23; stages 1 to 3 built, 4 built but not yet tried on a phone; test coins only)
+# Swaps on the phone (approved 2026-12-23; stages 1 to 4 built and tried on a real phone; test coins only)
 
 **Build order (user, 2026-12-23):** first, in the desktop dexd, watchers and a longer gap between the refund times
 ([10-swap-watchers.md](10-swap-watchers.md)); then the reversed order for phones described here.
@@ -87,8 +87,9 @@ phone's lock **and** the phone is lost before it is next switched on, the refund
    from just after sending its lock: always both paid or both refunded; a stuck claim is raised by the watcher; a watcher
    never starts the claim and never takes both coins. On real regtest nodes: phone and its files deleted with both sides
    locked; the watchers sent the refund, and a new phone with only the recovery words had the coins back.
-4. **Screens, a notification and Android's foreground service.** Built 2026-12-23; **still to be tried on a real phone
-   with the screen off.** Price, start, progress, refund and cancel screens (`mobile/lib/src/swaps.dart`) over dexd's own
+4. **Screens, a notification and Android's foreground service.** Built 2026-12-23, and tried the same day by the
+   user on a real phone over Wi-Fi: three swaps, all completed. **Still to be tried: a swap as long as a real one** (over
+   an hour, where Android's battery saving bites harder; these took minutes). Price, start, progress, refund and cancel screens (`mobile/lib/src/swaps.dart`) over dexd's own
    `swap.quote` and `swap.start`, always locking first. Whole swaps were run through these screens on a computer with the
    real core and real regtest nodes (`mobile/live_test.sh`).
    `SwapService.kt` keeps the app alive with the screen off while a swap has something to do, and takes it up again if
