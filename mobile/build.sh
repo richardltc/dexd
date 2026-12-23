@@ -2,12 +2,22 @@
 set -euo pipefail
 
 # Build script for the Android-first Flutter mobile wallet (`mobile/`).
-# Usage: ./mobile/build.sh [test|debug|release]
+# Usage: ./mobile/build.sh [test|debug|release|testcoins]
+#
+# testcoins: a separate app ("dexd TEST", with its own wallet) for trying swaps against the playground on this computer
+# (docs/spec/09-phone-swaps.md, "Trying it"). HOST_FOR_PHONE is where the phone finds this computer: its address on the
+# home network, or 127.0.0.1 (the default) on a USB cable with `adb reverse`, or 10.0.2.2 for the emulator (ABI=x86_64).
 
 MODE="${1:-debug}"
+ABI="${ABI:-arm64-v8a}"
+case "$ABI" in
+  arm64-v8a) RUST_TARGET=aarch64-linux-android; FLUTTER_TARGET=android-arm64 ;;
+  x86_64) RUST_TARGET=x86_64-linux-android; FLUTTER_TARGET=android-x64 ;;
+  *) echo "error: ABI must be arm64-v8a or x86_64" >&2; exit 1 ;;
+esac
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-FLUTTER="${FLUTTER:-/home/richard/bin/flutter/bin/flutter}"
+FLUTTER="${FLUTTER:-$HOME/bin/flutter/bin/flutter}"
 ANDROID_SDK="${ANDROID_HOME:-$HOME/Android/Sdk}"
 
 if [[ ! -x "$FLUTTER" ]]; then
@@ -28,19 +38,40 @@ if [[ -z "$NDK_DIR" || ! -d "$NDK_DIR" ]]; then
 fi
 
 TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
-CLANG="$TOOLCHAIN/aarch64-linux-android24-clang"
+CLANG="$TOOLCHAIN/${RUST_TARGET}24-clang"
 AR="$TOOLCHAIN/llvm-ar"
 
-echo "==> Building libdex_mobile.so (aarch64-linux-android, release)"
-CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CLANG" \
-CC_aarch64_linux_android="$CLANG" \
-AR_aarch64_linux_android="$AR" \
-  cargo build --manifest-path "$REPO_ROOT/Cargo.toml" -p dex-mobile --target aarch64-linux-android --release
+echo "==> Building libdex_mobile.so ($RUST_TARGET, release)"
+UNDERSCORED="${RUST_TARGET//-/_}"
+env "CARGO_TARGET_${UNDERSCORED^^}_LINKER=$CLANG" "CC_$UNDERSCORED=$CLANG" "AR_$UNDERSCORED=$AR" \
+  cargo build --manifest-path "$REPO_ROOT/Cargo.toml" -p dex-mobile --target "$RUST_TARGET" --release
 
-OUT_DIR="$SCRIPT_DIR/android/app/src/main/jniLibs/arm64-v8a"
+LIBS="$SCRIPT_DIR/android/app/src/main/jniLibs"
+# only the one being built for goes into the app
+rm -f "$LIBS/arm64-v8a/libdex_mobile.so" "$LIBS/x86_64/libdex_mobile.so"
+OUT_DIR="$LIBS/$ABI"
 mkdir -p "$OUT_DIR"
-cp "$REPO_ROOT/target/aarch64-linux-android/release/libdex_mobile.so" "$OUT_DIR/libdex_mobile.so"
+cp "$REPO_ROOT/target/$RUST_TARGET/release/libdex_mobile.so" "$OUT_DIR/libdex_mobile.so"
 ls -lh "$OUT_DIR/libdex_mobile.so"
+
+if [[ "$MODE" == testcoins ]]; then
+  echo "==> Building the test-coin app ($ABI)"
+  HOST="${HOST_FOR_PHONE:-127.0.0.1}"
+  DEFINES="$(mktemp)"
+  trap 'rm -f "$DEFINES"' EXIT
+  # the playground's ports (crates/dex-mobile/examples/playground.rs)
+  python3 - "$HOST" > "$DEFINES" <<'PY'
+import json, sys
+h = sys.argv[1]
+net = {"coins": {"BTC": [f"{h}:29201"], "LTC": [f"{h}:29211"]}, "dexds": [f"{h}:{p}" for p in (29220, 29221, 29222)], "faucet": f"{h}:29230"}
+print(json.dumps({"DEX_NETWORK": "regtest", "DEX_TEST_NET": json.dumps(net)}))
+PY
+  (cd "$SCRIPT_DIR" && DEX_NETWORK=regtest "$FLUTTER" build apk --release --target-platform "$FLUTTER_TARGET" --dart-define-from-file="$DEFINES")
+  APK="$SCRIPT_DIR/build/app/outputs/flutter-apk/dexd-mobile-testcoins-$ABI.apk"
+  cp "$SCRIPT_DIR/build/app/outputs/flutter-apk/app-release.apk" "$APK"
+  echo "==> APK: $APK"
+  exit 0
+fi
 
 echo "==> Running Rust unit tests (dex-mobile)"
 cargo test --manifest-path "$REPO_ROOT/Cargo.toml" -p dex-mobile
@@ -54,20 +85,20 @@ case "$MODE" in
     ;;
   debug)
     echo "==> Building Android debug APK"
-    (cd "$SCRIPT_DIR" && "$FLUTTER" build apk --debug --target-platform android-arm64)
+    (cd "$SCRIPT_DIR" && "$FLUTTER" build apk --debug --target-platform "$FLUTTER_TARGET")
     cp "$SCRIPT_DIR/build/app/outputs/flutter-apk/app-debug.apk" "$SCRIPT_DIR/build/app/outputs/flutter-apk/dexd-mobile-debug.apk"
     ls -lh "$SCRIPT_DIR/build/app/outputs/flutter-apk/dexd-mobile-debug.apk"
     echo "==> APK: $SCRIPT_DIR/build/app/outputs/flutter-apk/dexd-mobile-debug.apk"
     ;;
   release)
     echo "==> Building Android release APK (arm64-v8a)"
-    (cd "$SCRIPT_DIR" && "$FLUTTER" build apk --release --target-platform android-arm64)
+    (cd "$SCRIPT_DIR" && "$FLUTTER" build apk --release --target-platform "$FLUTTER_TARGET")
     cp "$SCRIPT_DIR/build/app/outputs/flutter-apk/app-release.apk" "$SCRIPT_DIR/build/app/outputs/flutter-apk/dexd-mobile.apk"
     ls -lh "$SCRIPT_DIR/build/app/outputs/flutter-apk/dexd-mobile.apk"
     echo "==> APK: $SCRIPT_DIR/build/app/outputs/flutter-apk/dexd-mobile.apk"
     ;;
   *)
-    echo "usage: $0 [test|debug|release]" >&2
+    echo "usage: $0 [test|debug|release|testcoins]" >&2
     exit 1
     ;;
 esac

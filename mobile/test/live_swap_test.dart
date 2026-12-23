@@ -1,0 +1,140 @@
+// A whole swap through the app's own screens, with the real Rust core and the playground's real test chains
+// (docs/spec/09-phone-swaps.md, "Trying it"). Skipped unless DEX_LIVE is set; `mobile/live_test.sh` runs it.
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:dex_mobile/main.dart';
+import 'package:dex_mobile/src/rust_bridge.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+const _password = 'a-test-password';
+
+void main() {
+  final env = Platform.environment;
+
+  testWidgets('a swap from the first tap to the coins', (tester) async {
+    tester.view.physicalSize = const Size(1080, 2200);
+    tester.view.devicePixelRatio = 2.6;
+    addTearDown(tester.view.reset);
+    final dir = Directory.systemTemp.createTempSync('dexd-live');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    var serviceStarts = 0;
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('io.dexd/app'), (call) async {
+      if (call.method == 'swapServiceStart') serviceStarts++;
+      return switch (call.method) {
+        'getFilesDir' || 'getNoBackupDir' => dir.path,
+        'swapServiceStart' => true,
+        _ => false,
+      };
+    });
+    await tester.runAsync(() async {
+      final fonts = '${env['FLUTTER_ROOT']}/bin/cache/artifacts/material_fonts';
+      for (final (family, files) in [('Roboto', ['Roboto-Regular.ttf', 'Roboto-Medium.ttf', 'Roboto-Bold.ttf']), ('MaterialIcons', ['MaterialIcons-Regular.otf'])]) {
+        final loader = FontLoader(family);
+        for (final f in files) {
+          loader.addFont(File('$fonts/$f').readAsBytes().then((b) => ByteData.sublistView(b)));
+        }
+        await loader.load();
+      }
+    });
+    final core = DexRustCore.tryOpen()!;
+    final words = core.generateWords(); // a new wallet, as the playground may have been used before
+    core.walletSaveNew(path: '${dir.path}/wallet.dexw', password: _password, words: words);
+    File('${dir.path}/settings.json').writeAsStringSync(jsonEncode({'backup_confirmed': true}));
+
+    // lets real time pass for the core, and the same time for the app's timers
+    Future<void> live([int ms = 500]) async {
+      await tester.runAsync(() => Future<void>.delayed(Duration(milliseconds: ms)));
+      await tester.pump(Duration(milliseconds: ms));
+    }
+
+    Future<void> until(String what, bool Function() ready, {int secs = 90}) async {
+      final t = Stopwatch()..start();
+      while (!ready()) {
+        if (t.elapsed.inSeconds > secs) {
+          final texts = tester.widgetList<Text>(find.byType(Text)).map((t) => t.data).join(' | ');
+          fail('waited $secs s for $what; on screen: $texts');
+        }
+        await live();
+      }
+    }
+
+    var shot = 0;
+    Future<void> picture(String name) async {
+      await expectLater(find.byType(MaterialApp), matchesGoldenFile('${env['DEX_SHOTS']}/${(++shot).toString().padLeft(2, '0')}-$name.png'));
+    }
+
+    bool shows(String text) => find.textContaining(text).evaluate().isNotEmpty;
+
+    await tester.pumpWidget(const DexMobileApp());
+    await until('the wallet to be found', () => shows('Unlock'));
+    await picture('locked');
+    await tester.tap(find.text('Wallet'));
+    await live();
+    await tester.tap(find.textContaining('Unlock').first);
+    await live();
+    await tester.enterText(find.byType(TextField).last, _password);
+    await tester.tap(find.widgetWithText(FilledButton, 'Unlock').last);
+    await live();
+    await tester.tap(find.text('Swap'));
+    await until('the button for test coins', () => shows('Get test coins'));
+    await tester.tap(find.text('Get test coins'));
+    await until('the test coins', () => shows('Your balance: ') && !shows('Your balance: 0 '));
+    await tester.tap(find.byType(DropdownButton<String>).last);
+    await live();
+    await tester.tap(find.text('BTC').last);
+    await live();
+    await until('the offer', () => shows('Available: '));
+    await tester.enterText(find.byType(TextField).first, '5');
+    await live();
+    await picture('amount');
+
+    // refused with a plain reason until the watchers have been found
+    for (var turn = 0;; turn++) {
+      await tester.tap(find.text('Review swap'));
+      await until('a price', () => shows('Start swap (') || shows('Get a new price'));
+      if (turn == 0) await picture('review');
+      if (shows('Start swap (')) {
+        await tester.tap(find.textContaining('Start swap ('));
+        await live(100);
+        if (turn == 0) await picture('starting');
+        await until('the swap to begin or be refused', () => shows('Swap id') || shows('Get a new price'));
+      }
+      if (shows('Swap id')) break;
+      await picture('refused');
+      expect(turn, lessThan(8), reason: 'never started');
+      await tester.tap(find.text('Not now'));
+      await live(3000);
+    }
+    expect(serviceStarts, greaterThan(0));
+
+    final seen = <String>{};
+    final t = Stopwatch()..start();
+    while (!shows('Done. You have your BTC.')) {
+      expect(t.elapsed.inMinutes, lessThan(5), reason: 'never finished: $seen');
+      expect(shows('did not go through'), isFalse);
+      final step = tester.widgetList<ListTile>(find.byType(ListTile)).map((l) => (l.title as Text)).where((t) => t.style?.fontWeight == FontWeight.w600).map((t) => t.data!).join();
+      if (step.isNotEmpty && seen.add(step)) {
+        debugPrint('${t.elapsed.inSeconds} s: $step');
+        await picture('step');
+      }
+      await live();
+    }
+    await picture('done');
+    await tester.pageBack();
+    await until('the Activity tab again', () => find.byType(NavigationBar).hitTestable().evaluate().isNotEmpty);
+    await live();
+    await picture('activity');
+    // the coins are there: the screen of the other coin now shows them
+    await tester.tap(find.descendant(of: find.byType(NavigationBar), matching: find.text('Swap')));
+    await live();
+    await tester.tap(find.byType(DropdownButton<String>).first);
+    await live();
+    await tester.tap(find.text('BTC').last);
+    await until('the Bitcoin', () => shows('Your balance: 0.09'));
+    await picture('received');
+    core.chainsStop();
+  }, skip: !env.containsKey('DEX_LIVE'), timeout: const Timeout(Duration(minutes: 9)));
+}

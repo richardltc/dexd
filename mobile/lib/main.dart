@@ -9,6 +9,7 @@ import 'src/gateway_client.dart';
 import 'src/history.dart';
 import 'src/rate.dart';
 import 'src/rust_bridge.dart';
+import 'src/swaps.dart';
 
 const _appChannel = MethodChannel('io.dexd/app');
 
@@ -106,6 +107,8 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
   String? _peersProblem;
   Timer? _peersTimer;
   bool _askingPeers = false;
+  /// Swaps this phone has run, newest first, as its own engine reports them.
+  final _swaps = ValueNotifier<List<Swap>>(const []);
   String _lastHeard = '';
   String? _walletPath;
   String? _settingsPath;
@@ -184,6 +187,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
     _peersTimer?.cancel();
     _recheck?.cancel();
     _stopChains?.cancel();
+    _swaps.dispose();
     super.dispose();
   }
 
@@ -395,6 +399,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
     if (_askingPeers || (state != null && state != AppLifecycleState.resumed)) return;
     _askingPeers = true;
     try {
+      if (swapsOn && _walletPath != null) await _askSwaps();
       final result = await peerOffersInBackground();
       if (!mounted || result == null) return;
       final heard = jsonEncode(result);
@@ -421,6 +426,90 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
     }
   }
 
+  /// The swap engine's state: swaps, and in a build for test coins the balances too (its nodes are not the gateway's).
+  Future<void> _askSwaps() async {
+    try {
+      var state = await callSwaps('app.state') as Map<String, dynamic>;
+      final words = _walletWords;
+      // the engine starts with its wallet locked, also after a rest in the background
+      if (state['unlocked'] != true && words != null) {
+        await callSwaps('wallet.use', {'words': words, 'backup_confirmed': _backupConfirmed});
+        state = await callSwaps('app.state') as Map<String, dynamic>;
+      }
+      if (!mounted) return;
+      _swaps.value = [for (final s in (state['swaps'] as List).cast<Map<String, dynamic>>()) Swap.fromJson(s)];
+      if (_swaps.value.any((s) => !s.finished && !s.waitsForRefund)) unawaited(_keepSwapping());
+      if (_walletWords == null) return;
+      final balances = (state['balances'] as List).cast<Map<String, dynamic>>();
+      setState(() {
+        _confirmedBalances = {for (final b in balances) b['coin'] as String: BigInt.from(b['confirmed_units'] as int)};
+        _pendingBalances = {for (final b in balances) b['coin'] as String: BigInt.from(b['unconfirmed_units'] as int)};
+      });
+    } on SwapError catch (e) {
+      debugPrint('swaps: $e');
+    }
+  }
+
+  /// Android's own service keeps a swap going while the screen is off. It ends by itself when there is nothing to do.
+  Future<void> _keepSwapping() async {
+    try {
+      await _appChannel.invokeMethod<bool>('swapServiceStart', {'network': appNetwork, 'test_net': appTestNet});
+    } on PlatformException catch (e) {
+      debugPrint('swap service: $e');
+    } on MissingPluginException {
+      // not on Android
+    }
+  }
+
+  Future<void> _startSwap(String give, String get) async {
+    if (_walletWords == null) {
+      _say(_walletExists ? 'Unlock your wallet first.' : 'Create a wallet first.');
+      setState(() => _tab = 1);
+      return;
+    }
+    if (!_backupConfirmed) {
+      _say('Confirm your recovery words first. Without them, a lost phone means lost coins.');
+      setState(() => _tab = 1);
+      return;
+    }
+    try {
+      await callSwaps('wallet.use', {'words': _walletWords, 'backup_confirmed': true});
+    } on SwapError catch (e) {
+      _say('$e');
+      return;
+    }
+    if (!mounted) return;
+    final started = await reviewSwap(context, give: give, get: get);
+    if (started == null || started.isEmpty || !mounted) return;
+    _swaps.value = [...started, ..._swaps.value];
+    unawaited(_keepSwapping());
+    setState(() => _tab = 2);
+    openSwap(context, started.first.id, _swaps, formatUnits);
+  }
+
+  Future<void> _getTestCoins(String coin) async {
+    final address = _addresses[coin];
+    if (address == null) return;
+    try {
+      await getTestCoins(coin, address);
+      _say('Asked for test $coin. It arrives in about half a minute.');
+    } catch (_) {
+      if (mounted) _say('The test computer cannot be reached. Is this phone on the same Wi-Fi?');
+    }
+  }
+
+  void _say(String text) => ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+
+  /// The engine forgets the keys too, at once or as soon as no swap needs them.
+  Future<void> _lockEngine() async {
+    try {
+      final r = await callSwaps('wallet.lock') as Map<String, dynamic>;
+      if (r['locked'] != true && mounted) _say('Locked. A swap still needs your keys, so they are kept for it until it no longer does.');
+    } on SwapError catch (e) {
+      debugPrint('lock: $e');
+    }
+  }
+
   void _onGatewayUpdated(
     GatewayInfo? info,
     Map<String, ChainTip?> tips,
@@ -435,7 +524,8 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
   }
 
   Future<void> _refreshBalances({bool rescan = false}) async {
-    if (_syncingBalances || _inBackground) return;
+    // a build for test coins takes its balances from the swap engine
+    if (_syncingBalances || _inBackground || swapsOn) return;
     final uri = Uri.tryParse(_gatewayUrl.trim());
     final words = _walletWords;
     final core = DexRustCore.tryOpen();
@@ -464,7 +554,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
         final reply = await walletScriptsInBackground(jsonEncode({
           'words': words,
           'coin': ticker,
-          'network': 'mainnet',
+          'network': appNetwork,
           'receive': maxIdx + 1 + _receiveLookahead,
           'change': _changeAddressCount,
         }));
@@ -1247,6 +1337,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
 
   void _lockWallet() {
     unawaited(_saveLastBalances()); // with the latest times
+    if (swapsOn) unawaited(_lockEngine());
     setState(() {
       _walletWords = null;
       _showWords = false;
@@ -1353,6 +1444,8 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
         locked: _walletExists && _walletWords == null,
         lastBalances: _lastBalances,
         onOpenWallet: () => setState(() => _tab = 1),
+        onSwap: _startSwap,
+        onTestCoins: _getTestCoins,
       ),
       _WalletTab(
         gatewayInfo: _gatewayInfo,
@@ -1395,7 +1488,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
         onToggleBiometrics: _setBiometricsEnabled,
         onLockWallet: _lockWallet,
       ),
-      _ActivityTab(gatewayInfo: _gatewayInfo, peers: _dexPeers, problem: _peersProblem, offers: _offers),
+      _ActivityTab(gatewayInfo: _gatewayInfo, peers: _dexPeers, problem: _peersProblem, offers: _offers, swaps: _swaps),
       _SettingsTab(
         initialUrl: _gatewayUrl,
         initialWebhook: _webhookUrl,
@@ -1406,7 +1499,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
         onConnected: _onGatewayUpdated,
       ),
     ];
-    final connected = _gatewayInfo != null;
+    final connected = swapsOn ? _dexPeers > 0 : _gatewayInfo != null;
     final statusColor = connected ? Colors.green.shade600 : Theme.of(context).colorScheme.outline;
     return Scaffold(
       appBar: AppBar(
@@ -1417,7 +1510,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
               child: Image.asset('assets/coins/dexd.png', width: 26, height: 26),
             ),
             const SizedBox(width: 8),
-            const Text('dexd mobile', style: TextStyle(fontWeight: FontWeight.w700)),
+            const Text(swapsOn ? 'Test coins' : 'dexd mobile', style: TextStyle(fontWeight: FontWeight.w700)),
           ],
         ),
         actions: [
@@ -1511,6 +1604,8 @@ class _SwapTab extends StatefulWidget {
     required this.locked,
     required this.lastBalances,
     required this.onOpenWallet,
+    required this.onSwap,
+    required this.onTestCoins,
   });
 
   final bool networkConnected;
@@ -1520,6 +1615,8 @@ class _SwapTab extends StatefulWidget {
   final bool locked;
   final Map<String, (BigInt, int)> lastBalances;
   final VoidCallback onOpenWallet;
+  final Future<void> Function(String give, String get) onSwap;
+  final Future<void> Function(String coin) onTestCoins;
 
   @override
   State<_SwapTab> createState() => _SwapTabState();
@@ -1660,6 +1757,15 @@ class _SwapTabState extends State<_SwapTab> {
       return;
     }
     final isOffer = _mode == _SwapMode.offer;
+    if (swapsOn && !isOffer) {
+      if (parseAmount(sendText) == null) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Enter an amount greater than zero.')));
+        return;
+      }
+      FocusScope.of(context).unfocus();
+      unawaited(widget.onSwap('$sendText $_fromCoin', _toCoin));
+      return;
+    }
     final getText = _toAmount.text.trim();
     if (isOffer && getText.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -1789,6 +1895,11 @@ class _SwapTabState extends State<_SwapTab> {
           InkWell(
             onTap: widget.onOpenWallet,
             child: Text('Receive $_fromCoin', style: linkStyle),
+          ),
+        if (swapsOn && (_fromCoin == 'LTC' || _fromCoin == 'BTC') && fromBalance == BigInt.zero)
+          InkWell(
+            onTap: () => unawaited(widget.onTestCoins(_fromCoin)),
+            child: Text('Get test coins', style: linkStyle),
           ),
       ],
     );
@@ -3133,12 +3244,13 @@ class _AwaitPaymentState extends State<_AwaitPayment> {
 }
 
 class _ActivityTab extends StatelessWidget {
-  const _ActivityTab({required this.gatewayInfo, required this.peers, required this.problem, required this.offers});
+  const _ActivityTab({required this.gatewayInfo, required this.peers, required this.problem, required this.offers, required this.swaps});
 
   final GatewayInfo? gatewayInfo;
   final int peers;
   final String? problem;
   final List<MarketOrder> offers;
+  final ValueNotifier<List<Swap>> swaps;
 
   @override
   Widget build(BuildContext context) {
@@ -3161,12 +3273,22 @@ class _ActivityTab extends StatelessWidget {
             margin: const EdgeInsets.only(bottom: 16),
             child: ListTile(leading: const Icon(Icons.wifi_off_rounded), title: const Text('No dexd connection'), subtitle: Text(problem!)),
           ),
-        const Card(
-          child: ListTile(
-            leading: Icon(Icons.shield_outlined),
-            title: Text('No active swaps'),
-            subtitle: Text('Swapping is not available in this app yet.'),
-          ),
+        ValueListenableBuilder<List<Swap>>(
+          valueListenable: swaps,
+          builder: (context, list, _) => list.isEmpty
+              ? const Card(
+                  child: ListTile(
+                    leading: Icon(Icons.shield_outlined),
+                    title: Text('No active swaps'),
+                    subtitle: Text(swapsOn ? 'Start one from the Swap tab.' : 'Swapping is not available in this app yet.'),
+                  ),
+                )
+              : Column(
+                  children: [
+                    for (final s in list.take(20))
+                      SwapCard(swap: s, swaps: swaps, icon: (coin) => _CoinIcon(ticker: coin, size: 28), amount: formatUnits),
+                  ],
+                ),
         ),
         const SizedBox(height: 8),
         if (offers.isEmpty)

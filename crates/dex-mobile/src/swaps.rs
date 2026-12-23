@@ -4,6 +4,8 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use dex_node::Node;
 use dex_types::{CoinId, DexError, ErrorCode, Network};
@@ -28,6 +30,36 @@ struct Params {
     amount: String,
     swap_id: String,
     coin: String,
+    give: String,
+    get: String,
+    quote_id: String,
+    backup_confirmed: bool,
+}
+
+/// The app has locked its wallet while a swap still needed the keys: locked here as soon as it no longer does.
+static LOCK_WANTED: AtomicBool = AtomicBool::new(false);
+
+/// Locks the engine's wallet, now or when no swap needs it any more. Says whether it is locked now.
+async fn lock_wallet(node: &Arc<Node>) -> Result<bool, DexError> {
+    match node.wallet_lock().await {
+        Ok(_) => return Ok(true),
+        Err(e) if e.code == ErrorCode::SwapsActive => {}
+        Err(e) => return Err(e),
+    }
+    if !LOCK_WANTED.swap(true, Ordering::SeqCst) {
+        let node = Arc::downgrade(node);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                let Some(n) = node.upgrade() else { break };
+                if !LOCK_WANTED.load(Ordering::SeqCst) || n.wallet_lock().await.is_ok() {
+                    break;
+                }
+            }
+            LOCK_WANTED.store(false, Ordering::SeqCst);
+        });
+    }
+    Ok(false)
 }
 
 /// The words are wiped from memory once used.
@@ -47,15 +79,25 @@ async fn answer(node: Arc<Node>, method: String, p: Params) -> Result<Value, Dex
     match method.as_str() {
         // the wallet's words, which the app holds while it is unlocked; an unfinished swap can go on without them
         "wallet.use" => {
-            node.wallet_use(Wallet::from_words(&p.words)?).await;
+            LOCK_WANTED.store(false, Ordering::SeqCst);
+            node.wallet_use(Wallet::from_words(&p.words)?, p.backup_confirmed).await?;
             value(node.wallet_status().await?)
         }
         "wallet.balance" => {
             let coin = if p.coin.is_empty() { None } else { Some(p.coin.parse::<CoinId>().map_err(|e| DexError::new(ErrorCode::CoinNotSupported, e.to_string()))?) };
             value(node.wallet_balance(coin)?)
         }
+        "wallet.lock" => Ok(json!({ "locked": lock_wallet(&node).await? })),
+        // everything the screens show, in one call
+        "app.state" => {
+            let unlocked = node.wallet_status().await?.unlocked;
+            let balances = if unlocked { node.wallet_balance(None)? } else { Vec::new() };
+            Ok(json!({ "unlocked": unlocked, "balances": balances, "coins": node.coins_list(), "swaps": node.swaps_list()? }))
+        }
         "coins.list" => value(node.coins_list()),
         // never the other way round: a phone that locked second could lose its coins by being off
+        "swap.quote" => value(node.swap_quote(p.give, p.get).await?),
+        "swap.start" => value(node.swap_start_as(p.quote_id, true).await?),
         "swaps.take" => value(node.swaps_take_as(p.order_id, p.amount, true).await?),
         "swaps.list" => value(node.swaps_list()?),
         "swaps.get" => value(node.swaps_get(p.swap_id)?),

@@ -782,6 +782,14 @@ impl Node {
         }
     }
 
+    /// Unfinished swaps with something to do now. One that only waits for its refund time is not among them.
+    pub fn swaps_in_progress(&self) -> usize {
+        match self.store.list_swaps() {
+            Ok(rows) => rows.iter().filter_map(|(_, b)| decode_record(b).ok()).filter(|r| !r.state.phase.is_final() && r.state.phase != dex_swap::Phase::WaitingToRefundA).count(),
+            Err(_) => self.swaps_unfinished(),
+        }
+    }
+
     /// True when the wallet is known to be locked (a busy wallet counts as unlocked).
     fn wallet_locked_now(&self) -> bool {
         self.wallet.try_lock().is_ok_and(|w| w.wallet.is_none())

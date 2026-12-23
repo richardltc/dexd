@@ -78,9 +78,22 @@ pub struct TestNet {
 
 static TEST_NET: Mutex<Option<TestNet>> = Mutex::new(None);
 
-#[doc(hidden)]
+/// Ignored on mainnet.
 pub fn use_test_net(net: TestNet) {
     *TEST_NET.lock().unwrap_or_else(|e| e.into_inner()) = Some(net);
+}
+
+/// The same from text: `{"coins": {"LTC": ["10.0.2.2:19444"]}, "dexds": ["/ip4/..."]}`.
+pub fn use_test_net_json(json: &str) -> Result<(), String> {
+    #[derive(serde::Deserialize)]
+    struct Net {
+        coins: HashMap<String, Vec<SocketAddr>>,
+        dexds: Vec<String>,
+    }
+    let n: Net = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    let coins = n.coins.into_iter().map(|(c, a)| c.parse().map(|c| (c, a)).map_err(|_| format!("{c} is not a coin"))).collect::<Result<_, String>>()?;
+    use_test_net(TestNet { coins, dexds: n.dexds });
+    Ok(())
 }
 
 /// Swaps from the phone are for test coins only until the later stages of the plan are done.
@@ -101,6 +114,7 @@ static BACKGROUND: AtomicBool = AtomicBool::new(false);
 
 fn start(dir: &Path, network: Network) -> Result<Running, String> {
     let test = TEST_NET.lock().unwrap_or_else(|e| e.into_inner());
+    let test = test.as_ref().filter(|_| network != Network::Mainnet);
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().map_err(|e| e.to_string())?;
     let swaps = swaps_allowed(network);
     // what a swap needs to go on after the app was killed is kept in a folder and database of its own
@@ -111,7 +125,7 @@ fn start(dir: &Path, network: Network) -> Result<Running, String> {
     let store = Arc::new(Store::open(&data_dir.join(db)).map_err(|e| e.message)?);
     let keystore = Keystore::new(dir.join("wallet.dexw"), KdfParams::default());
     let node = Node::new(NodeSettings { data_dir, rpc_listen: String::new(), network }, keystore, store);
-    let bootstrap: Vec<String> = match test.as_ref() {
+    let bootstrap: Vec<String> = match test {
         Some(t) => t.dexds.clone(),
         None => dex_net::default_seeds(network).iter().map(|s| s.to_string()).collect(),
     };
@@ -128,7 +142,7 @@ fn start(dir: &Path, network: Network) -> Result<Running, String> {
         let _inside = runtime.enter();
         if swaps {
             let none = HashMap::new();
-            let connect = test.as_ref().map_or(&none, |t| &t.coins);
+            let connect = test.map_or(&none, |t| &t.coins);
             let coins: Vec<CoinId> = if connect.is_empty() { vec![CoinId::Btc, CoinId::Ltc, CoinId::Rdd, CoinId::Divi] } else { connect.keys().copied().collect() };
             node.start_chains_with(&coins, connect, |c| {
                 c.target_peers = c.target_peers.min(crate::chains::PEERS);
@@ -196,12 +210,30 @@ pub fn offers(dir: &Path, network: Network) -> Result<PeersResult, String> {
     Ok(result)
 }
 
-/// Drops every connection and thread, for an app that has gone to the background. While a swap is unfinished it goes on
-/// instead, for as long as the phone lets it, and stops when the swap is over. (Being stopped is safe at any moment: the
+/// How many swaps have something to do now. 0 when nothing is running.
+pub fn swaps_in_progress() -> usize {
+    RUNNING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |r| r.node.swaps_in_progress())
+}
+
+/// Takes unfinished swaps up again without the app's screens, after Android ended the app and started only its service.
+/// The wallet stays locked: what was signed ahead is enough to finish what had begun.
+pub fn resume(dir: &Path, network: Network) -> Result<(), String> {
+    if !swaps_allowed(network) || RUNNING.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        return Ok(());
+    }
+    drop(node(dir, network)?);
+    stop(); // that is, go on in the background if there is anything to do
+    Ok(())
+}
+
+/// Drops every connection and thread, for an app that has gone to the background. While a swap has something to do it goes
+/// on instead, for as long as the phone lets it, and stops when that is over. A swap that only waits for its refund time,
+/// for two days or more, does not keep the phone busy: the dexds that watch it send the refund, or the app does when it is
+/// next opened. (Being stopped is safe at any moment: the
 /// phone locks first, and every step is saved before it is taken.)
 pub fn stop() {
     let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
-    if !running.as_ref().is_some_and(|r| r.node.swaps_unfinished() > 0) {
+    if !running.as_ref().is_some_and(|r| r.node.swaps_in_progress() > 0) {
         finish(running.take());
         return;
     }
@@ -213,7 +245,7 @@ pub fn stop() {
                 if !BACKGROUND.load(Ordering::SeqCst) {
                     return;
                 }
-                if !running.as_ref().is_some_and(|r| r.node.swaps_unfinished() > 0) {
+                if !running.as_ref().is_some_and(|r| r.node.swaps_in_progress() > 0) {
                     BACKGROUND.store(false, Ordering::SeqCst);
                     finish(running.take());
                     return;

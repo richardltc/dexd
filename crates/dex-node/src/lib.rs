@@ -441,6 +441,12 @@ impl Node {
     }
 }
 
+/// Has the wallet's scan read every verified block, right now?
+fn wallet_is_read(h: &SyncHandle) -> bool {
+    let st = h.status();
+    st.scanned_height.is_some_and(|s| s >= st.verified_height)
+}
+
 /// Drops the wallet; its secrets are wiped when the last reference goes.
 fn close(slot: &mut WalletSlot) {
     slot.generation += 1;
@@ -541,9 +547,18 @@ impl Node {
     }
 
     /// Opens a wallet the caller has already unlocked from the wallet file (the phone app does that itself, and the
-    /// password check is slow on purpose, so it is not done twice).
-    pub async fn wallet_use(self: &Arc<Self>, wallet: Wallet) {
+    /// password check is slow on purpose, so it is not done twice). `backed_up`: the caller has had the owner confirm
+    /// the recovery words, which swaps ask for.
+    pub async fn wallet_use(self: &Arc<Self>, wallet: Wallet, backed_up: bool) -> Result<(), DexError> {
+        if backed_up {
+            self.store.set_flag(BACKUP_CONFIRMED, true)?;
+        }
+        // opening it again would put back the scan saved some seconds ago, without the coins that came since
+        if self.wallet.lock().await.wallet.as_ref().is_some_and(|w| w.recovery_words() == wallet.recovery_words()) {
+            return Ok(());
+        }
         self.open(Arc::new(wallet), None).await;
+        Ok(())
     }
 
     /// Checks a password against the wallet file without unlocking or changing anything.
@@ -1110,14 +1125,15 @@ impl Node {
         let net = self.settings.network;
         // coins that are mature and not promised to a pending payment
         let reserved = self.reserved_outpoints(coin)?;
+        // asked before and after the coins are read: the scan may start again in between
+        let read_before = wallet_is_read(h);
         let utxos: Vec<WalletUtxo> = h
             .wallet_utxos()
             .into_iter()
             .filter(|u| !reserved.contains(&u.outpoint) && u.confirmations >= if u.coinbase { p.coinbase_maturity } else { 1 })
             .map(|u| WalletUtxo { outpoint: u.outpoint, value: u.value, script_pubkey: u.script_pubkey })
             .collect();
-        let st = h.status();
-        if st.scanned_height.is_none_or(|s| s < st.verified_height) {
+        if !read_before || !wallet_is_read(h) {
             return Err(DexError::new(ErrorCode::ChainUnavailable, format!("dexd is still reading {coin} blocks for your wallet, so it does not know your full balance yet. Try again in a moment.")));
         }
 
@@ -1133,9 +1149,19 @@ impl Node {
     /// Builds a payment to an arbitrary script (a swap contract), saves it as pending and returns it. The caller
     /// broadcasts it. The wallet must be unlocked.
     pub async fn fund_script(&self, coin: CoinId, to: ScriptBuf, amount: Amount) -> Result<dex_chain::Tx, DexError> {
+        let h = self.handle(coin)?.clone();
+        // coins promised to earlier payments must be known; if they cannot be, waiting does not help
+        self.pending_txs(coin)?;
+        // Each new block leaves the wallet a moment behind, and a swap whose lock is refused tries again only a minute
+        // later: wait that moment here. Still behind afterwards: `build_payment_tx` refuses.
+        for _ in 0..80 {
+            if wallet_is_read(&h) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
         let _one_at_a_time = self.send_lock.lock().await;
         let wallet = self.wallet.lock().await.wallet.clone().ok_or_else(locked)?;
-        let h = self.handle(coin)?.clone();
         let fee_rate = self.fee_per_kb(coin);
         let (tx, _utxos, change_script, change_index) = self.build_payment_tx(&wallet, coin, &h, to, amount, fee_rate)?;
         let change = tx.outputs.iter().any(|o| o.script_pubkey == change_script);

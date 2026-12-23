@@ -1,4 +1,4 @@
-# Swaps on the phone (approved 2026-12-23; stages 1 to 3 built, test coins only)
+# Swaps on the phone (approved 2026-12-23; stages 1 to 3 built, 4 built but not yet tried on a phone; test coins only)
 
 **Build order (user, 2026-12-23):** first, in the desktop dexd, watchers and a longer gap between the refund times
 ([10-swap-watchers.md](10-swap-watchers.md)); then the reversed order for phones described here.
@@ -87,8 +87,32 @@ phone's lock **and** the phone is lost before it is next switched on, the refund
    from just after sending its lock: always both paid or both refunded; a stuck claim is raised by the watcher; a watcher
    never starts the claim and never takes both coins. On real regtest nodes: phone and its files deleted with both sides
    locked; the watchers sent the refund, and a new phone with only the recovery words had the coins back.
-4. **Screens, a notification and Android's foreground service**, tried on a real phone with the screen off.
+4. **Screens, a notification and Android's foreground service.** Built 2026-12-23; **still to be tried on a real phone
+   with the screen off.** Price, start, progress, refund and cancel screens (`mobile/lib/src/swaps.dart`) over dexd's own
+   `swap.quote` and `swap.start`, always locking first. Whole swaps were run through these screens on a computer with the
+   real core and real regtest nodes (`mobile/live_test.sh`).
+   `SwapService.kt` keeps the app alive with the screen off while a swap has something to do, and takes it up again if
+   Android ended the app. It stops when only a refund is left to wait for: the watchers hold that, and two days of
+   waiting would empty the battery. Locking the app also locks the engine's wallet, at once or as soon as no swap needs
+   it. A build for test coins is a separate app with its own wallet; in the ordinary build nothing has changed.
 5. **Small real swaps**, LTC with RDD or DIVI. Only then switched on by default.
+
+## Trying it
+
+1. `LISTEN=<this computer's home address> BITCOIND=... LITECOIND=... cargo run -p dex-mobile --example playground` starts
+   test chains, a dexd with an offer and two watchers on this computer, and makes a block every 5 seconds (`BLOCK_SECS`).
+2. `HOST_FOR_PHONE=<the same address> ./mobile/build.sh testcoins` builds the app "dexd TEST". Install it on a phone that is
+   on the same Wi-Fi. (On a USB cable instead: leave both addresses out and use `adb reverse` for each port.)
+3. Make a wallet in it, confirm the words, and tap "Get test coins" on the Swap tab.
+4. Swap LTC for BTC. Try it with the screen off, with the app swiped away, and with the phone in flight mode. (Test
+   blocks come every 5 seconds, so times are much shorter than with real coins.)
+
+## Before real coins: found while building the screens
+
+- An offer does not say whether its owner lets the taker lock first (`taker_locks_first`, off by default). The phone finds
+  out by asking, and is refused. Either the default changes or offers have to say it.
+- In the ordinary app, balances and payments still use the app's own code beside the engine. They must use one wallet
+  view before both can run on mainnet, or they could try to spend the same coins.
 
 ## Decided (user, 2026-12-23)
 

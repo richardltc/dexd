@@ -3,6 +3,12 @@ import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
 
+/// `mainnet`, unless the app was built for test coins (`--dart-define-from-file`, see `mobile/build.sh`).
+const appNetwork = String.fromEnvironment('DEX_NETWORK', defaultValue: 'mainnet');
+
+/// Only in a build for test coins: which nodes to use, as JSON.
+const appTestNet = String.fromEnvironment('DEX_TEST_NET');
+
 typedef _StringFnNative = Pointer<Uint8> Function();
 typedef _StringFnDart = Pointer<Uint8> Function();
 typedef _GenerateWordsNative = Pointer<Uint8> Function(Uint32);
@@ -113,6 +119,8 @@ class DexRustCore {
     this._sentJson,
     this._listenJson,
     this._peerOffersJson,
+    this._swapsJson,
+    this._useTestNet,
     this._walletScriptsJson,
     this._alloc,
     this._dealloc,
@@ -139,6 +147,8 @@ class DexRustCore {
   final _QrRowsDart _sentJson;
   final _QrRowsDart _listenJson;
   final _StringFnDart _peerOffersJson;
+  final _QrRowsDart _swapsJson;
+  final _WalletExistsDart _useTestNet;
   final _QrRowsDart _walletScriptsJson;
   final _AllocDart _alloc;
   final _DeallocDart _dealloc;
@@ -218,6 +228,12 @@ class DexRustCore {
             .lookup<NativeFunction<_StringFnNative>>('dex_peer_offers_json')
             .asFunction<_StringFnDart>(),
         lib
+            .lookup<NativeFunction<_QrRowsNative>>('dex_swaps_json')
+            .asFunction<_QrRowsDart>(),
+        lib
+            .lookup<NativeFunction<_WalletExistsNative>>('dex_use_test_net')
+            .asFunction<_WalletExistsDart>(),
+        lib
             .lookup<NativeFunction<_QrRowsNative>>('dex_wallet_scripts_json')
             .asFunction<_QrRowsDart>(),
         lib
@@ -264,7 +280,7 @@ class DexRustCore {
   String receiveAddress({
     required String words,
     required String coin,
-    String network = 'mainnet',
+    String network = appNetwork,
     int index = 0,
   }) {
     return _withCString(words, (wPtr) {
@@ -280,7 +296,7 @@ class DexRustCore {
   String changeAddress({
     required String words,
     required String coin,
-    String network = 'mainnet',
+    String network = appNetwork,
     int index = 0,
   }) {
     return _withCString(words, (wPtr) {
@@ -323,7 +339,7 @@ class DexRustCore {
   bool validateAddress({
     required String coin,
     required String address,
-    String network = 'mainnet',
+    String network = appNetwork,
   }) {
     return _withCString(coin, (cPtr) {
       return _withCString(network, (nPtr) {
@@ -337,7 +353,7 @@ class DexRustCore {
   String? addressScriptHex({
     required String coin,
     required String address,
-    String network = 'mainnet',
+    String network = appNetwork,
   }) {
     return _withCString(coin, (cPtr) {
       return _withCString(network, (nPtr) {
@@ -360,7 +376,7 @@ class DexRustCore {
     required List<Map<String, dynamic>> utxos,
     int maxReceiveIndex = 0,
     int maxChangeIndex = 0,
-    String network = 'mainnet',
+    String network = appNetwork,
   }) {
     final payload = jsonEncode({
       'words': words,
@@ -395,10 +411,13 @@ class DexRustCore {
   }
 
   /// Says where the phone keeps the block headers it checks coins against.
-  bool chainsInit(String dir, {String network = 'mainnet'}) => _withCString(
-    dir,
-    (dPtr) => _withCString(network, (nPtr) => _chainsInit(dPtr, nPtr) != 0),
-  );
+  bool chainsInit(String dir, {String network = appNetwork}) {
+    if (appTestNet.isNotEmpty) _withCString(appTestNet, _useTestNet);
+    return _withCString(
+      dir,
+      (dPtr) => _withCString(network, (nPtr) => _chainsInit(dPtr, nPtr) != 0),
+    );
+  }
 
   void chainsStop() => _chainsStop();
 
@@ -426,6 +445,9 @@ class DexRustCore {
   Map<String, dynamic>? sent(String request) => _json(_sentJson, request);
 
   Map<String, dynamic>? listen(String request) => _json(_listenJson, request);
+
+  /// Asks something of the swap engine. Can wait for the other side.
+  Map<String, dynamic>? swaps(String request) => _json(_swapsJson, request);
 
   Map<String, dynamic>? walletScripts(String request) => _json(_walletScriptsJson, request);
 
@@ -460,6 +482,9 @@ Future<Map<String, dynamic>?> sentInBackground(String request) =>
 
 Future<Map<String, dynamic>?> listenInBackground(String request) =>
     Isolate.run(() => DexRustCore.tryOpen()?.listen(request));
+
+Future<Map<String, dynamic>?> swapsInBackground(String request) =>
+    Isolate.run(() => DexRustCore.tryOpen()?.swaps(request));
 
 Future<void> chainsStopInBackground() =>
     Isolate.run(() => DexRustCore.tryOpen()?.chainsStop());

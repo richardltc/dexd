@@ -309,6 +309,30 @@ pub unsafe extern "C" fn dex_swaps_json(req_json: *const c_char) -> *mut c_char 
     into_c_string(crate::chains::swaps(&raw))
 }
 
+/// For builds that use test coins: the nodes to use, as JSON (see `peers::use_test_net_json`). Returns `1` on success. Has
+/// no effect on mainnet.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dex_use_test_net(json: *const c_char) -> i32 {
+    let Some(raw) = (unsafe { from_c_str(json) }) else { return 0 };
+    i32::from(crate::peers::use_test_net_json(&raw).is_ok())
+}
+
+/// Called by the app's Android service (`SwapService.kt`): how many swaps have something to do now.
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_io_dexd_dex_1mobile_SwapService_inProgress(_env: *mut std::ffi::c_void, _this: *mut std::ffi::c_void) -> i32 {
+    i32::try_from(crate::peers::swaps_in_progress()).unwrap_or(i32::MAX)
+}
+
+/// Called by the app's Android service when Android has restarted it without the app: takes unfinished swaps up again.
+/// What it needs comes in environment variables of this process, which saves passing text through Java's interface.
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_io_dexd_dex_1mobile_SwapService_resume(_env: *mut std::ffi::c_void, _this: *mut std::ffi::c_void) {
+    let var = |k: &str| std::env::var(k).unwrap_or_default();
+    if let Err(e) = crate::chains::resume(&var("DEXD_DIR"), &var("DEXD_NETWORK"), &var("DEXD_TEST_NET")) {
+        tracing::warn!("cannot take the swaps up again: {e}");
+    }
+}
+
 /// `{"receive": [script hex], "change": [script hex]}` for a JSON `{words, coin, network,
 /// receive, change}`, or null. Caller must free with `dex_string_free`.
 #[unsafe(no_mangle)]

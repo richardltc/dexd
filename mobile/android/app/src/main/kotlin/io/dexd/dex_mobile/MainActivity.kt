@@ -52,10 +52,26 @@ class MainActivity : FlutterActivity() {
                         }
                     }
                     "biometricLoadPassword" -> loadPasswordWithBiometrics(result)
+                    "swapServiceStart" -> {
+                        askToNotify()
+                        SwapService.start(this, call.argument<String>("network").orEmpty(), call.argument<String>("test_net").orEmpty())
+                        result.success(true)
+                    }
                     else -> result.notImplemented()
                 }
             }
     }
+
+    /** Asked once, when the first swap starts. The service runs either way; without this its notification is not shown. */
+    private fun askToNotify() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || askedToNotify) return
+        askedToNotify = true
+        if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1)
+        }
+    }
+
+    private var askedToNotify = false
 
     private fun bioFile(): File = File(filesDir, BIO_FILE)
 

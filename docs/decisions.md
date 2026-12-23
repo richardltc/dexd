@@ -805,3 +805,13 @@ Follows `docs/pairing-proposal.md` and the choices of the same day. What exists 
 - **Built (user, 2026-12-23: "progress to making them live on the mobile"; test coins only):** whoever takes an offer locking first leaves its signed refund with two watchers before its coins leave, and its claim once the other side has locked. The phone refuses to swap if two cannot be found. An ordinary maker's swaps are unchanged. See "Whoever locks first" in `docs/spec/10-swap-watchers.md`.
 - **A weakness closed on the way:** a watcher could have passed on a cut-down copy of a job with a false amount, which kept the owner's true job from being added at other watchers. A job is now named by both contracts and both amounts, and claims are merged as refunds were.
 - **Still needed before real coins:** two watchers running on mainnet, in different places (**open: who runs them**); the size limit (**open: how much**); the screens and Android's foreground service, tried on a real phone.
+
+## 2026-12-23: swap screens and a background service in the app (stage 4 of phone swaps)
+
+- **Built (user, 2026-12-23: "yes please"; test coins only):** see stage 4 in `docs/spec/09-phone-swaps.md`. The app uses `swap.quote` and `swap.start`, so choosing offers and rounding are dexd's own.
+- A build for test coins has its own Android id (`.regtest`), name and wallet, so trying swaps cannot touch real coins.
+- The Android service is of the type "special use": the ordinary type for syncing is stopped by Android after 6 hours a day.
+- **Not done yet:** a try on a real phone.
+- **Open:** whether dexd should let takers lock first by default, or offers should say whether their owner does.
+- **Trying it over Wi-Fi (user, 2026-12-23: no USB cable):** the playground can listen on the home network (`LISTEN`), and the build for test coins has a "Get test coins" button. The nodes' control ports stay on the computer itself.
+- **Fault found and fixed, in dexd too:** when dexd began to read its wallet again (new addresses to watch), it could for a moment take the empty wallet for a complete one, and a swap or payment was refused with "0 available". Nothing was locked and no coins were at risk. The check now looks at the reading itself; a swap waits up to 20 seconds for it. It is in 0.2.0 as well.

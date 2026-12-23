@@ -289,7 +289,7 @@ async fn a_phone_switched_off_for_three_days_gets_its_coins_back_and_so_does_the
     // the owner locks too, but its lock gets one block only: too few for the phone to claim
     let mut one = true;
     while owner_state(&w, &id) != "waiting_for_secret" {
-        assert!(t.elapsed() < Duration::from_secs(120), "the owner never locked: {} / {}", phone.state(&id), owner_state(&w, &id));
+        assert!(t.elapsed() < Duration::from_secs(120), "the owner never locked: {} / {:?}", phone.state(&id), w.owner.swaps_list());
         mine(&w.ltc, 1, &w.nobody[0]);
         if one && waiting(&w.rdd) {
             mine(&w.rdd, 1, &w.nobody[1]);
@@ -354,7 +354,7 @@ async fn a_phone_lost_for_good_gets_its_coins_back_on_a_new_phone() {
     let t = Instant::now();
     let mut one = true;
     while owner_state(&w, &id) != "waiting_for_secret" {
-        assert!(t.elapsed() < Duration::from_secs(120), "the owner never locked: {} / {}", phone.state(&id), owner_state(&w, &id));
+        assert!(t.elapsed() < Duration::from_secs(120), "the owner never locked: {} / {:?}", phone.state(&id), w.owner.swaps_list());
         mine(&w.ltc, 1, &w.nobody[0]);
         if one && waiting(&w.rdd) {
             mine(&w.rdd, 1, &w.nobody[1]);

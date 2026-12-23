@@ -27,6 +27,10 @@ android {
         // flag during build.
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        // a build for test coins is a separate app, with its own wallet, beside the real one
+        val network = System.getenv("DEX_NETWORK") ?: "mainnet"
+        if (network != "mainnet") applicationIdSuffix = ".$network"
+        manifestPlaceholders["appLabel"] = if (network == "mainnet") "dexd mobile" else "dexd TEST"
     }
 
     buildTypes {

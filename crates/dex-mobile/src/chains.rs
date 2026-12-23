@@ -335,6 +335,21 @@ pub fn peer_offers() -> Result<crate::peers::PeersResult, String> {
     crate::peers::offers(&chains.dir, chains.network)
 }
 
+/// Goes on with unfinished swaps when only the app's service is running (see `peers::resume`).
+pub fn resume(dir: &str, network: &str, test_net: &str) -> Result<(), String> {
+    if dir.is_empty() {
+        return Err("no folder was given".into());
+    }
+    if CHAINS.get().is_none() {
+        if !test_net.is_empty() {
+            crate::peers::use_test_net_json(test_net)?;
+        }
+        init(dir, network)?;
+    }
+    let c = CHAINS.get().ok_or("not started")?;
+    crate::peers::resume(&c.dir, c.network)
+}
+
 /// Asks something of the phone's own swap engine (see `swaps::call`). Returns the answer as JSON.
 pub fn swaps(request: &str) -> String {
     match CHAINS.get() {

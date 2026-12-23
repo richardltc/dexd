@@ -122,8 +122,12 @@ impl SyncHandle {
         lock(&self.shared.peers).iter().map(|(a, v)| (a.ip(), v.time_offset)).collect()
     }
 
+    /// `scanned_height` is always the scan's own, now: the scan can step back at any moment (new addresses, a wallet opened
+    /// again), and a kept value would then vouch for a wallet that looks empty or misses its latest coins.
     pub fn status(&self) -> SyncStatus {
-        self.shared.status.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        let mut st = self.shared.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        st.scanned_height = lock(&self.shared.scan).last_scanned().map(|(h, _)| h);
+        st
     }
 
     /// Starts watching scripts (the wallet's addresses). `from_height` is the oldest block that can pay them; it is
@@ -1533,6 +1537,18 @@ mod tests {
 
     fn peer(s: &Shared, n: u8, group: u64, tip: Option<Hash32>) {
         lock(&s.peers).insert(format!("10.0.0.{n}:1").parse().unwrap(), PeerView { group, height: 0, served_tip: tip, time_offset: 0, filters: false });
+    }
+
+    #[test]
+    fn a_wallet_being_read_again_is_never_reported_as_read() {
+        let (s, _) = shared_with_chain(5);
+        lock(&s.scan).watch(&[bitcoin::ScriptBuf::from_bytes(vec![0x51])], 0, true);
+        lock(&s.scan).skip_block(0, [0; 32]);
+        lock(&s.status).scanned_height = Some(100); // what the last look had found
+        let h = SyncHandle { params: s.params, shared: Arc::new(s) };
+        assert_eq!(h.status().scanned_height, Some(0), "the scan's own height, not the kept one");
+        h.watch(&[bitcoin::ScriptBuf::from_bytes(vec![0x52])], 0, true);
+        assert_eq!(h.status().scanned_height, None, "the scan has started again: the wallet looks empty, and is not read");
     }
 
     #[test]

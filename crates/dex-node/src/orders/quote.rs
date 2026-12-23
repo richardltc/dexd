@@ -344,6 +344,11 @@ impl Node {
 
     /// Starts the swaps of a quote. Checks first that the wallet is ready and the orders are still there.
     pub async fn swap_start(self: &Arc<Self>, quote_id: String) -> Result<StartResult, DexError> {
+        self.swap_start_as(quote_id, false).await
+    }
+
+    /// `swap_start`; with `lock_first` we lock our coins before the owners of the offers do (see `lock_first.rs`).
+    pub async fn swap_start_as(self: &Arc<Self>, quote_id: String, lock_first: bool) -> Result<StartResult, DexError> {
         let stored = {
             let mut q = lock(&self.orders.quotes);
             // a quote can be started once
@@ -395,7 +400,7 @@ impl Node {
         let mut swaps = Vec::new();
         let mut warnings = Vec::new();
         for (n, (id, base)) in stored.fills.iter().enumerate() {
-            match self.swaps_take(hex::encode(id), Amount(*base).format(base_coin.decimals())).await {
+            match self.swaps_take_as(hex::encode(id), Amount(*base).format(base_coin.decimals()), lock_first).await {
                 Ok(info) => swaps.push(info),
                 Err(e) if n == 0 => return Err(e),
                 Err(e) => {
