@@ -389,19 +389,22 @@ impl SyncHandle {
 
     /// Announces a transaction to up to four connected peers at the same time. Returns how many asked for it.
     /// Fails if none did (no peers, or all refused or timed out).
+    ///
+    /// `NoPeers` and `NotSent` mean that it certainly reached nobody; with any other error it may have.
     pub async fn broadcast(&self, tx: &dex_chain::Tx) -> Result<usize, SpvError> {
         let addrs: Vec<SocketAddr> = lock(&self.shared.peers).keys().copied().take(4).collect();
         if addrs.is_empty() {
             return Err(SpvError::NoPeers(self.params.coin.ticker()));
         }
         let mut set = tokio::task::JoinSet::new();
+        let handed_over = Arc::new(std::sync::atomic::AtomicBool::new(false));
         for addr in addrs {
-            let (params, tx) = (self.params, tx.clone());
+            let (params, tx, handed_over) = (self.params, tx.clone(), handed_over.clone());
             // one overall limit per peer: a slow or stalling peer must never hold up a claim or refund
             set.spawn(async move {
                 let send = async {
                     let mut peer = Peer::connect(addr, params, Duration::from_secs(10)).await?;
-                    peer.announce_tx(&tx).await
+                    peer.announce_tx_noting(&tx, &handed_over).await
                 };
                 tokio::time::timeout(BROADCAST_WAIT, send).await.map_err(|_| SpvError::Timeout("the transaction request"))?
             });
@@ -412,7 +415,11 @@ impl SyncHandle {
                 ok += 1;
             }
         }
-        if ok == 0 { Err(SpvError::Timeout("any peer asking for the transaction")) } else { Ok(ok) }
+        match ok {
+            0 if handed_over.load(std::sync::atomic::Ordering::SeqCst) => Err(SpvError::Timeout("any peer confirming the transaction")),
+            0 => Err(SpvError::NotSent(self.params.coin.ticker())),
+            n => Ok(n),
+        }
     }
 
     /// The lowest block the scan can read: the chain's checkpoint.

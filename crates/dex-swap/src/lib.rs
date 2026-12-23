@@ -12,6 +12,6 @@ pub mod timing;
 pub mod trade;
 pub mod types;
 
-pub use machine::{Action, status, validate_terms, SideCtx, BuildPurpose, Event, Phase, StepContext, SwapState, step};
+pub use machine::{Action, status, validate_terms, SideCtx, BuildPurpose, Delivery, Event, Phase, StepContext, SwapState, step};
 pub use timing::{HOUR, maker_claim_deadline, propose_timelocks, taker_lock_deadline};
 pub use types::*;

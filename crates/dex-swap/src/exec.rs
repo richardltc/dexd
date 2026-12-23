@@ -12,7 +12,7 @@ use bitcoin::hashes::{Hash, sha256};
 use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
 use dex_chain::htlc::{HtlcParams, SpendOptions, build_claim, build_refund, complete_presigned, extract_secret, presign_spend, script_pubkey};
 use dex_chain::{ChainParams, OutPoint, Tx, Txid};
-use dex_spv::ChainBackend;
+use dex_spv::{ChainBackend, SpvError};
 use dex_store::Store;
 use dex_types::{Amount, CoinId, DexError, ErrorCode, Network};
 use serde::{Deserialize, Serialize};
@@ -336,7 +336,10 @@ impl Swap {
         let mut out = Vec::new();
         for (_, bytes) in env.store.list_swaps()? {
             match decode_record(&bytes) {
-                Ok(rec) if !rec.state.phase.is_final() => out.push(Swap { env: env.clone(), rec, caught_up: [false; 2], sent: HashSet::new() }),
+                Ok(mut rec) if !rec.state.phase.is_final() => {
+                    rec.state.after_load();
+                    out.push(Swap { env: env.clone(), rec, caught_up: [false; 2], sent: HashSet::new() })
+                }
                 Ok(_) => {}
                 // a record we cannot read must never be silently dropped: say so loudly
                 Err(e) => tracing::error!("a saved swap could not be read: {e}"),
@@ -348,7 +351,11 @@ impl Swap {
     pub fn load(env: &Arc<Env>, id: &[u8; 32]) -> Result<Option<Swap>, DexError> {
         match env.store.load_swap(id)? {
             None => Ok(None),
-            Some(b) => Ok(Some(Swap { env: env.clone(), rec: decode_record(&b)?, caught_up: [false; 2], sent: HashSet::new() })),
+            Some(b) => {
+                let mut rec = decode_record(&b)?;
+                rec.state.after_load();
+                Ok(Some(Swap { env: env.clone(), rec, caught_up: [false; 2], sent: HashSet::new() }))
+            }
         }
     }
 
@@ -645,10 +652,15 @@ impl Swap {
     async fn broadcast(&mut self, side: Side, raw: &[u8]) -> Result<(), DexError> {
         let p = params(self.coin(side), self.rec.network)?;
         let sent = match Tx::deserialize(raw, p) {
-            Ok(tx) => self.backend(side).broadcast(&tx).await.map(|_| ()).map_err(|e| e.to_string()),
-            Err(e) => Err(format!("saved transaction is unreadable: {e}")),
+            Ok(tx) => self.backend(side).broadcast(&tx).await.map(|_| ()),
+            Err(e) => Err(SpvError::Invalid(format!("saved transaction is unreadable: {e}"))),
         };
         let id = sha256::Hash::hash(raw).to_byte_array();
+        let outcome = match &sent {
+            Ok(()) => Delivery::Yes,
+            Err(SpvError::NoPeers(_) | SpvError::NotSent(_)) => Delivery::No,
+            Err(_) => Delivery::Maybe,
+        };
         if let Err(e) = sent {
             // Peers do not ask for a transaction they already have, so sending one again often goes unanswered. That is
             // not a failure: the next send is due at the usual time.
@@ -657,11 +669,14 @@ impl Swap {
                 return Ok(());
             }
             tracing::warn!("broadcast failed, will retry: {e}");
-            // retry on the next tick instead of waiting out the rebroadcast timer
-            self.rec.state.last_action_at = None;
+            self.rec.state.note_send(outcome);
             self.save("broadcast_failed")?;
         } else {
             self.sent.insert(id);
+            if self.rec.state.delivery != Delivery::Yes {
+                self.rec.state.note_send(outcome);
+                self.save("sent")?;
+            }
         }
         Ok(())
     }

@@ -117,9 +117,23 @@ impl Chain {
     }
 }
 
+/// Does what a party sends to a chain get there?
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Signal {
+    Good,
+    /// No connection: it keeps running, sees nothing new, and knows that nothing was sent.
+    None,
+    /// Killed in the middle of its next send, which gets out or not. It is off from then on.
+    KilledSending { got_out: bool },
+}
+
 pub struct Party {
     pub state: SwapState,
     pub online: bool,
+    pub signal: Signal,
+    /// What it last saw of the chains.
+    seen: [Option<HtlcObs>; 2],
+    seen_times: [u32; 2],
     inbox: Vec<SwapMessage>,
     pending: Vec<Event>,
     pub secret: Option<[u8; 32]>,
@@ -149,8 +163,8 @@ impl World {
         let mut w = World {
             now: T0,
             chains: [Chain::new(150, terms.t1), Chain::new(60, terms.t2)],
-            maker: Party { state: maker, online: true, inbox: vec![], pending: vec![], secret: Some(SECRET), broadcasts: vec![], log: vec![] },
-            taker: Party { state: taker_init, online: true, inbox: vec![], pending: vec![], secret: None, broadcasts: vec![], log: vec![] },
+            maker: Party { state: maker, online: true, signal: Signal::Good, seen: [None, None], seen_times: [T0; 2], inbox: vec![], pending: vec![], secret: Some(SECRET), broadcasts: vec![], log: vec![] },
+            taker: Party { state: taker_init, online: true, signal: Signal::Good, seen: [None, None], seen_times: [T0; 2], inbox: vec![], pending: vec![], secret: None, broadcasts: vec![], log: vec![] },
             paused: [false, false],
             drop_messages: false,
         };
@@ -173,12 +187,18 @@ impl World {
     }
 
     fn run_party(&mut self, is_maker: bool) {
-        let ctx = self.ctx();
-        let obs = Event::Observed { a: self.chains[0].obs(), b: self.chains[1].obs() };
+        let mut ctx = self.ctx();
+        let now_seen = [self.chains[0].obs(), self.chains[1].obs()];
+        let times = [self.chains[0].time, self.chains[1].time];
         let party = if is_maker { &mut self.maker } else { &mut self.taker };
         if !party.online {
             return;
         }
+        if party.signal != Signal::None {
+            (party.seen, party.seen_times) = (now_seen, times);
+        }
+        (ctx.a.chain_time, ctx.b.chain_time) = (party.seen_times[0], party.seen_times[1]);
+        let obs = Event::Observed { a: party.seen[0].clone(), b: party.seen[1].clone() };
         let mut events: Vec<Event> = party.inbox.drain(..).map(Event::Message).collect();
         events.append(&mut party.pending);
         events.push(obs);
@@ -211,6 +231,22 @@ impl World {
                     Action::Broadcast { side, raw } => to_chain.push((side, raw)),
                 }
             }
+        }
+        if party.signal == Signal::None {
+            if !to_chain.is_empty() {
+                party.state.note_send(Delivery::No);
+            }
+            return;
+        }
+        if let (Signal::KilledSending { got_out }, false) = (party.signal, to_chain.is_empty()) {
+            // saved as about to be sent, and never told how it went
+            party.state.after_load();
+            party.online = false;
+            if !got_out {
+                return;
+            }
+        } else if !to_chain.is_empty() {
+            party.state.note_send(Delivery::Yes);
         }
         for (side, raw) in &to_chain {
             party.broadcasts.push((*side, raw.clone()));

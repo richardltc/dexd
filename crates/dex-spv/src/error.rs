@@ -25,6 +25,9 @@ pub enum SpvError {
     Chain(#[from] ChainError),
     #[error("no peers are available for {0}")]
     NoPeers(&'static str),
+    /// The transaction itself was given to nobody, so nobody can know what is in it.
+    #[error("no {0} peer took the transaction")]
+    NotSent(&'static str),
 }
 
 impl From<SpvError> for DexError {

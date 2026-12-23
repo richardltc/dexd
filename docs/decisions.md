@@ -769,3 +769,9 @@ Follows `docs/pairing-proposal.md` and the choices of the same day. What exists 
 - **The phone sends its own payments (user, 2026-12-23):** straight to each coin's peers, not through the gateway. The signed transaction is saved first (`crates/dex-mobile/src/outbox.rs`), sent again every 10 minutes while the app is open until it has the coin's usual confirmations, and the coins it spends are held back meanwhile. After 3 days with none of those coins listed, or 14 days, it is let go.
 - **Fault found and fixed the same day:** the phone's chain scan wrote txids in display order while the gateway and the payment builder use wire order, so scanned coins did not match and could not be spent (nothing was signed). The scan tests now spend each coin they find.
 - **Fees (user, 2026-12-23: "yes"):** the phone pays dexd's standard rate per coin, not the least the network relays (BTC 20 sat/vB, was 1; LTC ten times what it was; RDD and DIVI unchanged).
+
+## 2026-12-23: a claim that was never sent no longer costs the first locker its coins
+
+- **Found while preparing phone swaps; present in dexd up to and including 0.2.0**, for whoever locks first (today, the maker). With no connection at the moment of claiming, the engine still counted the claim as sent. Back online too late, it either showed the secret after its safe deadline, or, if the other side had already taken its coins back, ended as `Failed` and never refunded its own. Reproduced in `crates/dex-swap/tests/exec.rs` (cut off for 10 and for 20 hours) before it was fixed.
+- **Fixed:** see "Did the claim get out?" in `docs/spec/04-swap-engine.md`. Swaps saved by an older dexd are taken to have sent what they began to send, as before.
+- **Tests:** the first locker without a connection, and killed in the middle of any send (with the transaction getting out or not), at every few minutes of a swap and for up to 5 days: both paid or both refunded, always.
