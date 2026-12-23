@@ -25,6 +25,11 @@ pub fn load_or_create_key(path: &Path) -> Result<Keypair, NetError> {
             std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
             let mut f = opts.open(&tmp).map_err(|e| err(&e))?;
             f.write_all(&bytes).and_then(|_| f.sync_all()).map_err(|e| err(&e))?;
+            // Android refuses apps hard links; `rename` is atomic too, and there was no file here a moment ago (one app
+            // process is the only writer)
+            #[cfg(target_os = "android")]
+            std::fs::rename(&tmp, path).map_err(|e| err(&e))?;
+            #[cfg(not(target_os = "android"))]
             std::fs::hard_link(&tmp, path).map_err(|e| err(&e))?;
             let _ = std::fs::remove_file(&tmp);
             Ok(key)

@@ -98,7 +98,14 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
   int _tab = 0;
   GatewayInfo? _gatewayInfo;
   Map<String, ChainTip?> _tips = const {};
+  /// Offers heard straight from other dexd users, and how many of them this phone is connected to.
   List<MarketOrder> _offers = const [];
+  int _dexPeers = 0;
+  /// Why there are none, as the core reports it.
+  String? _peersProblem;
+  Timer? _peersTimer;
+  bool _askingPeers = false;
+  String _lastHeard = '';
   String? _walletPath;
   String? _settingsPath;
   String _gatewayUrl = 'http://127.0.0.1:7660';
@@ -150,12 +157,15 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       const Duration(seconds: 30),
       (_) => _refreshBalances(),
     );
+    _askPeers();
+    _peersTimer = Timer.periodic(const Duration(seconds: 5), (_) => _askPeers());
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _balanceTimer?.cancel();
+    _peersTimer?.cancel();
     _recheck?.cancel();
     _stopChains?.cancel();
     super.dispose();
@@ -275,15 +285,8 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
             for (final coin in info.coins) {
               tips[coin] = await client.chainTip(coin);
             }
-            final offers = <MarketOrder>[];
-            try {
-              final pairs = await client.marketPairs();
-              for (final pair in pairs) {
-                offers.addAll(await client.marketBook(pair));
-              }
-            } catch (_) {}
             if (mounted) {
-              _onGatewayUpdated(info, tips, offers);
+              _onGatewayUpdated(info, tips);
             }
           } catch (_) {
           } finally {
@@ -370,15 +373,45 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
     await _persistSettings();
   }
 
+  Future<void> _askPeers() async {
+    final state = WidgetsBinding.instance.lifecycleState;
+    // never restarts the connections while the app is away
+    if (_askingPeers || (state != null && state != AppLifecycleState.resumed)) return;
+    _askingPeers = true;
+    try {
+      final result = await peerOffersInBackground();
+      if (!mounted || result == null) return;
+      final heard = jsonEncode(result);
+      if (heard == _lastHeard) return; // nothing new: leave the screen alone
+      _lastHeard = heard;
+      setState(() {
+        _dexPeers = (result['peers'] as num).toInt();
+        _peersProblem = result['problem'] as String?;
+        _offers = [
+          for (final o in (result['offers'] as List<dynamic>).cast<Map<String, dynamic>>())
+            MarketOrder(
+              orderId: o['order_id'] as String,
+              pair: o['pair'] as String,
+              giveCoin: o['give_coin'] as String,
+              giveUnits: BigInt.parse(o['give_units'] as String),
+              getCoin: o['get_coin'] as String,
+              getUnits: BigInt.parse(o['get_units'] as String),
+              expiresAt: (o['expires_at'] as num).toInt(),
+            ),
+        ];
+      });
+    } finally {
+      _askingPeers = false;
+    }
+  }
+
   void _onGatewayUpdated(
     GatewayInfo? info,
     Map<String, ChainTip?> tips,
-    List<MarketOrder> offers,
   ) {
     setState(() {
       _gatewayInfo = info;
       _tips = tips;
-      _offers = offers;
     });
     if (info != null) {
       unawaited(_refreshBalances());
@@ -1170,7 +1203,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
   Widget build(BuildContext context) {
     final pages = <Widget>[
       _SwapTab(
-        gatewayConnected: _gatewayInfo != null,
+        networkConnected: _dexPeers > 0,
         offers: _offers,
         balances: _confirmedBalances,
         checking: _waiting.keys.toSet(),
@@ -1218,7 +1251,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
         onToggleBiometrics: _setBiometricsEnabled,
         onLockWallet: _lockWallet,
       ),
-      _ActivityTab(gatewayInfo: _gatewayInfo, offers: _offers),
+      _ActivityTab(gatewayInfo: _gatewayInfo, peers: _dexPeers, problem: _peersProblem, offers: _offers),
       _SettingsTab(
         initialUrl: _gatewayUrl,
         initialWebhook: _webhookUrl,
@@ -1324,7 +1357,7 @@ String _asOf(int seconds) {
 
 class _SwapTab extends StatefulWidget {
   const _SwapTab({
-    required this.gatewayConnected,
+    required this.networkConnected,
     required this.offers,
     required this.balances,
     required this.checking,
@@ -1333,7 +1366,7 @@ class _SwapTab extends StatefulWidget {
     required this.onOpenWallet,
   });
 
-  final bool gatewayConnected;
+  final bool networkConnected;
   final List<MarketOrder> offers;
   final Map<String, BigInt> balances;
   final Set<String> checking;
@@ -1535,9 +1568,7 @@ class _SwapTabState extends State<_SwapTab> {
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      widget.gatewayConnected
-                          ? 'Swaps are not available in this app yet'
-                          : 'Connect a gateway in Settings to fetch live quotes and execute',
+                      'Swaps are not available in this app yet',
                       style: tt.bodySmall?.copyWith(color: sc.onSurfaceVariant),
                     ),
                   ),
@@ -1549,11 +1580,7 @@ class _SwapTabState extends State<_SwapTab> {
                   Navigator.pop(ctx);
                   ScaffoldMessenger.of(context).showSnackBar(
                     SnackBar(
-                      content: Text(
-                        widget.gatewayConnected
-                            ? '$_fromCoin → $_toCoin ready once live order-book quotes are enabled on your gateway.'
-                            : 'Connect a gateway in Settings first.',
-                      ),
+                      content: const Text('Swaps are not available in this app yet.'),
                     ),
                   );
                 },
@@ -1619,8 +1646,8 @@ class _SwapTabState extends State<_SwapTab> {
       ],
     );
 
-    final Widget toMetaWidget = !widget.gatewayConnected
-        ? Text('Connect gateway to see availability', style: smallStyle)
+    final Widget toMetaWidget = !widget.networkConnected
+        ? Text('Connecting to the dexd network…', style: smallStyle)
         : matching.isNotEmpty
             ? Text(
                 'Available: ${formatUnits(availableToUnits)} $_toCoin (${matching.length} ${matching.length == 1 ? 'offer' : 'offers'})',
@@ -1675,7 +1702,7 @@ class _SwapTabState extends State<_SwapTab> {
                       : Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            if (matching.isNotEmpty || !widget.gatewayConnected) toMetaWidget,
+                            if (matching.isNotEmpty || !widget.networkConnected) toMetaWidget,
                             _suggestion(smallStyle, linkStyle),
                           ],
                         ),
@@ -1715,9 +1742,9 @@ class _SwapTabState extends State<_SwapTab> {
                       ),
                     ),
                     Text(
-                      widget.gatewayConnected ? 'Gateway connected' : 'Gateway offline',
+                      widget.networkConnected ? 'dexd network' : 'Connecting…',
                       style: textTheme.bodySmall?.copyWith(
-                        color: widget.gatewayConnected ? Colors.green.shade700 : scheme.onSurfaceVariant,
+                        color: widget.networkConnected ? Colors.green.shade700 : scheme.onSurfaceVariant,
                       ),
                     ),
                   ],
@@ -2663,9 +2690,10 @@ class _DonutPainter extends CustomPainter {
 }
 
 class _NetworkCard extends StatelessWidget {
-  const _NetworkCard({required this.gatewayInfo, required this.offers});
+  const _NetworkCard({required this.gatewayInfo, required this.peers, required this.offers});
 
   final GatewayInfo? gatewayInfo;
+  final int peers;
   final List<MarketOrder> offers;
 
   static const _palette = <Color>[
@@ -2681,7 +2709,7 @@ class _NetworkCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
-    final connected = gatewayInfo != null;
+    final connected = peers > 0;
 
     // Group live offers by pair for the donut breakdown.
     final pairCounts = <String, int>{};
@@ -2789,14 +2817,14 @@ class _NetworkCard extends StatelessWidget {
                       children: [
                         Text(
                           connected
-                              ? 'Open offers by pair (${gatewayInfo!.network})'
-                              : 'Not connected to a gateway',
+                              ? 'Open offers by pair ($peers dexd ${peers == 1 ? 'peer' : 'peers'})'
+                              : 'Connecting to the dexd network',
                           style: tt.titleSmall?.copyWith(fontWeight: FontWeight.w600),
                         ),
                         const SizedBox(height: 6),
                         if (!connected)
                           Text(
-                            'Connect in Settings to view live network activity.',
+                            'Offers appear once another dexd is reached.',
                             style: tt.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
                           )
                         else if (entries.isEmpty)
@@ -2860,7 +2888,7 @@ class _NetworkCard extends StatelessWidget {
                 const SizedBox(width: 8),
                 Expanded(
                   child: statTile(
-                    connected ? '${gatewayInfo!.watchJobs}' : '—',
+                    gatewayInfo != null ? '${gatewayInfo!.watchJobs}' : '—',
                     gatewayInfo?.watchJobs == 1 ? 'watch job' : 'watch jobs',
                   ),
                 ),
@@ -2868,7 +2896,7 @@ class _NetworkCard extends StatelessWidget {
             ),
             const SizedBox(height: 8),
             statTile(
-              connected ? '${gatewayInfo!.mobileClients}' : '—',
+              gatewayInfo != null ? '${gatewayInfo!.mobileClients}' : '—',
               gatewayInfo?.mobileClients == 1
                   ? 'mobile app connected'
                   : 'mobile apps connected',
@@ -2881,79 +2909,12 @@ class _NetworkCard extends StatelessWidget {
   }
 }
 
-/// Trial: offers heard straight from other dexd users, with no gateway in between. Runs only once this is looked at.
-class _PeersCard extends StatefulWidget {
-  const _PeersCard();
-
-  @override
-  State<_PeersCard> createState() => _PeersCardState();
-}
-
-class _PeersCardState extends State<_PeersCard> {
-  Timer? _timer;
-  Map<String, dynamic>? _result;
-  bool _asking = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _ask();
-    _timer = Timer.periodic(const Duration(seconds: 5), (_) => _ask());
-  }
-
-  Future<void> _ask() async {
-    final state = WidgetsBinding.instance.lifecycleState;
-    // never restarts the connections behind the user's back
-    if (_asking || (state != null && state != AppLifecycleState.resumed)) return;
-    _asking = true;
-    try {
-      final result = await peerOffersInBackground();
-      if (mounted && result != null) setState(() => _result = result);
-    } finally {
-      _asking = false;
-    }
-  }
-
-  @override
-  void dispose() {
-    _timer?.cancel();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final text = Theme.of(context).textTheme;
-    final peers = (_result?['peers'] as num?)?.toInt() ?? 0;
-    final offers = (_result?['offers'] as List<dynamic>? ?? const []).cast<Map<String, dynamic>>();
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text('Direct from the dexd network (trial)', style: text.titleSmall),
-            const SizedBox(height: 6),
-            Text(
-              peers == 0 ? 'Connecting…' : 'Connected to $peers dexd ${peers == 1 ? 'peer' : 'peers'}, no gateway in between.',
-              style: text.bodySmall,
-            ),
-            if (peers > 0 && offers.isEmpty) Text('No offers heard yet.', style: text.bodySmall),
-            for (final o in offers)
-              Padding(
-                padding: const EdgeInsets.only(top: 6),
-                child: Text('${o['pair']}: ${o['summary']}', style: text.bodySmall),
-              ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
 class _ActivityTab extends StatelessWidget {
-  const _ActivityTab({required this.gatewayInfo, required this.offers});
+  const _ActivityTab({required this.gatewayInfo, required this.peers, required this.problem, required this.offers});
 
   final GatewayInfo? gatewayInfo;
+  final int peers;
+  final String? problem;
   final List<MarketOrder> offers;
 
   @override
@@ -2971,8 +2932,12 @@ class _ActivityTab extends StatelessWidget {
           ),
         ),
         const SizedBox(height: 16),
-        _NetworkCard(gatewayInfo: gatewayInfo, offers: offers),
-        const _PeersCard(),
+        _NetworkCard(gatewayInfo: gatewayInfo, peers: peers, offers: offers),
+        if (peers == 0 && problem != null)
+          Card(
+            margin: const EdgeInsets.only(bottom: 16),
+            child: ListTile(leading: const Icon(Icons.wifi_off_rounded), title: const Text('No dexd connection'), subtitle: Text(problem!)),
+          ),
         const Card(
           child: ListTile(
             leading: Icon(Icons.shield_outlined),
@@ -2986,7 +2951,7 @@ class _ActivityTab extends StatelessWidget {
             child: ListTile(
               leading: Icon(Icons.schedule_outlined),
               title: Text('No open offers'),
-              subtitle: Text('Use "Set my rate" on the Swap tab to leave a resting offer with your gateway.'),
+              subtitle: Text('Offers from other dexd users appear here.'),
             ),
           )
         else
@@ -3034,7 +2999,6 @@ class _SettingsTab extends StatefulWidget {
   final void Function(
     GatewayInfo? info,
     Map<String, ChainTip?> tips,
-    List<MarketOrder> offers,
   ) onConnected;
 
   @override
@@ -3110,13 +3074,6 @@ class _SettingsTabState extends State<_SettingsTab> {
       for (final coin in info.coins) {
         tips[coin] = await client.chainTip(coin);
       }
-      final offers = <MarketOrder>[];
-      try {
-        final pairs = await client.marketPairs();
-        for (final pair in pairs) {
-          offers.addAll(await client.marketBook(pair));
-        }
-      } catch (_) {}
       final webhook = _webhookController.text.trim();
       var pushNote = '';
       if (webhook.isNotEmpty) {
@@ -3127,15 +3084,15 @@ class _SettingsTabState extends State<_SettingsTab> {
         pushNote = ok ? ' · wake push registered' : ' · wake push rejected';
       }
       if (!mounted) return;
-      widget.onConnected(info, tips, offers);
+      widget.onConnected(info, tips);
       setState(() {
         _connState = _ConnState.connected;
         _status =
-            'Connected: dex-gateway ${info.version} (${info.network}) — ${info.coins.join(', ')} · ${info.watchJobs} watch jobs · ${offers.length} offers$pushNote';
+            'Connected: dex-gateway ${info.version} (${info.network}) — ${info.coins.join(', ')} · ${info.watchJobs} watch jobs$pushNote';
       });
     } catch (e) {
       if (!mounted) return;
-      widget.onConnected(null, const {}, const []);
+      widget.onConnected(null, const {});
       setState(() {
         _connState = _ConnState.failed;
         _status = e is HandshakeException && pin.isEmpty
