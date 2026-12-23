@@ -106,3 +106,12 @@ Every state stores: `swap_id`, role, both `HtlcParams`, amounts, `swap_index` pe
 - [ ] **Adversarial tests:** the counterparty funds a wrong amount, a wrong hash, a wrong locktime or a wrong key; never funds; funds late; claims at the last moment; double-spends its funding; sends garbage messages; replays old messages.
 - [ ] **Ignored end-to-end test** (needs `LITECOIND` and `REDDCOIND`): two dexd instances on regtest swap LTC↔RDD through the real `SpvBackend`, covering the happy path, the maker disappearing after locking (both refund), the taker disappearing after the secret is revealed (the taker's dexd claims after restart), and a reorg of the funding transactions below the confirmation depth.
 - [ ] `docs/protocol.md` documents every message with a hex vector, the timelock formulas, and the rescue OP_RETURN format if it was adopted.
+
+## Did the claim get out? (added 2026-12-23)
+
+"About to send" is saved before a transaction is sent, so it does not say that anyone received it. `SwapState.delivery` does: `No` (it certainly reached nobody), `Maybe` (stopped or cut off while sending) or `Yes` (a peer took it).
+
+- The first locker shows the secret past its claim deadline only if `delivery` is `Yes`, that is, if the secret is already out.
+- If the other side's coins are refunded before the claim confirms, the first locker does not stop: it waits for its own refund time. It ends as `Failed` only when its coins were claimed with the secret *and* the other side's were refunded, both in a block.
+- If the claim turns out to be in a block after all, or the other side uses the secret, it goes back to claiming.
+- After a restart, a transaction that may not have been sent is sent at once if that is still right.

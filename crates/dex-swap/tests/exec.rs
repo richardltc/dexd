@@ -651,6 +651,54 @@ async fn an_unanswered_resend_waits_for_the_usual_time() {
     assert_eq!(w.a.sends(), 2, "not again every few seconds");
 }
 
+/// Whoever locks first has no connection from the moment it wants to claim, for `away` seconds. The other side stays on.
+async fn claim_without_a_connection(name: &str, away: u32) -> (World, Swap, Swap) {
+    let w = world(name);
+    let n = (w.a.params().min_confirmations, w.b.params().min_confirmations);
+    let mut taker = Swap::propose(w.taker.clone(), new_swap_id().unwrap(), [5; 32], CoinId::Ltc, CoinId::Rdd, AMOUNT_A, AMOUNT_B).await.unwrap();
+    let SwapMessage::Propose(p) = drain(&w.maker_inbox)[0].clone() else { panic!("expected a proposal") };
+    let mut maker = Swap::accept(w.maker.clone(), p, n.0, n.1).await.unwrap();
+    let mut cut_off_at = None;
+    for _ in 0..6000 {
+        for m in drain(&w.maker_inbox) {
+            maker.on_message(m).await.unwrap();
+        }
+        for m in drain(&w.taker_inbox) {
+            taker.on_message(m).await.unwrap();
+        }
+        let now = w.clock.load(Ordering::SeqCst);
+        if cut_off_at.is_none() && matches!(taker.rec.state.phase, Phase::WaitingForSecret) {
+            cut_off_at = Some(now);
+        }
+        // the chain is shared by both in this test, so the connection is cut only while the first locker acts
+        let cut = cut_off_at.is_some_and(|t| now < t + away);
+        for c in [&w.a, &w.b] {
+            c.set_peers(if cut { 0 } else { 8 });
+        }
+        maker.tick().await.unwrap();
+        for c in [&w.a, &w.b] {
+            c.set_peers(8);
+        }
+        taker.tick().await.unwrap();
+        if maker.rec.state.phase.is_final() && taker.rec.state.phase.is_final() {
+            break;
+        }
+        w.pass(300);
+    }
+    assert!(cut_off_at.is_some());
+    (w, maker, taker)
+}
+
+#[tokio::test]
+async fn a_claim_that_never_left_the_device_does_not_cost_the_first_locker_its_coins() {
+    // back in time, back too late to claim safely, back after the other side has its coins again
+    for (name, hours, end) in [("cut1", 1, Phase::Completed), ("cut10", 10, Phase::Refunded), ("cut11", 11, Phase::Refunded), ("cut20", 20, Phase::Refunded), ("cut80", 80, Phase::Refunded)] {
+        let (w, maker, taker) = claim_without_a_connection(name, hours * 3600).await;
+        assert_eq!((&maker.rec.state.phase, &taker.rec.state.phase), (&end, &end), "{hours} h without a connection: {:?} / {:?}", maker.rec.state.reason, taker.rec.state.reason);
+        let _ = std::fs::remove_dir_all(&w.dir);
+    }
+}
+
 fn hex_to_bytes(s: &str) -> Vec<u8> {
     (0..s.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap()).collect()
 }

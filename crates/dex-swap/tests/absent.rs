@@ -71,3 +71,56 @@ fn the_first_locker_never_shows_the_secret_when_it_comes_back_too_late() {
         assert!(w.both_final());
     }
 }
+
+/// Runs on until both are done, and checks that nobody lost coins.
+fn ends_well(mut w: World, what: &str) -> bool {
+    w.maker.online = true;
+    w.maker.signal = Signal::Good;
+    w.run(7 * DAY, 300);
+    let what = format!("{what}: {:?} ({:?}) / {:?} ({:?})", w.maker.state.phase, w.maker.state.reason, w.taker.state.phase, w.taker.state.reason);
+    assert!(w.both_final(), "{what}");
+    assert!(w.maker.state.phase != Phase::Failed && w.taker.state.phase != Phase::Failed, "{what}");
+    let t = traded(&w);
+    assert!(t == (true, true) || t == (false, false), "one side has both coins: {what}");
+    assert!(nothing_stuck(&w), "{what}");
+    t.0
+}
+
+#[test]
+fn the_first_locker_can_be_without_a_connection_at_any_moment_for_any_time() {
+    let (mut swapped, mut not) = (0, 0);
+    for from in (0..5 * HOUR).step_by(240) {
+        for off in [600, HOUR, 5 * HOUR, 7 * HOUR, 8 * HOUR, 9 * HOUR, 11 * HOUR, 13 * HOUR, 30 * HOUR, 61 * HOUR, 5 * DAY] {
+            let mut w = World::new();
+            w.run(from, 60);
+            w.maker.signal = Signal::None;
+            w.run(off, 300);
+            if ends_well(w, &format!("no connection from {from} s for {off} s")) { swapped += 1 } else { not += 1 }
+        }
+    }
+    assert!(swapped > 50 && not > 50, "{swapped} {not}");
+}
+
+#[test]
+fn the_first_locker_can_be_killed_in_the_middle_of_any_send() {
+    let (mut swapped, mut not) = (0, 0);
+    for from in (0..5 * HOUR).step_by(120) {
+        for got_out in [false, true] {
+            for off in [60, HOUR, 6 * HOUR, 9 * HOUR, 13 * HOUR, 61 * HOUR, 5 * DAY] {
+                let mut w = World::new();
+                w.run(from, 60);
+                w.maker.signal = Signal::KilledSending { got_out };
+                // until it sends something and dies
+                for _ in 0..300 {
+                    w.tick(60);
+                    if !w.maker.online {
+                        break;
+                    }
+                }
+                w.run(off, 300);
+                if ends_well(w, &format!("killed sending after {from} s, got out: {got_out}, off for {off} s")) { swapped += 1 } else { not += 1 }
+            }
+        }
+    }
+    assert!(swapped > 50 && not > 50, "{swapped} {not}");
+}

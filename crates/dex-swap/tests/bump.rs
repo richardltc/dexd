@@ -193,3 +193,24 @@ fn a_refund_waits_until_the_chain_time_is_past_the_refund_time() {
     let (_, actions) = if actions.is_empty() { step(&st2, &Event::Tick, &at(terms.t1 + 1)) } else { (st2, actions) };
     assert!(actions.iter().any(|x| matches!(x, Action::Build { purpose: BuildPurpose::RefundA, .. })), "{actions:?}");
 }
+
+#[test]
+fn a_transaction_cut_off_while_being_sent_is_sent_at_once_after_a_restart() {
+    let (mut st, _) = SwapState::new_maker(common::proposal(), common::make_terms(), common::T0);
+    st.phase = Phase::FundingA { tx: Some(vec![1]) };
+    let (a, b) = common::side_ctx_defaults();
+    let ctx = StepContext { now: common::T0 + 10, a, b, hold_lock: false };
+    let sends = |acts: &[Action]| acts.iter().any(|a| matches!(a, Action::Broadcast { .. }));
+    let (saved, acts) = step(&st, &Event::Tick, &ctx);
+    assert!(sends(&acts), "the first send");
+    // stopped before it was known how the send went
+    let mut loaded = saved.clone();
+    loaded.after_load();
+    assert_eq!(loaded.delivery, Delivery::Maybe);
+    assert!(sends(&step(&loaded, &Event::Tick, &ctx).1), "sent again without waiting");
+    // known to have been taken by a peer: the usual wait
+    let mut taken = saved;
+    taken.note_send(Delivery::Yes);
+    taken.after_load();
+    assert!(!sends(&step(&taken, &Event::Tick, &ctx).1));
+}

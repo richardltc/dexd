@@ -436,6 +436,12 @@ impl Peer {
     /// Announces a transaction and sends it when the peer asks for it. Returns once the peer has requested it
     /// (a peer that already has it, or rejects it, never asks).
     pub async fn announce_tx(&mut self, tx: &Tx) -> Result<(), SpvError> {
+        self.announce_tx_noting(tx, &std::sync::atomic::AtomicBool::new(false)).await
+    }
+
+    /// `announce_tx`, setting `handed_over` just before the transaction itself is sent. While it is unset the peer has
+    /// seen only the transaction's id, whatever went wrong.
+    pub(crate) async fn announce_tx_noting(&mut self, tx: &Tx, handed_over: &std::sync::atomic::AtomicBool) -> Result<(), SpvError> {
         let id = tx.txid(self.params).0;
         self.send("inv", &wire::inv_payload(&[(MSG_TX, id)])).await?;
         loop {
@@ -443,6 +449,7 @@ impl Peer {
             if m.command == "getdata" {
                 let wanted = wire::parse_inv(&m.payload)?;
                 if wanted.iter().any(|(t, h)| *t == MSG_TX && *h == id) {
+                    handed_over.store(true, std::sync::atomic::Ordering::SeqCst);
                     self.send("tx", &tx.serialize(self.params)).await?;
                     // Peers handle messages in order, so a `pong` proves the transaction was processed. Closing the
                     // connection straight away can make a peer drop messages it has received but not yet handled.

@@ -159,6 +159,23 @@ impl Phase {
     }
 }
 
+/// What is known about whether the current phase's transaction left this device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Delivery {
+    /// It reached nobody.
+    #[default]
+    No,
+    /// It may have: we were stopped, or cut off, while sending it.
+    Maybe,
+    /// A peer took it.
+    Yes,
+}
+
+/// Swaps saved before this was recorded are taken to have sent what they began to send.
+fn delivered() -> Delivery {
+    Delivery::Yes
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SwapState {
     pub role: Role,
@@ -176,8 +193,11 @@ pub struct SwapState {
     pub last_action_at: Option<u32>,
     /// Rebuilds of the current transaction (fee bumps).
     pub attempt: u32,
-    /// The current phase's transaction has been broadcast at least once.
+    /// The current phase's transaction has been broadcast at least once, or is about to be (this is saved first).
     pub broadcast_started: bool,
+    /// Did it get out? For the claim that shows the secret, this decides whether the secret is known.
+    #[serde(default = "delivered")]
+    pub delivery: Delivery,
     /// A build has been requested and not answered yet.
     pub build_pending: bool,
     /// When the current transaction was first sent. A fee bump waits on this clock, not on `last_action_at`, which
@@ -233,7 +253,7 @@ pub fn validate_terms(p: &Proposal, t: &Terms, ctx: &StepContext) -> Result<(), 
 
 impl SwapState {
     fn base(role: Role, proposal: Proposal, terms: Option<Terms>, phase: Phase, now: u32) -> SwapState {
-        SwapState { role, proposal, terms, phase, a: None, b: None, reason: None, created_at: now, last_action_at: None, attempt: 0, broadcast_started: false, build_pending: false, tx_first_sent: None }
+        SwapState { role, proposal, terms, phase, a: None, b: None, reason: None, created_at: now, last_action_at: None, attempt: 0, broadcast_started: false, delivery: Delivery::No, build_pending: false, tx_first_sent: None }
     }
 
     /// The taker starts by sending its proposal.
@@ -260,8 +280,43 @@ impl SwapState {
         self.last_action_at = None;
         self.attempt = 0;
         self.broadcast_started = false;
+        self.delivery = Delivery::No;
         self.build_pending = false;
         self.tx_first_sent = None;
+    }
+
+    /// The outcome of sending the current phase's transaction. If it certainly reached nobody, and never did before, it
+    /// is as if it had not been sent: the deadline before showing the secret counts again.
+    pub fn note_send(&mut self, outcome: Delivery) {
+        self.delivery = self.delivery.max(outcome);
+        if self.delivery == Delivery::No {
+            self.broadcast_started = false;
+            self.tx_first_sent = None;
+        }
+        if outcome != Delivery::Yes {
+            // try again on the next tick instead of waiting out the rebroadcast timer
+            self.last_action_at = None;
+        }
+    }
+
+    /// Call after loading a saved swap: if it was stopped between saving "about to send" and learning the outcome, the
+    /// transaction may have got out. If it is still right to send it, that is done at once, not at the next resend.
+    pub fn after_load(&mut self) {
+        if self.broadcast_started && self.delivery == Delivery::No {
+            self.delivery = Delivery::Maybe;
+        }
+        if self.delivery == Delivery::Maybe {
+            self.last_action_at = None;
+        }
+    }
+
+    /// Our own claim of B has shown the secret after all, or the other side has used it: finish the claim.
+    fn back_to_claiming(&mut self, now: u32, why: &str) {
+        self.go(Phase::ClaimingB { tx: None }, why);
+        // the secret is out: no deadline may hold the claim back now
+        self.broadcast_started = true;
+        self.delivery = Delivery::Yes;
+        self.tx_first_sent = Some(now);
     }
 
     fn terms(&self) -> Option<&Terms> {
@@ -491,67 +546,71 @@ fn advance(st: &mut SwapState, ctx: &StepContext, actions: &mut Vec<Action>) {
                         }
                     }
                 }
-                Some(_) if !st.broadcast_started => st.go(Phase::WaitingToRefundA, "the other side refunded its coins before we claimed"),
-                Some(_) => st.go(Phase::Failed, "the other side refunded its coins after our claim revealed the secret"),
-                None => match tx {
-                    None => {
-                        if !st.broadcast_started && ctx.act_time(Side::B) >= claim_deadline {
-                            st.go(Phase::WaitingToRefundA, "too late to claim safely: refunding instead");
-                        } else {
-                            want_build(st, ctx, BuildPurpose::ClaimB, None, actions);
-                        }
+                // Our coins on A are not lost while they can still be refunded, so this is never the end by itself. A
+                // refund that is not in a block yet can still be beaten by our claim, if the claim is out.
+                Some(sp) if sp.confirmations > 0 || st.delivery != Delivery::Yes => st.go(Phase::WaitingToRefundA, "the other side took its coins back before our claim was confirmed"),
+                _ => {
+                    // Showing the secret cannot be undone. Past the deadline it is shown only if it is known to be out
+                    // already: if we may have been cut off while sending, a claim that did get out can still confirm by
+                    // itself (see `WaitingToRefundA`), and one that did not must not be sent now.
+                    if st.delivery != Delivery::Yes && ctx.act_time(Side::B) >= claim_deadline {
+                        st.go(Phase::WaitingToRefundA, "too late to claim safely: not revealing the secret; refunding instead");
+                        return;
                     }
-                    Some(raw) => {
-                        // revealing the secret is irreversible: recheck the deadline before the first broadcast
-                        if !st.broadcast_started && ctx.act_time(Side::B) >= claim_deadline {
-                            st.go(Phase::WaitingToRefundA, "too late to claim safely: not revealing the secret; refunding instead");
-                        } else if maybe_bump(st, ctx, Side::B, false) {
-                            want_build(st, ctx, BuildPurpose::ClaimB, None, actions);
-                        } else {
-                            want_broadcast(st, ctx, Side::B, &raw, actions);
+                    match tx {
+                        None => want_build(st, ctx, BuildPurpose::ClaimB, None, actions),
+                        Some(raw) => {
+                            if maybe_bump(st, ctx, Side::B, false) {
+                                want_build(st, ctx, BuildPurpose::ClaimB, None, actions);
+                            } else {
+                                want_broadcast(st, ctx, Side::B, &raw, actions);
+                            }
                         }
-                    }
-                },
-            }
-        }
-        Phase::WaitingToRefundA => {
-            match st.a.as_ref().and_then(|o| o.spend.clone()) {
-                Some(sp) if sp.secret.is_some() => st.go(Phase::Failed, "our coins on A were claimed with the secret while we were refunding"),
-                Some(sp) => {
-                    if sp.confirmations >= terms.n_a.max(1) {
-                        st.go(Phase::Refunded, "our refund is confirmed");
                     }
                 }
-                None => {
+            }
+        }
+        Phase::WaitingToRefundA | Phase::RefundingA { .. } => {
+            let secret_shown = |o: &Option<HtlcObs>| o.as_ref().and_then(|o| o.spend.as_ref()).is_some_and(|s| s.confirmations > 0 && s.secret.is_some_and(|x| hash_of(&x) == terms.secret_hash));
+            // a claim we did not know had got out was mined
+            if secret_shown(&st.b) {
+                st.back_to_claiming(ctx.now, "our claim is on the chain after all");
+                return;
+            }
+            let b_refunded = st.b.as_ref().and_then(|o| o.spend.as_ref()).is_some_and(|s| s.confirmations > 0);
+            if secret_shown(&st.a) {
+                if b_refunded {
+                    st.go(Phase::Failed, "our coins on A were claimed with the secret while we were refunding");
+                } else {
+                    st.back_to_claiming(ctx.now, "the other side used the secret: claiming its coins");
+                }
+                return;
+            }
+            // a spend with the secret that is not in a block yet can still be beaten by our refund
+            let refund = st.a.as_ref().and_then(|o| o.spend.clone()).filter(|s| s.secret.is_none());
+            match (&phase, refund) {
+                (_, Some(sp)) if sp.confirmations >= terms.n_a.max(1) => st.go(Phase::Refunded, "our refund is confirmed"),
+                (Phase::RefundingA { .. }, Some(sp)) => {
+                    if sp.confirmations == 0 && maybe_bump(st, ctx, Side::A, false) {
+                        want_build(st, ctx, BuildPurpose::RefundA, None, actions);
+                    }
+                }
+                (_, Some(_)) => {}
+                (Phase::RefundingA { tx: Some(raw) }, None) => {
+                    if maybe_bump(st, ctx, Side::A, false) {
+                        want_build(st, ctx, BuildPurpose::RefundA, None, actions);
+                    } else {
+                        want_broadcast(st, ctx, Side::A, raw, actions);
+                    }
+                }
+                (Phase::RefundingA { tx: None }, None) => want_build(st, ctx, BuildPurpose::RefundA, None, actions),
+                (_, None) => {
                     if st.funded(Side::A).is_some() && a_refundable {
                         st.go(Phase::RefundingA { tx: None }, "the refund time has come");
                     } else if st.a.is_none() && ctx.a.caught_up && ctx.a.chain_time as u64 >= terms.t1 as u64 + NEVER_FUNDED_GRACE as u64 {
                         st.go(Phase::Aborted, "our funding never appeared on the chain");
                     }
                 }
-            }
-        }
-        Phase::RefundingA { tx } => {
-            let spend = st.a.as_ref().and_then(|o| o.spend.clone());
-            match spend {
-                Some(sp) if sp.secret.is_some() => st.go(Phase::Failed, "our coins on A were claimed with the secret while we were refunding"),
-                Some(sp) => {
-                    if sp.confirmations >= terms.n_a.max(1) {
-                        st.go(Phase::Refunded, "our refund is confirmed");
-                    } else if sp.confirmations == 0 && maybe_bump(st, ctx, Side::A, false) {
-                        want_build(st, ctx, BuildPurpose::RefundA, None, actions);
-                    }
-                }
-                None => match tx {
-                    None => want_build(st, ctx, BuildPurpose::RefundA, None, actions),
-                    Some(raw) => {
-                        if maybe_bump(st, ctx, Side::A, false) {
-                            want_build(st, ctx, BuildPurpose::RefundA, None, actions);
-                        } else {
-                            want_broadcast(st, ctx, Side::A, &raw, actions);
-                        }
-                    }
-                },
             }
         }
         // ---------------- taker ----------------

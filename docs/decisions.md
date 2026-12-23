@@ -788,3 +788,9 @@ Follows `docs/pairing-proposal.md` and the choices of the same day. What exists 
 - **Off unless the offer's owner switches it on** (`[swaps] taker_locks_first`), because the one with the secret can wait and see how the price moves before finishing. **Refused on mainnet by both sides** until the later stages are done.
 - **The owner refuses what it could not follow:** it counts coins already promised to swaps that have not locked yet. Otherwise the first locker's coins would sit locked for about 60 hours for nothing.
 - **Open:** the default of that setting once phones can swap; whether such swaps should have a shorter first refund time (T2) to limit the waiting.
+
+## 2026-12-23: a claim that was never sent no longer costs the first locker its coins
+
+- **Found while preparing phone swaps; present in dexd up to and including 0.2.0**, for whoever locks first (today, the maker). With no connection at the moment of claiming, the engine still counted the claim as sent. Back online too late, it either showed the secret after its safe deadline, or, if the other side had already taken its coins back, ended as `Failed` and never refunded its own. Reproduced in `crates/dex-swap/tests/exec.rs` (cut off for 10 and for 20 hours) before it was fixed.
+- **Fixed:** see "Did the claim get out?" in `docs/spec/04-swap-engine.md`. Swaps saved by an older dexd are taken to have sent what they began to send, as before.
+- **Tests:** the first locker without a connection, and killed in the middle of any send (with the transaction getting out or not), at every few minutes of a swap and for up to 5 days: both paid or both refunded, always.
