@@ -149,6 +149,12 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
   /// What this phone read from each chain itself: its transactions, and whether the reading
   /// started early enough for every amount to be right.
   Map<String, OwnHistory> _ownHistory = {};
+  /// The gateway's last list of transactions for each coin, kept while it does not answer.
+  final Map<String, List<GatewayTxHistoryItem>> _gatewayHistory = {};
+  /// Coins whose gateway did not answer last time, and coins this phone has read to the end: without the gateway, only
+  /// a finished reading replaces what is shown.
+  final Set<String> _noGateway = {};
+  final Set<String> _fullyRead = {};
   Map<String, List<GatewayTxHistoryItem>> _sending = {};
   /// Payments seen coming in while a Receive screen was open, not yet in a block. Shown, never counted as money.
   Map<String, List<GatewayTxHistoryItem>> _incoming = {};
@@ -431,21 +437,22 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
   Future<void> _refreshBalances({bool rescan = false}) async {
     if (_syncingBalances || _inBackground) return;
     final uri = Uri.tryParse(_gatewayUrl.trim());
-    if (uri == null || !uri.hasScheme || uri.host.isEmpty) return;
     final words = _walletWords;
     final core = DexRustCore.tryOpen();
     final canScanWallet = words != null && _addresses.isNotEmpty && core != null;
     if (mounted) {
       setState(() => _syncingBalances = true);
     }
-    final client = GatewayClient(endpoint: uri, pin: _gatewayPin);
-    final history = <GatewayTxHistoryItem>[];
+    // the phone reads the chains itself, so it carries on if there is no gateway to ask
+    final client = GatewayClient(endpoint: uri ?? Uri(), pin: _gatewayPin);
     var discoveredNew = false;
 
     // Each coin is fetched alongside the others and shown as soon as it is ready.
     Future<void> refreshCoin(String ticker) async {
+      var answering = false;
       try {
-        final tip = await client.chainTip(ticker);
+        final tip = await client.chainTip(ticker).timeout(const Duration(seconds: 10));
+        answering = true;
         if (mounted) setState(() => _tips = {..._tips, ticker: tip});
       } catch (_) {}
       if (!canScanWallet) return;
@@ -474,44 +481,41 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       };
       final scripts = <String>[...scriptToIdx.keys, ...derived.$2];
       if (scripts.isEmpty) return;
-      try {
-        final utxos = await client.chainUtxos(ticker, scripts);
-        var highestUsed = currentIdx;
-        for (final u in utxos) {
-          final hitIdx = scriptToIdx[u.scriptPubkeyHex];
-          if (hitIdx != null && hitIdx > highestUsed) {
-            highestUsed = hitIdx;
-          }
+      List<GatewayUtxo>? listed;
+      if (answering) {
+        try {
+          listed = await client.chainUtxos(ticker, scripts);
+        } catch (_) {
+          // Coin may not have an active chain indexer on this gateway yet.
         }
-        // only coins this phone has checked against the block headers can be spent
-        final result = await _checkCoins(ticker, utxos, utxos.length);
-        if (!mounted || _walletWords != words) return;
-        setState(() {
-          final waiting = Map.of(_waiting);
-          result.waiting > 0
-              ? waiting[ticker] = (utxos, utxos.length)
-              : waiting.remove(ticker);
-          _waiting = waiting;
-          _checkNotes = {..._checkNotes, ticker: result.note};
-          _confirmedUtxos = {..._confirmedUtxos, ticker: result.checked};
-          _confirmedBalances = {..._confirmedBalances, ticker: _sum(result.checked)};
-          _pendingBalances = {..._pendingBalances, ticker: _sum(result.unchecked)};
-          if (result.unchecked.isEmpty && !result.note.startsWith('A payment')) _remember(ticker, _sum(result.checked));
-          if (rescan && highestUsed > currentIdx) {
-            _addressIndexes = {..._addressIndexes, ticker: highestUsed};
-            _addresses = {
-              ..._addresses,
-              ticker: core.receiveAddress(words: words, coin: ticker, index: highestUsed),
-            };
-            discoveredNew = true;
-          }
-        });
-        _scheduleRecheck();
-      } catch (_) {
-        // Coin may not have an active chain indexer on this gateway yet.
       }
+      final utxos = listed ?? <GatewayUtxo>[];
+      listed == null ? _noGateway.add(ticker) : _noGateway.remove(ticker);
+      var highestUsed = currentIdx;
+      for (final u in utxos) {
+        final hitIdx = scriptToIdx[u.scriptPubkeyHex];
+        if (hitIdx != null && hitIdx > highestUsed) {
+          highestUsed = hitIdx;
+        }
+      }
+      // only coins this phone has checked against the block headers can be spent
+      final result = await _checkCoins(ticker, utxos, utxos.length);
+      if (!mounted || _walletWords != words) return;
+      setState(() {
+        _showChecked(ticker, utxos, utxos.length, result);
+        if (rescan && highestUsed > currentIdx) {
+          _addressIndexes = {..._addressIndexes, ticker: highestUsed};
+          _addresses = {
+            ..._addresses,
+            ticker: core.receiveAddress(words: words, coin: ticker, index: highestUsed),
+          };
+          discoveredNew = true;
+        }
+      });
+      _scheduleRecheck();
+      if (listed == null) return;
       try {
-        history.addAll(await client.chainHistory(ticker, scripts, limit: 25));
+        _gatewayHistory[ticker] = await client.chainHistory(ticker, scripts, limit: 25);
       } catch (_) {
         // Older gateways may not expose chain.history yet.
       }
@@ -527,7 +531,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       if (mounted) {
         setState(() {
           if (canScanWallet && _walletWords == words) {
-            _txHistory = mergeHistory(history, _ownHistory, [..._sending.values, ..._incoming.values].expand((rows) => rows))
+            _txHistory = mergeHistory([for (final rows in _gatewayHistory.values) ...rows], _ownHistory, [..._sending.values, ..._incoming.values].expand((rows) => rows))
               ..sort((a, b) {
                 final tsCmp = b.timestamp.compareTo(a.timestamp);
                 if (tsCmp != 0) return tsCmp;
@@ -569,6 +573,20 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
     return (listening: reply?['listening'] == true, amounts: [for (final t in rows) t.deltaUnits]);
   }
 
+  /// Puts the outcome of a check on the screen. Call inside `setState`.
+  void _showChecked(String ticker, List<GatewayUtxo> utxos, int total, _Checked result) {
+    final waiting = Map.of(_waiting);
+    result.waiting > 0 ? waiting[ticker] = (utxos, total) : waiting.remove(ticker);
+    _waiting = waiting;
+    _checkNotes = {..._checkNotes, ticker: result.note};
+    // half a reading with no gateway beside it would show less than there is
+    if (_noGateway.contains(ticker) && !_fullyRead.contains(ticker)) return;
+    _confirmedUtxos = {..._confirmedUtxos, ticker: result.checked};
+    _confirmedBalances = {..._confirmedBalances, ticker: _sum(result.checked)};
+    _pendingBalances = {..._pendingBalances, ticker: _sum(result.unchecked)};
+    if (result.unchecked.isEmpty && !result.note.startsWith('A payment')) _remember(ticker, _sum(result.checked));
+  }
+
   static BigInt _sum(List<GatewayUtxo> utxos) =>
       utxos.fold(BigInt.zero, (total, u) => total + u.valueUnits);
 
@@ -607,7 +625,8 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       if (tooOld > 0) '$tooOld coin(s) are too old for this app to check. Spend them with dexd on a computer.',
     ].join(' ');
     final result = (checked: checked, unchecked: unchecked, waiting: waiting, note: note);
-    return _holdSent(ticker, await _addOwnScan(ticker, utxos, result));
+    final found = await _addOwnScan(ticker, utxos, result);
+    return _holdSent(ticker, found, listedKnown: !_noGateway.contains(ticker));
   }
 
   /// Sets what the gateway says beside what this phone read from the chain itself. Once the reading is done, its list
@@ -615,11 +634,21 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
   Future<_Checked> _addOwnScan(String ticker, List<GatewayUtxo> gateway, _Checked proven) async {
     final scripts = _scripts[ticker];
     final tip = _tips[ticker]?.height;
-    if (scripts == null || tip == null) return proven;
+    if (scripts == null) return proven;
+    final answered = !_noGateway.contains(ticker);
     String outpoint(GatewayUtxo u) => '${u.txid}:${u.vout}';
     final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
     var since = _walletSince ?? _guessedSince[ticker];
     if (since == null) {
+      if (!answered || tip == null) {
+        _fullyRead.remove(ticker);
+        return (
+          checked: proven.checked,
+          unchecked: proven.unchecked,
+          waiting: proven.waiting,
+          note: 'Your gateway is not answering, and this phone does not yet know how far back to read the $ticker chain.',
+        );
+      }
       // from a day before the oldest coin the gateway reports
       final heights = [for (final u in gateway) if (u.height > 0) u.height];
       final back = heights.isEmpty ? 0 : (tip - heights.reduce((a, b) => a < b ? a : b)).clamp(0, tip);
@@ -644,7 +673,12 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       _ => (text: 'Reading the $ticker chain for your coins: ${scan?['percent'] ?? 0}%.', waiting: 1),
     };
     String join(String a, String b) => [a, b].where((t) => t.isNotEmpty).join(' ');
+    final tipHeight = (scan?['tip_height'] as num?)?.toInt() ?? 0;
+    if (!answered && tipHeight > 0) {
+      _tips = {..._tips, ticker: ChainTip(height: tipHeight, hash: '', merkleRoot: '', time: (scan!['tip_time'] as num).toInt())};
+    }
     if (state != 'done') {
+      _fullyRead.remove(ticker);
       return (checked: proven.checked, unchecked: proven.unchecked, waiting: proven.waiting + status.waiting, note: join(proven.note, status.text));
     }
     final fromHeight = (scan!['from_height'] as num).toInt();
@@ -678,7 +712,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       final confirmations = (c['confirmations'] as num).toInt();
       found.add(key);
       // a coin only just mined may not have reached the gateway yet
-      if (!listed.contains(key) && confirmations >= 3 && asked.contains(c['script'])) leftOut++;
+      if (answered && !listed.contains(key) && confirmations >= 3 && asked.contains(c['script'])) leftOut++;
       final known = held[key];
       final raw = c['tx_raw'] as String;
       if (known != null) {
@@ -704,8 +738,10 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       if (found.contains(outpoint(u))) continue;
       u.height < fromHeight ? checked.add(u) : spent++;
     }
+    fetching == 0 ? _fullyRead.add(ticker) : _fullyRead.remove(ticker);
     final note = [
       status.text,
+      if (!answered) 'Your gateway is not answering: this is what the phone read for itself.',
       if (leftOut > 0) 'Warning: your gateway left out $leftOut coin(s) that this phone found.',
       if (spent > 0) 'Your gateway listed $spent coin(s) that are already spent.',
       if (scan['older_not_read'] == true) 'Coins older than about two years are not looked for here.',
@@ -735,19 +771,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
         if (!mounted || _waiting[ticker]?.$1 != entry.$1) continue;
         // nothing new: leave the screen alone
         if (result.checked.length == (_confirmedUtxos[ticker]?.length ?? 0) && result.note == _checkNotes[ticker]) continue;
-        setState(() {
-          final waiting = Map.of(_waiting);
-          result.waiting > 0
-              ? waiting[ticker] = (entry.$1, entry.$2)
-              : waiting.remove(ticker);
-          _waiting = waiting;
-          _checkNotes = {..._checkNotes, ticker: result.note};
-          final checked = result.checked;
-          _confirmedUtxos = {..._confirmedUtxos, ticker: checked};
-          _confirmedBalances = {..._confirmedBalances, ticker: _sum(checked)};
-          _pendingBalances = {..._pendingBalances, ticker: _sum(result.unchecked)};
-          if (result.unchecked.isEmpty && !result.note.startsWith('A payment')) _remember(ticker, _sum(checked));
-        });
+        setState(() => _showChecked(ticker, entry.$1, entry.$2, result));
       }
     } finally {
       _rechecking = false;
@@ -1236,6 +1260,8 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       _confirmedUtxos = const {};
       _txHistory = const [];
       _ownHistory = {};
+      _gatewayHistory.clear();
+      _fullyRead.clear();
       _sending = {};
       _incoming = {};
     });
@@ -1248,7 +1274,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
     final error = reply['error'] as String?;
     if (error != null) throw StateError(error);
     // at once, so the same coins are not offered again before the next refresh
-    final held = await _holdSent(coin, (checked: _confirmedUtxos[coin] ?? const [], unchecked: const [], waiting: 0, note: ''));
+    final held = await _holdSent(coin, (checked: _confirmedUtxos[coin] ?? const [], unchecked: const [], waiting: 0, note: ''), listedKnown: false);
     if (mounted) {
       setState(() {
         _checkNotes = {..._checkNotes, coin: held.note};
@@ -1272,14 +1298,15 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
   }
 
   /// Takes out the coins that payments still waiting have spent, and says what is on its way.
-  Future<_Checked> _holdSent(String ticker, _Checked found) async {
+  Future<_Checked> _holdSent(String ticker, _Checked found, {required bool listedKnown}) async {
     final scripts = _scripts[ticker];
     if (scripts == null) return found;
     String outpoint(GatewayUtxo u) => '${u.txid}:${u.vout}';
     final state = await sentInBackground(jsonEncode({
       'coin': ticker,
       'own_scripts': [...scripts.$1, ...scripts.$2],
-      'listed': [...found.checked, ...found.unchecked].map(outpoint).toList(),
+      // without a full list, a coin not being there says nothing
+      'listed': listedKnown ? [...found.checked, ...found.unchecked].map(outpoint).toList() : null,
     }));
     final waiting = (state?['waiting'] as num?)?.toInt() ?? 0;
     _sending = {
@@ -2094,9 +2121,11 @@ class _WalletTab extends StatelessWidget {
       );
 
   String _syncLabelFor(String ticker) {
-    if (gatewayInfo == null) return 'Waiting for gateway connection';
     final tip = tips[ticker];
-    if (tip == null) return 'Syncing…';
+    if (tip == null) {
+      // without a gateway the block number comes from the phone's own reading, which needs the wallet open
+      return gatewayInfo == null && walletWords == null ? 'Unlock to check for new payments' : 'Syncing…';
+    }
     final block = 'Block ${_thousands(tip.height)}';
     if (checking.contains(ticker)) return '$block · Syncing…';
     if (tip.time <= 0) return block;

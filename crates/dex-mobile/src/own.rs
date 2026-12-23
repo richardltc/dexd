@@ -66,6 +66,9 @@ pub struct ScanResult {
     pub coins: Vec<OwnCoin>,
     /// Empty until the state is `done` (or `unsure`): a half-read chain would show wrong amounts.
     pub history: Vec<OwnTx>,
+    /// The newest block of the chain this phone accepts, and its time, so it can be shown without a gateway.
+    pub tip_height: u32,
+    pub tip_time: u32,
     /// The first block read: the phone says nothing about coins mined before it.
     pub from_height: u32,
     /// The wallet's date is older than this app reads back to: older coins are not seen.
@@ -74,7 +77,7 @@ pub struct ScanResult {
 
 impl ScanResult {
     pub(crate) fn starting() -> ScanResult {
-        ScanResult { state: "starting", percent: 0, coins: Vec::new(), history: Vec::new(), from_height: 0, older_not_read: false }
+        ScanResult { state: "starting", percent: 0, coins: Vec::new(), history: Vec::new(), tip_height: 0, tip_time: 0, from_height: 0, older_not_read: false }
     }
 }
 
@@ -232,6 +235,7 @@ pub fn scan(p: &'static ChainParams, handle: &SyncHandle, dir: &Path, floor: u32
     } else {
         Vec::new()
     };
+    let tip_time = handle.header_at(verified).map_or(0, |h| h.time);
     if done {
         save(dir, p.coin, p.network, t);
     }
@@ -240,5 +244,5 @@ pub fn scan(p: &'static ChainParams, handle: &SyncHandle, dir: &Path, floor: u32
     for height in wanted_blocks {
         fetch(height);
     }
-    Ok(ScanResult { state: if unsure { "unsure" } else if done { "done" } else { "reading" }, percent, coins, history, from_height, older_not_read })
+    Ok(ScanResult { state: if unsure { "unsure" } else if done { "done" } else { "reading" }, percent, coins, history, tip_height: verified, tip_time, from_height, older_not_read })
 }
