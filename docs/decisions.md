@@ -302,7 +302,7 @@ Choices made while building it. All can be changed; none was blocking.
 - Deployed: the master node runs 0.1.4 (relay and seed only, `enabled = []`, no coin chains). 0.1.3 and older are kept as `~/dex/dexd.0.1.x`.
 
 ## 2026-12-11: First real-NAT test (0.1.4 against the live master node)
-- **Setup:** a dexd on a home network (private 192.168.68.64 behind a router, public 92.28.33.121), UPnP off, built-in seed only, no other config. A second dexd on the same machine, with no seed.
+- **Setup:** a dexd on a home network (a private address behind a router), UPnP off, built-in seed only, no other config. A second dexd on the same machine, with no seed.
 - **AutoNAT works on a real NAT:** 25 s after start dexd logged `reachability unknown -> private`, asked the master node to relay for it, got a reservation, and listened at `/ip4/172.237.100.109/tcp/7651/p2p/<master>/p2p-circuit/p2p/<self>` with no configuration.
 - **Relayed connection works:** the second dexd, given that circuit address, connected to the first through the master node in about 0.1 s.
 - **Bug found and fixed:** `net.connect` to that circuit address answered `error 1303 ... oneshot canceled` although the connection came up. dexd's own background dialing and the requested dial race; the loser is cancelled, and its failure was reported to the caller (and put the peer in backoff) even though the peer was connected. An outgoing-dial failure for a peer that is already connected is now treated as success (no error, no backoff). Fixed in 0.1.5, which now runs on the master node (0.1.4 kept as `~/dex/dexd.0.1.4`).
@@ -819,3 +819,10 @@ Follows `docs/pairing-proposal.md` and the choices of the same day. What exists 
 ## 2026-12-23: a wallet being read again is no longer taken for empty (0.2.1)
 
 - When dexd began to read its wallet again (new addresses to watch), it could for a moment take the empty wallet for a complete one, and a swap or payment was refused with "0 available". Nothing was locked and no coins were at risk. The check now looks at the reading itself; a swap waits up to 20 seconds for it. The fault is in 0.2.0.
+
+## 2026-12-23: the app has one wallet, dexd's
+
+- **Built (user, 2026-12-23: "yes please"):** balances, addresses, payments and swaps in the app all come from the phone's own dexd, on mainnet too. See "One wallet" in `docs/spec/09-phone-swaps.md`. Swaps with real coins stay refused.
+- **The gateway is no longer asked about the wallet.** It is left only in Settings; removing it there, and the gateway code in `dex-mobile`, is a later step.
+- **Changed for users:** a restored wallet whose date is not known is read from the newest checkpoint (about three months) and says so, with a "Look for older coins" button that takes a date. Before, the date was guessed from the gateway. A date more than two years back is now followed.
+- **Fault found and fixed, in dexd too:** for up to 10 minutes after a payment was in a block it was still listed as waiting as well, and its change was counted as on its way. What could be spent was right.

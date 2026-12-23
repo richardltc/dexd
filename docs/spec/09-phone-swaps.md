@@ -112,8 +112,20 @@ phone's lock **and** the phone is lost before it is next switched on, the refund
 
 - An offer does not say whether its owner lets the taker lock first (`taker_locks_first`, off by default). The phone finds
   out by asking, and is refused. Either the default changes or offers have to say it.
-- In the ordinary app, balances and payments still use the app's own code beside the engine. They must use one wallet
-  view before both can run on mainnet, or they could try to spend the same coins.
+- (Done, 2026-12-23.) The app's balances and payments were its own code beside the engine, so the two could have spent the
+  same coins. Now dexd's wallet is the app's only one, with real coins too: see "One wallet" below.
+
+## One wallet
+
+- `wallet.*` and `app.state` in `crates/dex-mobile/src/swaps.rs` are dexd's own functions. The app's own chain scan, payment
+  signer, outbox and checks of the gateway's coins are gone, and the wallet asks no gateway for anything.
+- **Taken over on the first start** (`crates/dex-mobile/src/outbox.rs`, `crates/dex-node/src/takeover.rs`): signed payments
+  not yet in a block (before any coin can be chosen; if they cannot be read the wallet stays shut), the number of addresses
+  given out, and the date to read each chain from. The coins are then read once more from that date.
+- **The date:** a desktop dexd reads from a checkpoint, up to three months of blocks more than a new wallet needs. A phone
+  gives a date, and until its block is known the wallet is "still being read", never empty. The block is worked out from the
+  usual time between blocks and then checked against the block's own time, so a chain that ran fast cannot hide a coin.
+- Swaps with real coins are still refused (`BEGINS_A_SWAP`).
 
 ## Decided (user, 2026-12-23)
 

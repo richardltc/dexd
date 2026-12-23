@@ -56,12 +56,14 @@ mod pairing;
 pub use pairing::{DeviceInfo, PairOffer, PendingPair};
 mod orders;
 mod swaps;
+mod takeover;
 mod trades;
 mod update;
 mod watcher;
 mod lock_first;
 pub use watcher::{WatchSettings, WatchStatus};
 pub use update::UpdateStatus;
+pub use takeover::Known;
 pub use trades::{TradeDto, TradesView};
 pub use live::{ChangeNotice, ChangeTracker, TOPICS};
 pub use orders::{BookPair, BookPush, BookView, FeeEstimate, LiveOffer, OrderInfo, OrdersHub, Quote, QuoteFill, StartResult};
@@ -332,7 +334,7 @@ impl Node {
             loop {
                 tokio::time::sleep(Duration::from_secs(600)).await;
                 match node.upgrade() {
-                    Some(n) => n.rebroadcast_pending().await,
+                    Some(n) => drop(n.rebroadcast_pending().await),
                     None => break,
                 }
             }
@@ -412,6 +414,7 @@ impl Node {
         slot.challenge = None;
         slot.unlocked_until = timeout_secs.map(|t| unix_now() + t);
         // coins beyond the first addresses are found once the chains are read
+        self.start_floors();
         self.start_gap_extension(None);
         self.start_scan_saver();
         self.renew_after_unlock();
@@ -439,6 +442,13 @@ impl Node {
             });
         }
     }
+}
+
+/// Has a block settled this payment of ours? Seen by its change, or by its coins being spent (by it, or by another in its
+/// place). The saved list is only cleared of these every few minutes, so whatever shows it asks this too.
+fn in_a_block(h: &SyncHandle) -> impl Fn(&dex_chain::Tx) -> bool + '_ {
+    let seen: std::collections::HashSet<_> = h.history().iter().map(|r| r.txid).collect();
+    move |t| seen.contains(&t.txid(h.params)) || t.inputs.iter().any(|i| h.value_of(&i.prev).is_some() && !h.is_unspent(&i.prev))
 }
 
 /// Has the wallet's scan read every verified block, right now?
@@ -548,8 +558,8 @@ impl Node {
 
     /// Opens a wallet the caller has already unlocked from the wallet file (the phone app does that itself, and the
     /// password check is slow on purpose, so it is not done twice). `backed_up`: the caller has had the owner confirm
-    /// the recovery words, which swaps ask for.
-    pub async fn wallet_use(self: &Arc<Self>, wallet: Wallet, backed_up: bool) -> Result<(), DexError> {
+    /// the recovery words, which swaps ask for. `known`: what the caller knew about the wallet before dexd looked after it.
+    pub async fn wallet_use(self: &Arc<Self>, wallet: Wallet, backed_up: bool, known: &Known) -> Result<(), DexError> {
         if backed_up {
             self.store.set_flag(BACKUP_CONFIRMED, true)?;
         }
@@ -557,6 +567,9 @@ impl Node {
         if self.wallet.lock().await.wallet.as_ref().is_some_and(|w| w.recovery_words() == wallet.recovery_words()) {
             return Ok(());
         }
+        self.note_known(known)?;
+        let all_known = self.chains.get().is_some_and(|v| v.iter().all(|h| known.since.contains_key(&h.params.coin)));
+        self.store.set_flag(RESTORED, !all_known)?;
         self.open(Arc::new(wallet), None).await;
         Ok(())
     }
@@ -655,7 +668,7 @@ impl Node {
                 },
                 _ => None,
             };
-            let restored = h.track(&scripts, saved.as_ref().map(|v| v.as_slice()));
+            let restored = h.track_from(&scripts, self.scan_floor_for(coin), saved.as_ref().map(|v| v.as_slice()));
             tracing::info!("{coin}: watching {} addresses", scripts.len());
             match restored {
                 Some(Ok(height)) => tracing::info!("{coin}: wallet scan restored: carrying on after block {}", dex_types::thousands(height.into())),
@@ -761,7 +774,7 @@ impl Node {
             let scripts: Vec<_> = n.wallet_scripts(&wallet, h).into_iter().map(|(s, _, _)| s).collect();
             tracing::info!("{coin}: coins found up to address {}; now watching {} addresses", recv.max(chg), scripts.len());
             // the new addresses may have been paid in blocks already read
-            h.watch(&scripts, 0, true);
+            h.watch(&scripts, n.scan_floor_for(coin), true);
         }
     }
 
@@ -796,6 +809,7 @@ impl Node {
         for h in self.chains.get().map(|v| v.as_slice()).unwrap_or_default() {
             if coin.is_none_or(|c| c == h.params.coin) {
                 let scripts: Vec<_> = self.wallet_scripts(&wallet, h).into_iter().map(|(s, _, _)| s).collect();
+                self.forget_floor(h.params.coin)?;
                 h.watch(&scripts, 0, false);
                 match since {
                     Some(since) => notes.push(self.start_from(h, since)?),
@@ -873,7 +887,7 @@ impl Node {
                 scripts.push(a.script_pubkey());
             }
         }
-        h.watch(&scripts, 0, false);
+        h.watch(&scripts, self.scan_floor_for(coin), false);
         Ok((address, index))
     }
 
@@ -921,11 +935,12 @@ impl Node {
                 let confirmed: u64 = utxos.iter().filter(|u| mature(u)).map(|u| u.value.0).sum();
                 let immature: u64 = utxos.iter().filter(|u| !mature(u)).map(|u| u.value.0).sum();
                 // change coming back from our own pending payments
-                let unconfirmed: u64 = pending.iter().flatten().flat_map(|t| t.outputs.iter()).filter(|o| h.is_own(&o.script_pubkey)).map(|o| o.value.0).sum();
+                let in_a_block = in_a_block(h);
+                let unconfirmed: u64 = pending.iter().flatten().filter(|t| !in_a_block(t)).flat_map(|t| t.outputs.iter()).filter(|o| h.is_own(&o.script_pubkey)).map(|o| o.value.0).sum();
                 let floor = h.scan_floor();
                 let scanning = st.scanned_height.is_none_or(|s| s < st.verified_height);
                 // a restored wallet is complete once it is read from a date it was asked to cover (or from the first block)
-                let history_complete = floor == 0 || !restored || self.scan_want(c).is_some_and(|w| floor <= w);
+                let history_complete = floor == 0 || !restored || self.start_known(c) || self.scan_want(c).is_some_and(|w| floor <= w);
                 let mut warnings = Vec::new();
                 if let Err(e) = &pending {
                     warnings.push(format!("{} The balance may count coins already promised to those payments.", e.message));
@@ -1018,7 +1033,9 @@ impl Node {
 
     /// Forgets pending payments whose coins a block has spent (settled or replaced), and sends the rest again.
     /// Called every few minutes.
-    pub async fn rebroadcast_pending(&self) {
+    /// True if every one of them reached somebody.
+    pub async fn rebroadcast_pending(&self) -> bool {
+        let mut all_sent = true;
         let handles: Vec<SyncHandle> = self.chains.get().cloned().unwrap_or_default();
         for h in handles {
             let coin = h.params.coin;
@@ -1030,7 +1047,7 @@ impl Node {
                 continue;
             }
             let (settled, open): (Vec<_>, Vec<_>) = if caught_up {
-                pending.into_iter().partition(|t| t.inputs.iter().any(|i| h.value_of(&i.prev).is_some() && !h.is_unspent(&i.prev)))
+                pending.into_iter().partition(in_a_block(&h))
             } else {
                 (Vec::new(), pending)
             };
@@ -1043,10 +1060,14 @@ impl Node {
             for tx in &open {
                 match h.broadcast(tx).await {
                     Ok(n) => tracing::info!("{coin}: rebroadcast {} to {n} peer(s)", tx.txid(h.params)),
-                    Err(e) => tracing::warn!("{coin}: cannot rebroadcast {}: {e}", tx.txid(h.params)),
+                    Err(e) => {
+                        all_sent = false;
+                        tracing::warn!("{coin}: cannot rebroadcast {}: {e}", tx.txid(h.params));
+                    }
                 }
             }
         }
+        all_sent
     }
 
     /// Pays `amount` of `coin` to `address`. With `dry_run` only works out the fee and change.
@@ -1181,7 +1202,7 @@ impl Node {
     /// After change address `used` was taken: watches the change address that now ends the gap (no rescan, see `fund_script`).
     fn watch_change_gap(&self, wallet: &Wallet, coin: CoinId, h: &SyncHandle, used: u32) {
         if let Ok(a) = wallet.change_address(coin, self.settings.network, used + GAP).and_then(|a| Address::parse(&a, h.params).map_err(DexError::from)) {
-            h.watch(&[a.script_pubkey()], 0, false);
+            h.watch(&[a.script_pubkey()], self.scan_floor_for(coin), false);
         }
     }
 
@@ -1205,7 +1226,8 @@ impl Node {
         let mut out = Vec::new();
         if before.is_none() {
             // an unreadable list is reported by the balance; the confirmed history is still shown
-            for t in self.pending_txs(coin).unwrap_or_default().iter().rev() {
+            let in_a_block = in_a_block(h);
+            for t in self.pending_txs(coin).unwrap_or_default().iter().rev().filter(|t| !in_a_block(t)) {
                 let sent: u64 = t.inputs.iter().filter_map(|i| h.value_of(&i.prev)).sum();
                 let received: u64 = t.outputs.iter().filter(|o| h.is_own(&o.script_pubkey)).map(|o| o.value.0).sum();
                 out.push(WalletTx { txid: t.txid(h.params).to_string(), status: "pending".into(), height: None, confirmations: 0, direction: dir(received, sent).into(), net: signed(received, sent), received: Amount(received).format(d), sent: Amount(sent).format(d) });

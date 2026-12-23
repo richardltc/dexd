@@ -135,6 +135,30 @@ void main() {
     await tester.tap(find.text('BTC').last);
     await until('the Bitcoin', () => shows('Your balance: 0.09'));
     await picture('received');
+
+    // a payment from the same wallet: worked out, then sent, with its coins held back at once
+    await tester.tap(find.descendant(of: find.byType(NavigationBar), matching: find.text('Wallet')));
+    await live();
+    await picture('wallet');
+    await tester.scrollUntilVisible(find.text('Litecoin'), 200, scrollable: find.byType(Scrollable).first);
+    await live();
+    final send = find.descendant(of: find.ancestor(of: find.text('Litecoin'), matching: find.byType(Card)), matching: find.text('Send'));
+    await tester.ensureVisible(send);
+    await live();
+    await tester.tap(send);
+    await live(1000);
+    final fields = find.descendant(of: find.byType(BottomSheet), matching: find.byType(TextField));
+    await tester.enterText(fields.first, core.receiveAddress(words: core.generateWords(), coin: 'LTC'));
+    await tester.enterText(fields.last, '1.25');
+    await live();
+    await tester.tap(find.text('Preview send LTC'));
+    await until('the fee', () => shows('Network fee: '));
+    await picture('send');
+    await tester.tap(find.text('Confirm & send'));
+    await until('the payment to leave', () => shows('Sent LTC'));
+    await until('the payment in the list', () => shows('Sent 1.25'));
+    await picture('sent');
+    await until('its block', () => find.textContaining('1 conf').evaluate().isNotEmpty && !shows('not confirmed yet'));
     core.chainsStop();
   }, skip: !env.containsKey('DEX_LIVE'), timeout: const Timeout(Duration(minutes: 9)));
 }

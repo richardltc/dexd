@@ -5,9 +5,9 @@ use std::ffi::{CStr, CString, c_char};
 use std::ptr;
 
 use crate::api::{
-    BuildPaymentRequest, address_script_hex, build_signed_payment, check_tips_json, core_version,
+    address_script_hex, check_tips_json, core_version,
     derive_change_address, derive_receive_address, encode_qr_rows, generate_wallet_words, supported_coins,
-    validate_address, wallet_exists, wallet_save_new, wallet_scripts, wallet_unlock_words,
+    validate_address, wallet_exists, wallet_save_new, wallet_unlock_words,
 };
 
 fn into_c_string(s: String) -> *mut c_char {
@@ -163,37 +163,6 @@ pub unsafe extern "C" fn dex_address_script_hex(
     }
 }
 
-/// Builds and signs a payment from a JSON-encoded `BuildPaymentRequest`.
-/// Returns `{"ok": true, ...SignedPaymentResult}` or `{"ok": false, "error": "..."}`.
-/// Caller must free with `dex_string_free`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn dex_build_signed_payment_json(req_json: *const c_char) -> *mut c_char {
-    let Some(raw) = (unsafe { from_c_str(req_json) }) else {
-        return into_c_string(r#"{"ok":false,"error":"Null payment request."}"#.into());
-    };
-    let req: BuildPaymentRequest = match serde_json::from_str(&raw) {
-        Ok(r) => r,
-        Err(e) => {
-            return into_c_string(serde_json::json!({ "ok": false, "error": e.to_string() }).to_string());
-        }
-    };
-    match build_signed_payment(req) {
-        Ok(res) => into_c_string(
-            serde_json::json!({
-                "ok": true,
-                "txid": res.txid,
-                "tx_raw": res.tx_raw,
-                "fee_units": res.fee_units,
-                "amount_units": res.amount_units,
-                "change_units": res.change_units,
-                "vsize": res.vsize,
-            })
-            .to_string(),
-        ),
-        Err(err) => into_c_string(serde_json::json!({ "ok": false, "error": err }).to_string()),
-    }
-}
-
 /// Encodes `text` as a JSON array of `'1'`/`'0'` QR rows (or null on failure).
 /// Caller must free with `dex_string_free`.
 #[unsafe(no_mangle)]
@@ -210,78 +179,27 @@ pub unsafe extern "C" fn dex_qr_rows_json(text: *const c_char) -> *mut c_char {
     }
 }
 
-/// Tells the header check where to keep headers. Returns `1` on success.
+/// Says where the app keeps everything. Returns `1` on success.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dex_chains_init(dir: *const c_char, network: *const c_char) -> i32 {
     let (Some(d), Some(n)) = (unsafe { from_c_str(dir) }, unsafe { from_c_str(network) }) else { return 0 };
     i32::from(crate::chains::init(&d, &n).is_ok())
 }
 
-/// Stops following the chains until the next check.
+/// For an app in the background: stops everything until the next question (see `chains::stop`).
 #[unsafe(no_mangle)]
 pub extern "C" fn dex_chains_stop() {
     crate::chains::stop();
 }
 
-/// Checks a gateway's coins (JSON `CheckRequest`) against the phone's own headers. Returns a JSON
-/// `CheckResult`, or null on failure. Caller must free with `dex_string_free`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn dex_check_coins_json(req_json: *const c_char) -> *mut c_char {
-    let Some(raw) = (unsafe { from_c_str(req_json) }) else { return ptr::null_mut() };
-    let result = serde_json::from_str(&raw).ok().and_then(|req| crate::chains::check(&req).ok());
-    match result.and_then(|r| serde_json::to_string(&r).ok()) {
-        Some(json) => into_c_string(json),
-        None => ptr::null_mut(),
-    }
-}
-
-/// Reads the chain for the wallet's own coins (JSON `ScanRequest`). Returns a JSON `ScanResult` with what is known so
-/// far, or null on failure. Caller must free with `dex_string_free`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn dex_own_coins_json(req_json: *const c_char) -> *mut c_char {
-    let Some(raw) = (unsafe { from_c_str(req_json) }) else { return ptr::null_mut() };
-    let result = serde_json::from_str(&raw).ok().and_then(|req| crate::chains::own_coins(&req).ok());
-    match result.and_then(|r| serde_json::to_string(&r).ok()) {
-        Some(json) => into_c_string(json),
-        None => ptr::null_mut(),
-    }
-}
-
-/// Saves and sends a signed payment (JSON `{coin, tx_raw}`). Returns `{"txid", "peers"}` or `{"error"}`, or null. Waits
-/// for the network. Caller must free with `dex_string_free`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn dex_send_json(req_json: *const c_char) -> *mut c_char {
-    let Some(raw) = (unsafe { from_c_str(req_json) }) else { return ptr::null_mut() };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else { return ptr::null_mut() };
-    let (Some(coin), Some(tx_raw)) = (v["coin"].as_str(), v["tx_raw"].as_str()) else { return ptr::null_mut() };
-    let reply = match crate::chains::send(coin, tx_raw) {
-        Ok(r) => serde_json::to_string(&r).ok(),
-        Err(e) => Some(serde_json::json!({ "error": e }).to_string()),
-    };
-    reply.map_or(ptr::null_mut(), into_c_string)
-}
-
-/// The payments still waiting to be confirmed (JSON `StateRequest`). Returns a JSON `State`, or null on failure. Caller
-/// must free with `dex_string_free`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn dex_sent_json(req_json: *const c_char) -> *mut c_char {
-    let Some(raw) = (unsafe { from_c_str(req_json) }) else { return ptr::null_mut() };
-    let result = serde_json::from_str(&raw).ok().and_then(|req| crate::chains::sent(&req).ok());
-    match result.and_then(|r| serde_json::to_string(&r).ok()) {
-        Some(json) => into_c_string(json),
-        None => ptr::null_mut(),
-    }
-}
-
-/// Listens, or stops listening, for unconfirmed payments (JSON `{coin, scripts, on}`). Returns a JSON `ListenResult`,
+/// Listens, or stops listening, for unconfirmed payments (JSON `{coin, on}`). Returns a JSON `ListenResult`,
 /// or null on failure. Caller must free with `dex_string_free`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dex_listen_json(req_json: *const c_char) -> *mut c_char {
     let Some(raw) = (unsafe { from_c_str(req_json) }) else { return ptr::null_mut() };
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else { return ptr::null_mut() };
     let Some(coin) = v["coin"].as_str() else { return ptr::null_mut() };
-    let scripts: Vec<String> = v["scripts"].as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect()).unwrap_or_default();
-    let result = crate::chains::listen(coin, &scripts, v["on"].as_bool().unwrap_or(false));
+    let result = crate::chains::listen(coin, v["on"].as_bool().unwrap_or(false));
     match result.ok().and_then(|r| serde_json::to_string(&r).ok()) {
         Some(json) => into_c_string(json),
         None => ptr::null_mut(),
@@ -330,20 +248,6 @@ pub extern "C" fn Java_io_dexd_dex_1mobile_SwapService_resume(_env: *mut std::ff
     let var = |k: &str| std::env::var(k).unwrap_or_default();
     if let Err(e) = crate::chains::resume(&var("DEXD_DIR"), &var("DEXD_NETWORK"), &var("DEXD_TEST_NET")) {
         tracing::warn!("cannot take the swaps up again: {e}");
-    }
-}
-
-/// `{"receive": [script hex], "change": [script hex]}` for a JSON `{words, coin, network,
-/// receive, change}`, or null. Caller must free with `dex_string_free`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn dex_wallet_scripts_json(req_json: *const c_char) -> *mut c_char {
-    let Some(raw) = (unsafe { from_c_str(req_json) }) else { return ptr::null_mut() };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else { return ptr::null_mut() };
-    let text = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or_default();
-    let count = |k: &str| v.get(k).and_then(|x| x.as_u64()).and_then(|x| u32::try_from(x).ok()).unwrap_or(0);
-    match wallet_scripts(text("words"), text("coin"), text("network"), count("receive"), count("change")) {
-        Ok((receive, change)) => into_c_string(serde_json::json!({ "receive": receive, "change": change }).to_string()),
-        Err(_) => ptr::null_mut(),
     }
 }
 

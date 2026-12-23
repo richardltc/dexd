@@ -36,7 +36,7 @@ crates/dex-rpc     jsonrpsee server, bearer-token auth middleware, maps methods 
 bins/dexd          the daemon: data folder (~/.dexd), dexd.toml, rpc.cookie, logging, shutdown
 bins/dex-cli       command-line client (name=value params, hidden prompts for passwords and words)
 bins/dex-gateway   public non-custodial gateway for mobile clients (M8: script indexer, watchtower, relay)
-crates/dex-mobile  Rust core for the Flutter mobile app (M8: on-device Merkle & tip quorum verification)
+crates/dex-mobile  Rust core for the Flutter mobile app: runs a whole dexd (`peers`), the app's only wallet (`swaps` is what the app can ask)
 mobile/            Flutter Android-first mobile app (M8.3)
 ```
 

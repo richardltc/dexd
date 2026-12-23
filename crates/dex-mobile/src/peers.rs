@@ -1,9 +1,8 @@
-//! The phone as a dexd peer. dexd's own node, peer network and order book (`dex-node`, `dex-net`), showing the
-//! offers other dexd users make, with no gateway in between.
+//! The phone as a dexd: dexd's own node, wallet, light clients, peer network and order book (`dex-node`, `dex-net`), with
+//! no gateway in between. It is the app's only wallet: balances, payments and swaps all choose from the same coins.
 //!
-//! On mainnet it follows no chain and opens no wallet, so no coins can move. On the test networks it is a whole dexd: it
-//! also follows the chains and runs swaps, in which the phone always locks first (docs/spec/09-phone-swaps.md, and
-//! `swaps` for what the app can ask of it).
+//! Swaps, in which the phone always locks first (docs/spec/09-phone-swaps.md), are for the test networks only so far. See
+//! `swaps` for what the app can ask.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -112,17 +111,45 @@ static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
 /// The app is in the background, and the node is kept only for a swap that has not finished.
 static BACKGROUND: AtomicBool = AtomicBool::new(false);
 
+const ALL: [CoinId; 4] = [CoinId::Btc, CoinId::Ltc, CoinId::Rdd, CoinId::Divi];
+
+/// Payments not yet in a block are sent again: soon while one has reached nobody (and after every start, as an app is
+/// seldom open for long), then every ten minutes, as dexd does.
+static SEND_SOON: AtomicBool = AtomicBool::new(true);
+
+pub(crate) fn send_soon() {
+    SEND_SOON.store(true, Ordering::SeqCst);
+}
+
+async fn send_again(node: std::sync::Weak<Node>) {
+    send_soon();
+    let mut last = std::time::Instant::now();
+    loop {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let Some(n) = node.upgrade() else { return };
+        if SEND_SOON.load(Ordering::SeqCst) || last.elapsed() >= Duration::from_secs(600) {
+            SEND_SOON.store(false, Ordering::SeqCst);
+            last = std::time::Instant::now();
+            if !n.rebroadcast_pending().await {
+                send_soon();
+            }
+        }
+    }
+}
+
 fn start(dir: &Path, network: Network) -> Result<Running, String> {
     let test = TEST_NET.lock().unwrap_or_else(|e| e.into_inner());
     let test = test.as_ref().filter(|_| network != Network::Mainnet);
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().map_err(|e| e.to_string())?;
     let swaps = swaps_allowed(network);
-    // what a swap needs to go on after the app was killed is kept in a folder and database of its own
-    let (data_dir, db) = if swaps { (dir.join(format!("dexd-{}", network.name())), "dexd.redb".to_string()) } else { (PathBuf::from(dir), format!("peers-{}.redb", network.name())) };
-    if swaps {
-        dex_wallet::fsutil::create_private_dir(&data_dir).map_err(|e| e.to_string())?;
+    // payments and swaps have to go on after the app was killed: kept in a folder and database of their own
+    let data_dir = dir.join(format!("dexd-{}", network.name()));
+    dex_wallet::fsutil::create_private_dir(&data_dir).map_err(|e| e.to_string())?;
+    let store = Arc::new(Store::open(&data_dir.join("dexd.redb")).map_err(|e| e.message)?);
+    let headers: Vec<PathBuf> = ALL.iter().map(|c| format!("headers-{}-{}.bin", c.ticker(), network.name()).into()).collect();
+    for f in headers.iter().filter(|f| !data_dir.join(f).exists()) {
+        let _ = std::fs::rename(dir.join(f), data_dir.join(f)); // from before the app's wallet was dexd's
     }
-    let store = Arc::new(Store::open(&data_dir.join(db)).map_err(|e| e.message)?);
     let keystore = Keystore::new(dir.join("wallet.dexw"), KdfParams::default());
     let node = Node::new(NodeSettings { data_dir, rpc_listen: String::new(), network }, keystore, store);
     let bootstrap: Vec<String> = match test {
@@ -138,27 +165,34 @@ fn start(dir: &Path, network: Network) -> Result<Running, String> {
     net.max_connections = MAX_CONNECTIONS;
     // a phone carries no one else's traffic
     net.relay_server = false;
+    // before anything can choose coins to spend
+    for coin in ALL {
+        let Some(p) = dex_chain::params(coin, network) else { continue };
+        let old = crate::outbox::load(dir, p)?;
+        if !old.is_empty() {
+            runtime.block_on(node.adopt_payments(coin, old)).map_err(|e| e.message)?;
+        }
+        crate::outbox::done(dir, p);
+        let _ = std::fs::remove_file(dir.join(format!("scan-{}-{}.bin", coin.ticker(), network.name())));
+    }
     {
         let _inside = runtime.enter();
-        if swaps {
-            let none = HashMap::new();
-            let connect = test.map_or(&none, |t| &t.coins);
-            let coins: Vec<CoinId> = if connect.is_empty() { vec![CoinId::Btc, CoinId::Ltc, CoinId::Rdd, CoinId::Divi] } else { connect.keys().copied().collect() };
-            node.start_chains_with(&coins, connect, |c| {
-                c.target_peers = c.target_peers.min(crate::chains::PEERS);
-                c.mempool = false;
-            });
-        }
+        let none = HashMap::new();
+        let connect = test.map_or(&none, |t| &t.coins);
+        let coins: Vec<CoinId> = if connect.is_empty() { ALL.to_vec() } else { connect.keys().copied().collect() };
+        node.start_chains_with(&coins, connect, |c| {
+            c.target_peers = c.target_peers.min(crate::chains::PEERS);
+            c.mempool = false;
+        });
         node.start_p2p(net).map_err(|e| e.message)?;
     }
+    runtime.spawn(send_again(Arc::downgrade(&node)));
     let follow = node.clone();
     if swaps {
         // a phone can be lost for good: its coins never leave before two other dexds hold its signed refund
         node.configure_watch(dex_node::WatchSettings { require: true, ..Default::default() });
         // unfinished swaps go on from what was saved, before the app is told anything
         runtime.block_on(node.start_swaps());
-        let _inside = runtime.enter();
-        node.start_rebroadcast();
     }
     runtime.spawn(async move {
         follow.start_orders().await;
