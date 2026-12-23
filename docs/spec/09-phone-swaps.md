@@ -1,4 +1,4 @@
-# Swaps on the phone (approved 2026-12-23; stages 1 and 2 built, test coins only)
+# Swaps on the phone (approved 2026-12-23; stages 1 to 3 built, test coins only)
 
 **Build order (user, 2026-12-23):** first, in the desktop dexd, watchers and a longer gap between the refund times
 ([10-swap-watchers.md](10-swap-watchers.md)); then the reversed order for phones described here.
@@ -48,14 +48,19 @@ No swap of this kind can rule out every loss. It depends on each claim reaching 
   taker has today. If it stays off that long, its two watchers claim for it; coins are lost only if they all fail.
 - **A chain that is rewritten** deeper than the confirmations waited for breaks any swap.
 
-## A watcher, as a backstop (no longer required)
+## The refund is kept off the phone (built)
 
-A dexd that stays on may be given the phone's signed transactions, fixed to the phone's own addresses, with no key:
-its refund (so the coins come back even if the phone is destroyed) and its claim, at several fee levels, once the phone
-has sent it. It never claims on its own, because that would reveal the secret. It must keep sending until confirmed.
+The phone's recovery words alone do not describe a swap's contract, so a phone that is destroyed while its coins are
+locked would lose them. Therefore **its coins never leave before two other dexds hold its signed refund**
+([10-swap-watchers.md](10-swap-watchers.md), "Whoever locks first"). If two cannot be found, the swap is refused with
+nothing begun. Once the other side has locked, they are given the phone's claim as well, at several fees. They cannot
+start that claim, because they do not know the secret; they only finish one the phone has already sent.
 
-The phone's recovery words alone do not describe a swap's contract, so **the refund must be kept somewhere off the
-phone before locking** (a watcher, or a file the user saves). Otherwise a lost phone means lost coins.
+The coins come back to an address of the phone's own wallet, so a new phone with the same recovery words has them.
+(Saving the refund to a file, the other way decided on, is not built.)
+
+What this does not cover: on RDD and DIVI someone can change a transaction's id before it is mined. If that happens to the
+phone's lock **and** the phone is lost before it is next switched on, the refund held by the watchers no longer fits.
 
 ## The price
 
@@ -78,7 +83,10 @@ phone before locking** (a watcher, or a file the user saves). Otherwise a lost p
    and off for three days, after which both had their own coins back.
    Still separate from this: the app's own balance and sending code (`chains.rs`, `own.rs`), which should later use the
    engine too, so that the two can never spend the same coin or follow the chains twice.
-3. **The off-phone refund and the watcher.** Tests: phone destroyed; watcher restarted; fee spike; reorg.
+3. **The off-phone refund. Done 2026-12-23, test networks only.** Simulated: the phone destroyed at 60 moments of a swap,
+   from just after sending its lock: always both paid or both refunded; a stuck claim is raised by the watcher; a watcher
+   never starts the claim and never takes both coins. On real regtest nodes: phone and its files deleted with both sides
+   locked; the watchers sent the refund, and a new phone with only the recovery words had the coins back.
 4. **Screens, a notification and Android's foreground service**, tried on a real phone with the screen off.
 5. **Small real swaps**, LTC with RDD or DIVI. Only then switched on by default.
 

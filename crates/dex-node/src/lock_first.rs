@@ -119,6 +119,8 @@ impl Node {
         if !allowed_on(self.settings.network) {
             return Err(not_possible("locking first is not switched on for mainnet yet: it has only been tested with test coins"));
         }
+        // those who are to keep our refund, in case this device is lost
+        self.check_watchers(coin_a, coin_b, Some(owner)).await?;
         let ask = Ask { swap_id: new_swap_id()?, order_id, coin_a, coin_b, amount_a: a.0, amount_b: b.0 };
         let id = ask.swap_id;
         let request = ask.encode();

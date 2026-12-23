@@ -2,8 +2,8 @@
 //!
 //! - **For others** (off unless `[watch] serve = true`): this dexd takes signed claims and refunds from other dexds, and
 //!   sends them when their owner does not. It needs no wallet and learns no key.
-//! - **For our own swaps**: before the taker's coins leave, its claim and refund are left with two other dexds. The one we
-//!   are swapping with is never asked.
+//! - **For our own swaps**: before our coins leave, if we lock second or took the offer locking first, the claim and refund
+//!   are left with two other dexds. The one we are swapping with is never asked.
 
 use crate::{Node, unix_now};
 use async_trait::async_trait;
@@ -42,6 +42,9 @@ const RETRY: Duration = Duration::from_secs(120);
 const ROUND: Duration = Duration::from_secs(10);
 /// Jobs from one peer, and jobs still being checked.
 const PER_PEER: usize = 20;
+/// Jobs of owners who lock first are taken before their coins can be seen. So nobody can fill a watcher with swaps that do
+/// not exist, those take only so many places: for one peer, and half of all places in total.
+const UNSEEN_PER_PEER: usize = 5;
 const MAX_CHECKING: usize = 32;
 const CHECKING_FOR: Duration = Duration::from_secs(600);
 /// How far back a job may ask us to read, in seconds of blocks. The swap has only just begun when it is left with us.
@@ -56,7 +59,7 @@ pub struct WatchSettings {
     pub max_swaps: usize,
     /// Watchers to ask first (your own other dexd, for example).
     pub peers: Vec<Multiaddr>,
-    /// Refuse to lock coins second unless `WANTED` watchers have the swap.
+    /// Refuse to lock coins (second, or first as the taker of an offer) unless `WANTED` watchers have the swap.
     pub require: bool,
 }
 
@@ -70,6 +73,8 @@ struct Job {
     watched: Arc<tokio::sync::Mutex<Watched>>,
     coins: (CoinId, CoinId),
     from: PeerId,
+    /// The coins it is about have not been seen yet.
+    unseen: bool,
 }
 
 /// The search for watchers for one of our own swaps.
@@ -166,7 +171,8 @@ impl Node {
                     match Watched::decode(&bytes) {
                         Ok(w) => {
                             let coins = (w.job.coin_a, w.job.coin_b);
-                            lock(&self.watch.jobs).insert(key, Job { watched: Arc::new(tokio::sync::Mutex::new(w)), coins, from: PeerId::random() });
+                            let unseen = !w.is_seen();
+                            lock(&self.watch.jobs).insert(key, Job { watched: Arc::new(tokio::sync::Mutex::new(w)), coins, from: PeerId::random(), unseen });
                         }
                         Err(e) => tracing::error!("a swap watched for someone could not be read: {e}"),
                     }
@@ -242,7 +248,13 @@ impl Node {
         let store = &self.store;
         let end = w.tick(&a, &b, self.swap_clock(), &|w| store.save_watch_job(&key, &w.encode())).await;
         match end {
-            Ok(None) => {}
+            Ok(None) => {
+                if w.is_seen()
+                    && let Some(j) = lock(&self.watch.jobs).get_mut(&key)
+                {
+                    j.unseen = false;
+                }
+            }
             Ok(Some(end)) => {
                 match end {
                     Ended::Claimed | Ended::Refunded | Ended::NeverLocked => tracing::info!("watched swap {} is over: {end:?}", short(&key)),
@@ -309,7 +321,14 @@ impl Node {
         }
         let coins = (job.coin_a, job.coin_b);
         let (a, b) = self.backends(coins).map_err(|_| "a coin is not enabled here".to_string())?;
-        let full = |jobs: &HashMap<Key, Job>| jobs.len() >= self.watch_settings().max_swaps || jobs.values().filter(|j| j.from == from).count() >= PER_PEER;
+        let first = job.first;
+        let full = |jobs: &HashMap<Key, Job>| {
+            let most = self.watch_settings().max_swaps;
+            let unseen = |j: &&Job| j.unseen;
+            jobs.len() >= most
+                || jobs.values().filter(|j| j.from == from).count() >= PER_PEER
+                || first && (jobs.values().filter(unseen).count() >= most.div_ceil(2) || jobs.values().filter(unseen).filter(|j| j.from == from).count() >= UNSEEN_PER_PEER)
+        };
         if full(&lock(&self.watch.jobs)) {
             return Err("already watching as many swaps as it can".into());
         }
@@ -320,6 +339,24 @@ impl Node {
             if job.from[i].saturating_add(READ_BACK / p.target_block_secs.max(1)) < tip {
                 return Err("the swap began too long ago".into());
             }
+        }
+        // saved and listed under one lock, so two requests for one job cannot get in each other's way
+        let take_on = |job: WatchJob| -> Result<(), String> {
+            let w = Watched::new(job, now);
+            let mut jobs = lock(&self.watch.jobs);
+            if !jobs.contains_key(&key) {
+                if full(&jobs) {
+                    return Err("already watching as many swaps as it can".into());
+                }
+                self.store.save_watch_job(&key, &w.encode()).map_err(failed)?;
+                jobs.insert(key, Job { watched: Arc::new(tokio::sync::Mutex::new(w)), coins, from, unseen: first });
+            }
+            tracing::info!("now watching a {}-{} swap for {from} ({})", coins.0, coins.1, short(&key));
+            Ok(())
+        };
+        if first {
+            // its owner sends its coins only after this answer, so there is nothing to look for yet
+            return take_on(job).map(|()| true);
         }
         let w = {
             let mut c = lock(&self.watch.checking);
@@ -337,20 +374,8 @@ impl Node {
             }
             Seen::Locked => {
                 // the newest copy, not the one first seen
-                let w = Watched::new(job, now);
-                {
-                    // saved and listed under one lock, so two requests for one job cannot get in each other's way
-                    let mut jobs = lock(&self.watch.jobs);
-                    if !jobs.contains_key(&key) {
-                        if full(&jobs) {
-                            return Err("already watching as many swaps as it can".into());
-                        }
-                        self.store.save_watch_job(&key, &w.encode()).map_err(failed)?;
-                        jobs.insert(key, Job { watched: Arc::new(tokio::sync::Mutex::new(w)), coins, from });
-                    }
-                }
+                take_on(job)?;
                 lock(&self.watch.checking).remove(&key);
-                tracing::info!("now watching a {}-{} swap for {from} ({})", coins.0, coins.1, short(&key));
                 Ok(true)
             }
         }

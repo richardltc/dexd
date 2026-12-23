@@ -98,6 +98,11 @@ struct World {
 
 impl World {
     async fn new(name: &str) -> World {
+        World::with(name, false).await
+    }
+
+    /// `first`: it is the one who locks first that wants watchers, as a phone does.
+    async fn with(name: &str, first: bool) -> World {
         let dir = std::env::temp_dir().join(format!("dex-swap-watch-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -118,9 +123,9 @@ impl World {
                 guard,
             })
         };
-        let taker = Swap::propose(env(2, &to_maker, Some(guard.clone())), new_swap_id().unwrap(), [5; 32], CoinId::Ltc, CoinId::Rdd, A, B).await.unwrap();
+        let taker = Swap::propose(env(2, &to_maker, if first { None } else { Some(guard.clone()) }), new_swap_id().unwrap(), [5; 32], CoinId::Ltc, CoinId::Rdd, A, B).await.unwrap();
         let Some(SwapMessage::Propose(p)) = to_maker.0.lock().unwrap().pop() else { panic!("no proposal") };
-        let maker = Swap::accept(env(1, &to_taker, None), p, a.params().min_confirmations, b.params().min_confirmations).await.unwrap();
+        let maker = Swap::accept_as(env(1, &to_taker, if first { Some(guard.clone()) } else { None }), p, a.params().min_confirmations, b.params().min_confirmations, first).await.unwrap();
         World { a, b, clock, guard, maker, taker, to_maker, to_taker, _dir: dir }
     }
 
@@ -408,4 +413,249 @@ async fn jobs_that_were_tampered_with_or_do_not_exist_are_refused() {
     assert!(seen.merge(&good) && seen.job.refunds.contains(&newest));
     assert!(!seen.merge(&old) && seen.job.refunds.len() == 4);
     assert_eq!(old.key(), good.key());
+    // a copy cut down by someone else does not keep the rest out
+    let mut cut = good.clone();
+    cut.claims.truncate(1);
+    cut.refunds.clear();
+    let mut seen = Watched::new(cut.clone(), now);
+    assert!(seen.merge(&good) && seen.job.claims.len() == 4 && seen.job.refunds.len() == 4);
+    cut.value_b += 1;
+    assert_ne!(cut.key(), good.key());
+}
+
+// ---- whoever locks first: a phone that is destroyed
+
+const PHONE: u8 = 1;
+const OWNER: u8 = 2;
+
+impl World {
+    /// Runs until the phone's funding is signed and waits for watchers.
+    async fn until_phone_held(&mut self) -> WatchJob {
+        for _ in 0..20 {
+            self.step(true, true).await;
+            if let Some(j) = self.guard.job.lock().unwrap().clone() {
+                return WatchJob::decode(&j).unwrap();
+            }
+        }
+        panic!("the phone never got as far as signing: {:?}", self.maker.rec.state.phase);
+    }
+
+    fn times(&self) -> (u32, u32) {
+        let t = self.maker.rec.state.terms.as_ref().unwrap();
+        (t.t1, t.t2)
+    }
+
+    /// Hands the newest job to the watcher, as the search does whenever it changes.
+    fn hand_over(&self, w: &mut Watched) {
+        let job = WatchJob::decode(self.guard.job.lock().unwrap().as_ref().unwrap()).unwrap();
+        job.check(Network::Regtest, self.now()).unwrap();
+        assert_eq!(job.key(), w.job.key());
+        w.merge(&job);
+    }
+}
+
+#[tokio::test]
+async fn the_phones_coins_do_not_leave_before_two_dexds_hold_its_refund() {
+    let mut w = World::with("p-hold", true).await;
+    let job = w.until_phone_held().await;
+    job.check(Network::Regtest, w.now()).unwrap();
+    assert!(job.first && job.claims.is_empty() && job.refunds.len() == 4);
+    for _ in 0..5 {
+        w.pass(60);
+        w.step(true, true).await;
+    }
+    assert_eq!((w.a.sends(), w.a.mempool().len()), (0, 0), "signed, but not sent");
+    // nobody takes it on: it is called off and nothing was locked
+    for _ in 0..100 {
+        w.pass(600);
+        w.step(true, true).await;
+    }
+    assert_eq!(w.maker.rec.state.phase, Phase::Aborted);
+    assert_eq!((w.a.sends(), w.b.sends()), (0, 0));
+    // the watcher lets it go after a day
+    let mut seen = Watched::new(job, w.now());
+    assert_eq!(w.watch(&mut seen).await, None);
+    w.pass(25 * 3600);
+    assert_eq!(w.watch(&mut seen).await, Some(Ended::NeverLocked));
+}
+
+#[tokio::test]
+async fn an_ordinary_first_locker_waits_for_nobody() {
+    // its guard is never asked: the order of steps on a desktop is unchanged
+    let mut w = World::new("p-plain").await;
+    w.step(true, true).await;
+    w.step(true, true).await;
+    w.step(true, true).await;
+    assert_eq!(w.a.sends(), 1);
+    assert!(w.maker.rec.watch_job.is_none());
+}
+
+/// The phone is destroyed right after its `alive`-th round with its coins sent. Whatever it had done by then, watchers
+/// and the offer's owner between them bring it to an end in which nobody has lost.
+#[tokio::test]
+async fn a_destroyed_phone_loses_nothing_whenever_it_happens() {
+    let (mut refunded, mut claimed) = (0, 0);
+    for alive in 0..60 {
+        let mut w = World::with(&format!("p-dead-{alive}"), true).await;
+        let mut seen = Watched::new(w.until_phone_held().await, w.now());
+        w.guard.ready.store(true, Ordering::SeqCst);
+        w.step(true, false).await;
+        assert_eq!(w.a.mempool().len(), 1, "the phone's coins are on their way");
+        for _ in 0..alive {
+            w.pass(150);
+            w.step(true, true).await;
+            w.hand_over(&mut seen);
+        }
+        let t1 = w.times().0;
+        let mut end = None;
+        while end.is_none() {
+            assert!(w.now() < t1 + 5 * 24 * 3600, "it never ended (alive for {alive})");
+            w.pass(1200);
+            w.step(false, true).await;
+            end = w.watch(&mut seen).await;
+        }
+        for _ in 0..100 {
+            w.pass(1200);
+            w.step(false, true).await;
+        }
+        let phone = (w.holds(&w.a, PHONE).await, w.holds(&w.b, PHONE).await);
+        let owner = (w.holds(&w.a, OWNER).await, w.holds(&w.b, OWNER).await);
+        let (most_a, most_b) = (A * 9 / 10, B * 9 / 10);
+        match end.unwrap() {
+            Ended::Refunded => {
+                refunded += 1;
+                assert!(phone.0 >= most_a && phone.1 == 0, "alive {alive}: {phone:?}");
+                // the owner locked and has its own back, or never locked
+                assert!(owner.0 == 0 && (owner.1 >= most_b || w.b.sends() == 0), "alive {alive}: {owner:?}");
+            }
+            Ended::Claimed => {
+                claimed += 1;
+                assert!(phone.0 == 0 && phone.1 >= most_b, "alive {alive}: {phone:?}");
+                assert!(owner.0 >= most_a && owner.1 == 0, "alive {alive}: {owner:?}");
+            }
+            other => panic!("alive {alive}: {other:?}"),
+        }
+        assert!(w.taker.rec.state.phase.is_final() && w.taker.rec.state.phase != Phase::Failed);
+    }
+    println!("{refunded} refunded, {claimed} swapped");
+    assert!(refunded > 0 && claimed > 0, "both ways out were tried");
+}
+
+#[tokio::test]
+async fn a_phones_claim_that_got_stuck_is_raised_by_its_watcher() {
+    let mut w = World::with("p-stuck", true).await;
+    let mut seen = Watched::new(w.until_phone_held().await, w.now());
+    w.guard.ready.store(true, Ordering::SeqCst);
+    // until its claim is in the memory pool, and then it is gone
+    for _ in 0..200 {
+        w.step(true, true).await;
+        w.hand_over(&mut seen);
+        if w.b.mempool().iter().any(|_| matches!(w.maker.rec.state.phase, Phase::ClaimingB { .. })) {
+            break;
+        }
+        w.pass(150);
+    }
+    let claim = w.b.mempool()[0];
+    assert_eq!(seen.job.claims.len(), 4, "the watcher had the claims before the secret was out");
+    assert_eq!(w.watch(&mut seen).await, None);
+    assert_eq!(w.b.mempool(), vec![claim], "the phone's own goes first");
+    // time goes by without a block on chain B
+    let mut last = claim;
+    let mut raised = 0;
+    for _ in 0..40 {
+        w.clock.fetch_add(300, Ordering::SeqCst);
+        assert_eq!(w.watch(&mut seen).await, None);
+        let now = *w.b.mempool().last().unwrap();
+        raised += (now != last) as u32;
+        last = now;
+    }
+    assert!(raised >= 2, "{raised}");
+    let mut end = None;
+    for _ in 0..200 {
+        w.pass(150);
+        w.step(false, true).await;
+        end = w.watch(&mut seen).await;
+        if end.is_some() {
+            break;
+        }
+    }
+    assert_eq!(end, Some(Ended::Claimed));
+    assert!(w.holds(&w.b, PHONE).await >= B * 9 / 10);
+}
+
+#[tokio::test]
+async fn a_watcher_never_starts_the_claim_and_never_takes_both_coins() {
+    // it has claims and refunds, but the phone never showed the secret
+    let mut w = World::with("p-both", true).await;
+    let mut seen = Watched::new(w.until_phone_held().await, w.now());
+    w.guard.ready.store(true, Ordering::SeqCst);
+    for _ in 0..200 {
+        w.step(true, true).await;
+        w.hand_over(&mut seen);
+        if !seen.job.claims.is_empty() {
+            break;
+        }
+        w.pass(150);
+    }
+    assert!(!seen.job.claims.is_empty());
+    let before = w.b.sends();
+    let (t1, t2) = w.times();
+    while w.now() < t2 - 3600 {
+        w.pass(1800);
+        assert_eq!(w.watch(&mut seen).await, None);
+    }
+    assert_eq!((w.b.sends(), w.a.sends()), (before, 1));
+    // chain A's refund time passes while blocks are still to be read: seeing no claim proves nothing
+    w.b.set_behind(true);
+    while w.now() < t1 + 7200 {
+        w.pass(3600);
+        assert_eq!(w.watch(&mut seen).await, None);
+    }
+    assert_eq!(w.a.sends(), 1, "no refund yet");
+    w.b.set_behind(false);
+    for _ in 0..3 {
+        w.pass(1200);
+        w.watch(&mut seen).await;
+    }
+    assert!(w.a.sends() > 1);
+}
+
+#[tokio::test]
+async fn a_phones_job_that_was_tampered_with_is_refused() {
+    let mut w = World::with("p-bad", true).await;
+    let early = w.until_phone_held().await;
+    let now = w.now();
+    let bad = |f: &dyn Fn(&mut WatchJob)| {
+        let mut j = early.clone();
+        f(&mut j);
+        j.check(Network::Regtest, now)
+    };
+    let p = w.a.params();
+    assert!(bad(&|j| {
+        let mut t = Tx::deserialize(&j.refunds[0].tx, p).unwrap();
+        t.outputs[0].script_pubkey = home(9);
+        j.refunds[0].tx = t.serialize(p);
+    }).is_err());
+    assert!(bad(&|j| j.refunds.clear()).is_err());
+    assert!(bad(&|j| j.first = false).is_err());
+    assert!(bad(&|j| { j.first = false; j.version = 1 }).is_err());
+    assert!(bad(&|j| j.version = 1).is_err());
+    // a false amount may pass (LTC's old kind of signature does not cover it), but then it is another job
+    let mut j = early.clone();
+    j.value_a += 1;
+    assert_ne!(j.key(), early.key());
+    assert!(bad(&|j| j.redeem_a = j.redeem_b.clone()).is_err());
+    assert!(bad(&|j| j.claims = j.refunds.clone()).is_err());
+    // the claims are added when they come, and an old copy sent again takes nothing away
+    let mut seen = Watched::new(early.clone(), now);
+    w.guard.ready.store(true, Ordering::SeqCst);
+    for _ in 0..200 {
+        w.step(true, true).await;
+        w.hand_over(&mut seen);
+        if !seen.job.claims.is_empty() {
+            break;
+        }
+        w.pass(150);
+    }
+    assert!(!seen.merge(&early) && seen.job.claims.len() == 4 && seen.job.refunds.len() == 4);
 }

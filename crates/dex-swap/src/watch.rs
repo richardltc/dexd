@@ -7,6 +7,10 @@
 //!
 //! The watcher reads the secret from the chain like anyone can, finishes the claim and sends it until it is confirmed deep
 //! enough; or, if nobody claims, sends the refund once its time has come. See `docs/spec/10-swap-watchers.md`.
+//!
+//! Whoever locks first can leave a job too (`WatchJob::first`), for a device that may be lost for good, such as a phone:
+//! the refund of what it is about to lock, and, once the other side has locked, its claim. Only its owner can start that
+//! claim, because only the owner knows the secret; a watcher finishes a claim the chain has already shown.
 
 use crate::timing::{HOUR, LEAST_GAP};
 use crate::trade::bytes;
@@ -21,6 +25,8 @@ use serde::{Deserialize, Serialize};
 
 /// Version of the job's encoding.
 pub const VERSION: u8 = 1;
+/// The version of a job left by whoever locks first.
+pub const VERSION_FIRST: u8 = 2;
 /// A job is about 3 KB; anything near this size is not one.
 pub const MAX_LEN: usize = 24 * 1024;
 /// The most versions (at rising fees) of the claim.
@@ -35,6 +41,11 @@ const KEEP_AFTER: u32 = 14 * 24 * HOUR;
 const OWNER_FIRST: u32 = 900;
 /// ...unless the first locker could refund this soon.
 const URGENT: u32 = 6 * HOUR;
+/// The same for the claim of whoever locks first, which has to be in a block before the other side's refund time.
+const URGENT_FIRST: u32 = 3 * HOUR;
+/// Whoever locks first leaves its job before its coins are sent. If they are not seen in this time the job is let go
+/// (an owner who is still there leaves it again).
+const UNSEEN_FOR: u32 = 24 * HOUR;
 /// How often the same transaction is sent again.
 const RESEND: u32 = 600;
 
@@ -47,7 +58,8 @@ pub struct SignedSpend {
     pub sig: Vec<u8>,
 }
 
-/// What a watcher is given. Coin A is the one the first locker put in (the owner claims it); coin B is the owner's.
+/// What a watcher is given. Coin A is always the one the first locker put in. Usually the owner locks second: it claims A
+/// and refunds B. With `first` the owner locks first: it claims B and refunds A.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WatchJob {
     pub version: u8,
@@ -59,19 +71,22 @@ pub struct WatchJob {
     pub redeem_a: Vec<u8>,
     #[serde(with = "bytes")]
     pub redeem_b: Vec<u8>,
-    /// The locked coins the claim spends.
+    /// The first locker's funding: the coins the claim spends, or with `first` those the refund spends.
     #[serde(with = "bytes")]
     pub txid_a: Vec<u8>,
     pub vout_a: u32,
     pub value_a: u64,
-    /// What the owner locks.
+    /// What the second locker locks.
     pub value_b: u64,
     /// The first block each contract could be in.
     pub from: [u32; 2],
-    /// The claim of coin A, at rising fees.
+    /// The owner's claim of the other side's coins, at rising fees. With `first` it is added once those are locked.
     pub claims: Vec<SignedSpend>,
-    /// The refund of coin B, at rising fees.
+    /// The refund of the owner's own coins, at rising fees.
     pub refunds: Vec<SignedSpend>,
+    /// The owner is the one who locks first.
+    #[serde(default)]
+    pub first: bool,
 }
 
 /// A job whose every part has been checked.
@@ -100,19 +115,28 @@ impl WatchJob {
         ciborium::from_reader(data).map_err(|_| "the job could not be read")
     }
 
-    /// Names the contract a job is about. Two jobs for one contract have one key.
+    /// Names the swap a job is about: two jobs with one key can be merged. The amounts are part of it, because not every
+    /// coin's signatures cover them: otherwise someone who has seen a job could leave a copy with a false amount, and the
+    /// true one would no longer fit.
     pub fn key(&self) -> [u8; 32] {
         let mut e = sha256::Hash::engine();
-        for part in [&self.redeem_a, &self.txid_a] {
+        for part in [&self.redeem_a, &self.redeem_b] {
             e.input(&(part.len() as u32).to_be_bytes());
             e.input(part);
         }
-        e.input(&self.vout_a.to_be_bytes());
+        e.input(&self.value_a.to_be_bytes());
+        e.input(&self.value_b.to_be_bytes());
+        e.input(&[self.first as u8]);
+        if !self.first {
+            // (the first locker's own funding can still get another id; that must not make it another job)
+            e.input(&self.txid_a);
+            e.input(&self.vout_a.to_be_bytes());
+        }
         sha256::Hash::from_engine(e).to_byte_array()
     }
 
     fn parse(&self) -> Result<Parsed, &'static str> {
-        if self.version != VERSION {
+        if self.version != if self.first { VERSION_FIRST } else { VERSION } {
             return Err("the job is of another version");
         }
         if self.coin_a == self.coin_b {
@@ -128,7 +152,9 @@ impl WatchJob {
             return Err("the two refund times are too close together");
         }
         let txid_a = <[u8; 32]>::try_from(self.txid_a.as_slice()).map_err(|_| "a transaction id is not valid")?;
-        if self.claims.is_empty() || self.claims.len() > MAX_CLAIMS || self.refunds.len() > MAX_REFUNDS {
+        // each side must have what protects it from the start: the second locker its claim, the first its refund
+        let (needed, most_claims) = if self.first { (&self.refunds, MAX_REFUNDS) } else { (&self.claims, MAX_CLAIMS) };
+        if needed.is_empty() || self.claims.len() > most_claims || self.refunds.len() > MAX_REFUNDS {
             return Err("the job holds too few or too many transactions");
         }
         let op_a = OutPoint { txid: Txid(txid_a), vout: self.vout_a };
@@ -141,12 +167,14 @@ impl WatchJob {
                 })
                 .collect::<Result<Vec<_>, &'static str>>()
         };
-        let claims = read(&self.claims, pa, &ha, self.value_a, true)?;
-        if claims.iter().any(|(t, _)| t.inputs[0].prev != op_a || t.lock_time != 0) {
+        let (side_a, side_b) = ((pa, &ha, self.value_a), (pb, &hb, self.value_b));
+        let (theirs, own) = if self.first { (side_b, side_a) } else { (side_a, side_b) };
+        let claims = read(&self.claims, theirs.0, theirs.1, theirs.2, true)?;
+        if claims.iter().any(|(t, _)| t.lock_time != 0 || (!self.first && t.inputs[0].prev != op_a)) {
             return Err("a claim spends something else");
         }
-        let refunds = read(&self.refunds, pb, &hb, self.value_b, false)?;
-        if refunds.iter().any(|(t, _)| t.lock_time != hb.locktime) {
+        let refunds = read(&self.refunds, own.0, own.1, own.2, false)?;
+        if refunds.iter().any(|(t, _)| t.lock_time != own.1.locktime) {
             return Err("a refund has the wrong time");
         }
         Ok(Parsed { pa, pb, ha, hb, op_a, claims, refunds })
@@ -164,18 +192,23 @@ impl WatchJob {
         Ok(())
     }
 
-    /// Adds the refunds of a newer job for the same contract. Nothing is ever taken away, so sending an old job again, by
-    /// anyone, does no harm. Returns whether something was new.
+    /// Adds what a newer job for the same contract holds and this one does not. Nothing is ever taken away, so sending an
+    /// old job again, by anyone, does no harm. Returns whether something was new.
     fn merge(&mut self, newer: &WatchJob) -> bool {
-        let before = self.refunds.len();
-        if self.value_b == newer.value_b && self.redeem_b == newer.redeem_b {
-            for r in &newer.refunds {
-                if self.refunds.len() < MAX_REFUNDS && !self.refunds.contains(r) {
-                    self.refunds.push(r.clone());
+        fn add(to: &mut Vec<SignedSpend>, from: &[SignedSpend], most: usize) -> bool {
+            let before = to.len();
+            for s in from {
+                if to.len() < most && !to.contains(s) {
+                    to.push(s.clone());
                 }
             }
+            to.len() > before
         }
-        self.refunds.len() > before
+        if self.key() != newer.key() {
+            return false;
+        }
+        let claims = add(&mut self.claims, &newer.claims, if self.first { MAX_REFUNDS } else { MAX_CLAIMS });
+        add(&mut self.refunds, &newer.refunds, MAX_REFUNDS) || claims
     }
 }
 
@@ -201,6 +234,9 @@ pub struct Watched {
     secret: Option<[u8; 32]>,
     claim: Sending,
     refund: Sending,
+    /// Only for a `first` job: the owner's coins have been seen on their way to the contract.
+    #[serde(default)]
+    seen: bool,
 }
 
 /// How a job ended.
@@ -239,7 +275,7 @@ fn damaged(e: &str) -> DexError {
 
 impl Watched {
     pub fn new(job: WatchJob, now: u32) -> Watched {
-        Watched { job, added: now, secret: None, claim: Sending::default(), refund: Sending::default() }
+        Watched { job, added: now, secret: None, claim: Sending::default(), refund: Sending::default(), seen: false }
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -254,6 +290,11 @@ impl Watched {
 
     pub fn merge(&mut self, newer: &WatchJob) -> bool {
         self.job.merge(newer)
+    }
+
+    /// Has the chain shown the coins this job is about? (The others are only taken on once it has.)
+    pub fn is_seen(&self) -> bool {
+        self.seen || !self.job.first
     }
 
     fn scripts(p: &Parsed) -> (ScriptBuf, ScriptBuf) {
@@ -297,23 +338,15 @@ impl Watched {
     pub async fn tick(&mut self, a: &dyn ChainBackend, b: &dyn ChainBackend, now: u32, save: &(dyn Fn(&Watched) -> Result<(), DexError> + Sync)) -> Result<Option<Ended>, DexError> {
         let p = self.job.parse().map_err(damaged)?;
         self.follow(&p, a, b).await?;
+        if self.job.first {
+            return self.tick_first(&p, a, b, now, save).await;
+        }
         // asked before looking, so it can never vouch for a look made before the blocks were read
         let (read_a, read_b) = (a.caught_up(), b.caught_up());
         let (_, sb) = Self::scripts(&p);
         let (tip_a, tip_b) = (a.tip().await.map_err(chain)?, b.tip().await.map_err(chain)?);
 
-        // every payment to contract B, spent or not (anyone can send more to it), and the ones our refunds spend
-        let mut paid: Vec<(OutPoint, bool)> = Vec::new();
-        for u in b.outputs(std::slice::from_ref(&sb)).await.map_err(chain)?.into_iter().chain(b.utxos(std::slice::from_ref(&sb)).await.map_err(chain)?) {
-            if !paid.iter().any(|(o, _)| *o == u.outpoint) {
-                paid.push((u.outpoint, u.confirmations >= 1));
-            }
-        }
-        for (t, _) in &p.refunds {
-            if !paid.iter().any(|(o, _)| *o == t.inputs[0].prev) {
-                paid.push((t.inputs[0].prev, false));
-            }
-        }
+        let paid = payments(b, &sb, &p.refunds).await?;
         let mut refund_spend = None;
         for (op, _) in &paid {
             let seen = b.spend_of(op).await.map_err(chain)?;
@@ -358,7 +391,7 @@ impl Watched {
         // nodes take a time-locked transaction only once the median time is past its time, not at it
         if read_b && tip_b.chain_time > p.hb.locktime {
             // the refunds of the payment that is really there (a funding's id can change before it is mined)
-            let on_chain: Vec<&(Tx, Vec<u8>)> = p.refunds.iter().filter(|(t, _)| paid.iter().any(|(o, mined)| *mined && *o == t.inputs[0].prev)).collect();
+            let on_chain: Vec<&(Tx, Vec<u8>)> = p.refunds.iter().filter(|(t, _)| paid.iter().any(|(o, d)| mined(d) && *o == t.inputs[0].prev)).collect();
             if !on_chain.is_empty() {
                 if self.refund.due == 0 {
                     self.refund.due = now;
@@ -372,15 +405,136 @@ impl Watched {
                 }
             }
         }
-        if read_a && read_b && !paid.iter().any(|(_, mined)| *mined) && tip_a.chain_time > p.ha.locktime && tip_b.chain_time > p.ha.locktime {
+        if read_a && read_b && !paid.iter().any(|(_, d)| mined(d)) && tip_a.chain_time > p.ha.locktime && tip_b.chain_time > p.ha.locktime {
             return Ok(Some(Ended::NeverLocked));
         }
         Ok(self.too_old(&p, now))
     }
 
+    /// The same for an owner who locked first: its refund of A once that time has come, unless it has the other coins; and
+    /// the claim of B, but only after the owner has shown the secret itself.
+    async fn tick_first(&mut self, p: &Parsed, a: &dyn ChainBackend, b: &dyn ChainBackend, now: u32, save: &(dyn Fn(&Watched) -> Result<(), DexError> + Sync)) -> Result<Option<Ended>, DexError> {
+        // asked before looking, so it can never vouch for a look made before the blocks were read
+        let caught_up = a.caught_up() && b.caught_up();
+        let (sa, sb) = Self::scripts(p);
+        let (tip_a, tip_b) = (a.tip().await.map_err(chain)?, b.tip().await.map_err(chain)?);
+        let (paid_a, paid_b) = (payments(a, &sa, &p.refunds).await?, payments(b, &sb, &p.claims).await?);
+        let ours = |list: &[(Tx, Vec<u8>)], op: &OutPoint| list.iter().any(|(t, _)| t.inputs[0].prev == *op);
+
+        let mut secret = self.secret;
+        // how our own coins were spent: how deep, and with the secret (by the other side) or without (our refund)
+        let mut own_spent = None;
+        for (op, _) in &paid_a {
+            let Some(s) = a.spend_of(op).await.map_err(chain)? else { continue };
+            let shown = extract_secret(p.pa, &s.tx, op, &p.ha);
+            secret = secret.or(shown);
+            if s.height.is_some() && ours(&p.refunds, op) {
+                own_spent = Some((s.confirmations, shown.is_some()));
+            }
+        }
+        // the owner's claim: how deep in the chain, or only on its way; and whether the other side took its coins back
+        let (mut claimed, mut claim_on_its_way, mut taken_back) = (None, false, None);
+        for (op, _) in &paid_b {
+            let seen = b.spend_of(op).await.map_err(chain)?;
+            let mut shown = seen.as_ref().and_then(|s| extract_secret(p.pb, &s.tx, op, &p.hb));
+            if shown.is_none() && seen.as_ref().is_none_or(|s| s.height.is_none()) {
+                // an unconfirmed spend may be junk that hides the real claim: look at all of them
+                shown = b.mempool_spends_of(op).await.map_err(chain)?.iter().find_map(|t| extract_secret(p.pb, t, op, &p.hb));
+            }
+            secret = secret.or(shown);
+            match seen.filter(|s| s.height.is_some()) {
+                Some(s) if shown.is_some() => claimed = claimed.max(Some(s.confirmations)),
+                Some(s) if ours(&p.claims, op) => taken_back = Some(s.confirmations),
+                Some(_) => {}
+                None => claim_on_its_way |= shown.is_some(),
+            }
+        }
+        let arrived = !self.seen && paid_a.iter().any(|(op, seen)| seen.is_some() && ours(&p.refunds, op));
+        if arrived || secret != self.secret {
+            self.seen |= arrived;
+            if self.secret.is_none() && secret.is_some() {
+                self.claim.due = now;
+            }
+            self.secret = secret;
+            save(self)?;
+        }
+
+        let deep = |depth: u32, p: &ChainParams| depth >= p.min_confirmations.max(1);
+        if let Some(depth) = claimed {
+            return Ok(deep(depth, p.pb).then_some(Ended::Claimed));
+        }
+        match own_spent {
+            Some((depth, false)) => return Ok(deep(depth, p.pa).then_some(Ended::Refunded)),
+            Some((depth, true)) if taken_back.is_some_and(|t| deep(t, p.pb)) && deep(depth, p.pa) => return Ok(Some(Ended::Lost)),
+            _ => {}
+        }
+
+        // the claims of the payment that is really there
+        let on_chain = |list: &[(Tx, Vec<u8>)], paid: &[(OutPoint, Option<u32>)]| -> Vec<(Tx, Vec<u8>)> { list.iter().filter(|(t, _)| paid.iter().any(|(o, d)| mined(d) && *o == t.inputs[0].prev)).cloned().collect() };
+        let claims = if taken_back.is_some() { Vec::new() } else { on_chain(&p.claims, &paid_b) };
+        if let Some(secret) = self.secret
+            && !claims.is_empty()
+        {
+            let urgent = tip_b.chain_time.max(now).saturating_add(URGENT_FIRST) >= p.hb.locktime;
+            if let Some(level) = next_send(&mut self.claim, claims.len(), now, p.pb.target_block_secs, urgent) {
+                let (skeleton, sig) = &claims[level];
+                let tx = complete_presigned(p.pb, skeleton, Amount(self.job.value_b), sig, &p.hb, Some(&secret)).map_err(|e| damaged(&e.to_string()))?;
+                save(self)?;
+                send(b, &tx, &mut self.claim, "claim").await;
+            }
+            // never both: while the other coins can still be had, our own stay where they are
+            return Ok(self.too_old(p, now));
+        }
+
+        // a claim only seen on its way may never arrive, so it does not hold the refund back for ever
+        let held = claim_on_its_way && now < p.ha.locktime.saturating_add(UNSEEN_FOR);
+        // nodes take a time-locked transaction only once the median time is past its time, not at it
+        if caught_up && own_spent.is_none() && !held && tip_a.chain_time > p.ha.locktime {
+            let refunds = on_chain(&p.refunds, &paid_a);
+            if !refunds.is_empty() {
+                if self.refund.due == 0 {
+                    self.refund.due = now;
+                    save(self)?;
+                }
+                if let Some(level) = next_send(&mut self.refund, refunds.len(), now, p.pa.target_block_secs, false) {
+                    let (skeleton, sig) = &refunds[level];
+                    let tx = complete_presigned(p.pa, skeleton, Amount(self.job.value_a), sig, &p.ha, None).map_err(|e| damaged(&e.to_string()))?;
+                    save(self)?;
+                    send(a, &tx, &mut self.refund, "refund").await;
+                }
+            }
+        }
+        if caught_up && !self.seen && now > self.added.saturating_add(UNSEEN_FOR) {
+            return Ok(Some(Ended::NeverLocked));
+        }
+        Ok(self.too_old(p, now))
+    }
+
     fn too_old(&self, p: &Parsed, now: u32) -> Option<Ended> {
         (now as u64 > p.ha.locktime as u64 + KEEP_AFTER as u64).then_some(Ended::GaveUp)
     }
+}
+
+/// Every payment to a contract, spent or not (anyone can send more to it), and those `spends` expect. With each how deep
+/// it is: 0 is not in a block yet, `None` is not seen at all.
+async fn payments(be: &dyn ChainBackend, script: &ScriptBuf, spends: &[(Tx, Vec<u8>)]) -> Result<Vec<(OutPoint, Option<u32>)>, DexError> {
+    let mut paid: Vec<(OutPoint, Option<u32>)> = Vec::new();
+    let script = std::slice::from_ref(script);
+    for u in be.outputs(script).await.map_err(chain)?.into_iter().chain(be.utxos(script).await.map_err(chain)?) {
+        if !paid.iter().any(|(o, _)| *o == u.outpoint) {
+            paid.push((u.outpoint, Some(u.confirmations)));
+        }
+    }
+    for (t, _) in spends {
+        if !paid.iter().any(|(o, _)| *o == t.inputs[0].prev) {
+            paid.push((t.inputs[0].prev, None));
+        }
+    }
+    Ok(paid)
+}
+
+fn mined(depth: &Option<u32>) -> bool {
+    depth.is_some_and(|d| d >= 1)
 }
 
 /// Which version to send now, if any: the first one after giving the owner's own dexd its turn, the same one again every

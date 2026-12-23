@@ -799,3 +799,9 @@ Follows `docs/pairing-proposal.md` and the choices of the same day. What exists 
 
 - On test networks only; on mainnet the app does what it did before and refuses swaps. No screens yet.
 - The phone keeps up to 5 connections per coin and does not watch unconfirmed transactions, to save data.
+
+## 2026-12-23: the phone's refund is kept by two other dexds (stage 3 of phone swaps)
+
+- **Built (user, 2026-12-23: "progress to making them live on the mobile"; test coins only):** whoever takes an offer locking first leaves its signed refund with two watchers before its coins leave, and its claim once the other side has locked. The phone refuses to swap if two cannot be found. An ordinary maker's swaps are unchanged. See "Whoever locks first" in `docs/spec/10-swap-watchers.md`.
+- **A weakness closed on the way:** a watcher could have passed on a cut-down copy of a job with a false amount, which kept the owner's true job from being added at other watchers. A job is now named by both contracts and both amounts, and claims are merged as refunds were.
+- **Still needed before real coins:** two watchers running on mainnet, in different places (**open: who runs them**); the size limit (**open: how much**); the screens and Android's foreground service, tried on a real phone.

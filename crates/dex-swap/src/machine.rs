@@ -83,7 +83,7 @@ pub struct StepContext {
     pub now: u32,
     pub a: SideCtx,
     pub b: SideCtx,
-    /// The taker must not lock its coins yet: no other dexd has taken on watching this swap so far.
+    /// We must not lock our coins yet: no other dexd has taken on watching this swap so far.
     pub hold_lock: bool,
 }
 
@@ -514,7 +514,10 @@ fn advance(st: &mut SwapState, ctx: &StepContext, actions: &mut Vec<Action>) {
                 // only sit in the contract until the refund time
                 abort(st, actions, "too late to lock our coins: the other side could no longer lock theirs in time", true);
             } else if let Some(raw) = tx {
-                want_broadcast(st, ctx, Side::A, &raw, actions);
+                // the same as for the second locker below; once it may have been sent, it is always sent again
+                if !ctx.hold_lock || st.broadcast_started {
+                    want_broadcast(st, ctx, Side::A, &raw, actions);
+                }
             } else {
                 want_build(st, ctx, BuildPurpose::FundA, None, actions);
             }

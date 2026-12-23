@@ -46,7 +46,8 @@ pub trait SwapTransport: Send + Sync {
     async fn send(&self, swap_id: &[u8; 32], msg: SwapMessage);
 }
 
-/// Finds other dexds to watch a swap in which we lock second (see `watch`).
+/// Finds other dexds to watch a swap (see `watch`): one in which we lock second, or in which we took the offer and lock
+/// first.
 #[async_trait]
 pub trait SwapGuard: Send + Sync {
     /// Called every round from when our funding is signed, before it is sent, until the swap ends. `job` is the encoded
@@ -100,7 +101,7 @@ pub struct Record {
     /// would hand out, and never one another swap uses. (Records saved before this choose on first use.)
     #[serde(default)]
     pub payout: BTreeMap<String, Vec<u8>>,
-    /// Only for the taker: what is left with the dexds that watch this swap (an encoded `WatchJob`; no key, no secret).
+    /// Only when this swap is watched (`Swap::watched`): what is left with the dexds that watch this swap (an encoded `WatchJob`; no key, no secret).
     /// Signed together with our funding, so it can be handed out again after a restart with the wallet locked.
     #[serde(default)]
     pub watch_job: Option<Vec<u8>>,
@@ -242,7 +243,7 @@ pub struct Swap {
     caught_up: [bool; 2],
     /// Hashes of the transactions some peer took from us since dexd started (not saved).
     sent: HashSet<[u8; 32]>,
-    /// Only for the taker with a guard: the swap is watched, or we go on without (not saved: asked again after a restart).
+    /// Only for a swap that needs watchers: the swap is watched, or we go on without (not saved: asked again after a restart).
     may_lock: bool,
 }
 
@@ -552,71 +553,98 @@ impl Swap {
         true
     }
 
-    /// Signs what other dexds need to finish this swap for us if ours is off: the claim of coin A and the refund of the
-    /// coin B funding at `fund_b`, each at several fees, because they cannot sign again. Uses the addresses this swap
-    /// already pays. `None` if nothing usable can be signed (the wallet is locked, or the amount is too small).
-    fn sign_watch_job(&mut self, fund_b: (OutPoint, Amount)) -> Option<Vec<u8>> {
-        let a = self.rec.fund_a.clone()?;
+    /// Does this swap want other dexds to watch it? Whoever locks second always does. Whoever locks first does when it
+    /// took the offer that way: it may be a phone, which can be lost for good.
+    fn watched(&self) -> bool {
+        self.env.guard.is_some() && (self.rec.state.role == Role::Taker || self.rec.taker_first)
+    }
+
+    /// Signs what other dexds need to finish this swap for us if ours is off: our refund of the funding at `own`, and our
+    /// claim of the other side's coins (for the first locker only once those are locked), each at several fees, because
+    /// they cannot sign again. Uses the addresses this swap already pays. `None` if nothing usable can be signed (the
+    /// wallet is locked, or the amount is too small).
+    fn sign_watch_job(&mut self, own: (OutPoint, Amount)) -> Option<Vec<u8>> {
+        let first = self.rec.state.role == Role::Maker;
+        let [claim, refund] = self.own_spends();
+        let other = if first { self.rec.fund_b.clone() } else { self.rec.fund_a.clone() }.map(|f| (OutPoint { txid: Txid(f.txid), vout: f.vout }, Amount(f.value)));
         let (ha, hb) = (self.htlc(Side::A)?, self.htlc(Side::B)?);
-        let mut versions = |purpose: BuildPurpose, utxo: (OutPoint, Amount), h: &HtlcParams, claim: bool| -> Option<Vec<SignedSpend>> {
+        let mut versions = |purpose: BuildPurpose, utxo: (OutPoint, Amount), is_claim: bool| -> Option<Vec<SignedSpend>> {
             let coin = self.coin(purpose.side());
+            let h = if purpose.side() == Side::A { &ha } else { &hb };
             let p = params(coin, self.rec.network).ok()?;
             let key = self.env.wallet.swap_key(coin, self.rec.swap_index).ok()?;
             let sk = SecretKey::from_slice(&key[..]).ok()?;
             let to = self.payout_script(purpose).ok()?;
             // the first is above our own first version, so it can take its place if ours is stuck; the 10% fee limit holds
             // for all of them, because a watcher is free to send the dearest one straight away
-            let sign = |attempt: u32| presign_spend(p, utxo, h, &sk, &to, self.fee_for(coin, attempt, SPEND_SIZE_ESTIMATE), (self.env.clock)(), Self::spend_options(0), claim).ok();
+            let sign = |attempt: u32| presign_spend(p, utxo, h, &sk, &to, self.fee_for(coin, attempt, SPEND_SIZE_ESTIMATE), (self.env.clock)(), Self::spend_options(0), is_claim).ok();
             let mut out: Vec<_> = [1, 3, 5, 7].into_iter().map_while(sign).collect();
             if out.is_empty() {
                 out.extend(sign(0));
             }
             Some(out.into_iter().map(|(tx, sig)| SignedSpend { tx: tx.serialize(p), sig }).collect())
         };
-        let op_a = OutPoint { txid: Txid(a.txid), vout: a.vout };
-        let claims = versions(BuildPurpose::ClaimA, (op_a, Amount(a.value)), &ha, true).filter(|c| !c.is_empty())?;
-        let refunds = versions(BuildPurpose::RefundB, fund_b, &hb, false)?;
+        let refunds = versions(refund, own, false)?;
+        let claims = match other {
+            Some(at) => versions(claim, at, true)?,
+            None => Vec::new(),
+        };
+        // what this side cannot do without (see `WatchJob`)
+        if if first { refunds.is_empty() } else { claims.is_empty() } {
+            return None;
+        }
+        let (a, value_b) = if first { (own, other.map_or(self.rec.state.proposal.amount_b, |o| o.1.0)) } else { (other?, own.1.0) };
         let redeem = |h: &HtlcParams| dex_chain::htlc::redeem_script(h).to_bytes();
         let job = WatchJob {
-            version: crate::watch::VERSION,
+            version: if first { crate::watch::VERSION_FIRST } else { crate::watch::VERSION },
             network: self.rec.network,
             coin_a: self.rec.state.proposal.coin_a,
             coin_b: self.rec.state.proposal.coin_b,
             redeem_a: redeem(&ha),
             redeem_b: redeem(&hb),
-            txid_a: a.txid.to_vec(),
-            vout_a: a.vout,
-            value_a: a.value,
-            value_b: fund_b.1.0,
+            txid_a: a.0.txid.0.to_vec(),
+            vout_a: a.0.vout,
+            value_a: a.1.0,
+            value_b,
             from: self.rec.watch_from,
             claims,
             refunds,
+            first,
         };
         Some(job.encode())
+    }
+
+    /// Is there something the watchers should have and do not? If so, the funding of ours to sign it for:
+    /// - our funding was mined under another id, so the refund they hold does not fit;
+    /// - we locked first, and the other side has now locked: they need our claim too.
+    fn watch_job_outdated(&self) -> Option<(OutPoint, Amount)> {
+        let job = WatchJob::decode(self.rec.watch_job.as_deref()?).ok()?;
+        let fits = |list: &[SignedSpend], side: Side, op: OutPoint| params(self.coin(side), self.rec.network).is_ok_and(|p| list.iter().any(|s| Tx::deserialize(&s.tx, p).is_ok_and(|t| t.inputs.first().is_some_and(|i| i.prev == op))));
+        let at = |f: &Fund| (OutPoint { txid: Txid(f.txid), vout: f.vout }, Amount(f.value));
+        let first = self.rec.state.role == Role::Maker;
+        let (own, own_side, other) = if first { (&self.rec.fund_a, Side::A, &self.rec.fund_b) } else { (&self.rec.fund_b, Side::B, &self.rec.fund_a) };
+        let own = own.as_ref()?;
+        let refund_lost = !job.refunds.is_empty() && own.confirmations > 0 && !fits(&job.refunds, own_side, at(own).0);
+        let claim_missing = first && other.as_ref().is_some_and(|f| f.value >= self.rec.state.proposal.amount_b && !fits(&job.claims, Side::B, at(f).0));
+        (refund_lost || claim_missing).then(|| at(own))
     }
 
     /// Once our funding is signed, sees to it that other dexds watch this swap, and notes whether it may be sent.
     async fn keep_watched(&mut self) {
         let Some(guard) = self.env.guard.clone() else { return };
-        if self.rec.state.role != Role::Taker || matches!(self.rec.state.phase, Phase::Proposed | Phase::WaitingForA | Phase::FundingB { tx: None }) {
+        if !self.watched() || matches!(self.rec.state.phase, Phase::Accepted | Phase::FundingA { tx: None } | Phase::Proposed | Phase::WaitingForA | Phase::FundingB { tx: None }) {
             return;
         }
-        // our funding was mined under another id: the refund the watchers hold would not fit, so sign a new one
-        if let Some(f) = self.rec.fund_b.clone()
-            && let Some(job) = self.rec.watch_job.as_deref().and_then(|b| WatchJob::decode(b).ok())
-            && !job.refunds.is_empty()
-            && let Ok(p) = params(self.coin(Side::B), self.rec.network)
+        // (with the wallet locked nothing can be signed: the next round tries again)
+        if let Some(own) = self.watch_job_outdated()
+            && let Some(new) = self.sign_watch_job(own)
         {
-            let op = OutPoint { txid: Txid(f.txid), vout: f.vout };
-            let fits = job.refunds.iter().any(|r| Tx::deserialize(&r.tx, p).is_ok_and(|t| t.inputs.first().is_some_and(|i| i.prev == op)));
-            if !fits
-                && f.confirmations > 0
-                && let Some(new) = self.sign_watch_job((op, Amount(f.value)))
-            {
-                self.rec.watch_job = Some(new);
-                if let Err(e) = self.save("watch_job") {
-                    tracing::error!("cannot save the watch job: {e}");
-                }
+            let before = self.rec.watch_job.replace(new);
+            if self.watch_job_outdated().is_some() {
+                // no better than what they have (an amount too small to sign for): do not hand it out again and again
+                self.rec.watch_job = before;
+            } else if let Err(e) = self.save("watch_job") {
+                tracing::error!("cannot save the watch job: {e}");
             }
         }
         self.may_lock = guard.cover(&self.id(), self.rec.watch_job.as_deref()).await;
@@ -701,7 +729,7 @@ impl Swap {
             if rounds > 32 {
                 break;
             }
-            let ctx = StepContext { now: (self.env.clock)(), a: self.side_ctx(Side::A).await?, b: self.side_ctx(Side::B).await?, hold_lock: self.env.guard.is_some() && !self.may_lock };
+            let ctx = StepContext { now: (self.env.clock)(), a: self.side_ctx(Side::A).await?, b: self.side_ctx(Side::B).await?, hold_lock: self.watched() && !self.may_lock };
             let (next, actions) = step(&self.rec.state, &ev, &ctx);
             if next != self.rec.state {
                 if next.phase.name() != self.rec.state.phase.name() {
@@ -830,7 +858,7 @@ impl Swap {
                 if let Some(vout) = tx.outputs.iter().position(|o| o.script_pubkey == script_pubkey(p, &h) && o.value.0 == amount) {
                     let at = (OutPoint { txid: tx.txid(p), vout: vout as u32 }, Amount(amount));
                     self.presign(refund, at);
-                    if purpose == BuildPurpose::FundB && self.env.guard.is_some() {
+                    if self.watched() {
                         self.rec.watch_job = self.sign_watch_job(at);
                     }
                 }

@@ -57,13 +57,14 @@ fn mempool(d: &Daemon) -> Vec<(String, f64)> {
     out
 }
 
-/// One Bitcoin block: normal, or (in a spike) only with transactions that pay at least `SPIKE`.
-fn mine_btc(d: &Daemon, to: &str, spike: bool) {
-    if !spike {
+/// One Bitcoin block: normal, or (in a spike, with what was `seen` in the mempool) only with transactions that pay at
+/// least `SPIKE`. The caller notes the same `seen`, so a version cannot be mined without having been noted.
+fn mine_btc(d: &Daemon, to: &str, seen: Option<Vec<(String, f64)>>) {
+    let Some(seen) = seen else {
         d.rpc("generatetoaddress", json!([1, to]));
         return;
-    }
-    let paying: Vec<String> = mempool(d).into_iter().filter(|(_, rate)| *rate >= SPIKE).map(|(t, _)| t).collect();
+    };
+    let paying: Vec<String> = seen.into_iter().filter(|(_, rate)| *rate >= SPIKE).map(|(t, _)| t).collect();
     d.rpc("generateblock", json!([to, paying]));
 }
 
@@ -121,15 +122,16 @@ async fn a_claim_stuck_in_a_fee_spike_is_bumped_until_it_is_mined() {
             taker.swaps_receive(m.message).await.unwrap();
         }
         // look at the mempool before the block is made: a version that pays enough is mined at once
-        if spike {
-            for (txid, rate) in mempool(&da) {
+        let seen = spike.then(|| mempool(&da));
+        if let Some(seen) = &seen {
+            for (txid, rate) in seen.iter().cloned() {
                 if !versions.iter().any(|(v, _)| *v == txid) {
                     println!("  Bitcoin mempool: new version {} at {rate:.1} sat/vB", &txid[..12]);
                     versions.push((txid, rate));
                 }
             }
         }
-        mine_btc(&da, &maker_a, spike);
+        mine_btc(&da, &maker_a, seen);
         db.rpc("generatetoaddress", json!([1, taker_b]));
         if let (Ok(m), Ok(t)) = (maker.swaps_get(id.clone()), taker.swaps_get(id.clone())) {
             let now = format!("maker: {} / taker: {}", m.state, t.state);

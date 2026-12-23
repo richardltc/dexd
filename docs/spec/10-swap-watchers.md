@@ -39,15 +39,33 @@ Order: sign the funding, the refund and the claims; save; hand out; get the answ
 - Limits: 200 swaps in all (`max_swaps`), 20 for one peer, 32 being checked. A job must end within 14 days, and may not
   ask for more than a day of blocks to be read again.
 
+## Whoever locks first
+
+A taker who locks first (a phone, [09-phone-swaps.md](09-phone-swaps.md)) can be lost for good, so it leaves a job too
+(`first`, version 2 of the job). An ordinary first locker, a desktop maker, does not: nothing changes for it.
+
+- **Before its coins leave:** the refund of coin A. The watcher cannot see the coins yet, so it takes the job unseen. To
+  keep out swaps that do not exist, such jobs may fill only half of all places, 5 for one peer, and one whose coins are
+  not seen within a day is dropped.
+- **Once the other side has locked:** the claim of coin B is added.
+- **It sends the refund** once chain A's time is past T1, both chains have been read to the end, and the owner's claim is
+  neither in the chain nor still possible. So it never takes both coins.
+- **It sends the claim** only after the chain has shown the secret, which only the owner can start: to resend or raise a
+  claim that is stuck. The owner goes first for 15 minutes, unless T2 is under 3 hours away.
+
+A job is named by both contracts and both amounts. LTC's signatures of the old kind do not cover the amount, so without
+this a watcher could pass on a cut-down copy with a false amount, and the owner's true job would not be added to it.
+
 ## Finding watchers
 
-A dexd with `[watch] serve = true` announces itself in the peer network. The second locker asks those named in
+A dexd with `[watch] serve = true` announces itself in the peer network. The owner of a swap asks those named in
 `[watch] peers` first, then announced ones, **never the one it is swapping with**. Every 30 minutes it checks they still
 have the job and replaces one that has gone. Messages use the order-book protocol with first byte 2 (watch this) or 3
 (would you?); a dexd that does not know them answers with nothing, so older peers are unaffected.
 
 `require = false` (default): if two cannot be found the swap goes on, waiting at most 3 minutes, and the swap page says to
-keep dexd running. `require = true`: the swap is refused before it starts, and coins never leave without two watchers.
+keep dexd running. `require = true`: the swap is refused before it starts, and coins never leave without two watchers. The phone always
+requires them.
 
 ## What is left
 

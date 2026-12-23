@@ -1,12 +1,13 @@
 //! Swaps run by the phone app's core, killed the way Android kills an app: without warning, at any moment. The "phone" is
-//! a separate process that uses only what the app itself can call; the offer's owner is an ordinary dexd node. Real
+//! a separate process that uses only what the app itself can call; the offer's owner is an ordinary dexd node, and two more
+//! watch the phone's swap. Real
 //! litecoind and reddcoind, regtest.
 //!
 //!   LITECOIND=~/.boxwallet/litecoind REDDCOIND=~/.boxwallet/reddcoind \
 //!     cargo test -p dex-mobile --test swap_killed -- --ignored --nocapture --test-threads=1
 
 use dex_mobile::{chains, peers, swaps};
-use dex_node::{Node, NodeSettings};
+use dex_node::{Node, NodeSettings, WatchSettings};
 use dex_store::Store;
 use dex_testnodes::Node as Daemon;
 use dex_types::{CoinId, Network};
@@ -31,7 +32,7 @@ fn phone_process() {
     let setup: Value = serde_json::from_str(&setup).unwrap();
     let dir = setup["dir"].as_str().unwrap();
     let at = |k: &str| vec![([127, 0, 0, 1], setup[k].as_u64().unwrap() as u16).into()];
-    peers::use_test_net(peers::TestNet { coins: HashMap::from([(CoinId::Ltc, at("ltc")), (CoinId::Rdd, at("rdd"))]), dexds: vec![setup["owner"].as_str().unwrap().into()] });
+    peers::use_test_net(peers::TestNet { coins: HashMap::from([(CoinId::Ltc, at("ltc")), (CoinId::Rdd, at("rdd"))]), dexds: setup["dexds"].as_array().unwrap().iter().map(|a| a.as_str().unwrap().into()).collect() });
     chains::init(dir, "regtest").unwrap();
     let ahead = setup["ahead"].as_u64().unwrap() as u32;
     if ahead > 0 {
@@ -59,7 +60,11 @@ struct Phone {
 
 impl Phone {
     fn start(w: &World, ahead: u32) -> Phone {
-        let setup = json!({ "dir": w.phone_dir.path(), "ltc": w.ltc.p2p_port, "rdd": w.rdd.p2p_port, "owner": w.owner_at, "ahead": ahead });
+        Phone::start_in(w, w.phone_dir.path(), ahead)
+    }
+
+    fn start_in(w: &World, dir: &Path, ahead: u32) -> Phone {
+        let setup = json!({ "dir": dir, "ltc": w.ltc.p2p_port, "rdd": w.rdd.p2p_port, "dexds": w.dexds, "ahead": ahead });
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["phone_process", "--exact", "--ignored", "--nocapture"])
             .env("DEX_TEST_PHONE", setup.to_string())
@@ -110,13 +115,16 @@ struct World {
     ltc: Daemon,
     rdd: Daemon,
     owner: Arc<Node>,
-    owner_at: String,
+    /// They hold no wallet; each keeps the phone's signed refund.
+    watchers: Vec<Arc<Node>>,
+    /// The addresses of all three.
+    dexds: Vec<String>,
     /// Who blocks are mined to when they are only there to confirm things: nobody in the test.
     nobody: [String; 2],
     /// What the phone held in LTC and the owner in RDD before the swap.
     before: (u64, u64),
     phone_dir: tempfile::TempDir,
-    _owner_dir: tempfile::TempDir,
+    _dirs: Vec<tempfile::TempDir>,
 }
 
 fn confirmed(node: &Node, coin: CoinId) -> u64 {
@@ -139,26 +147,35 @@ async fn world(port: u16, name: &str) -> Option<(World, Phone, String)> {
     };
     let ltc = Daemon::start(&lb, &format!("{name}L"), port, &["-listen=1", "-bind=127.0.0.1", "-disablewallet", "-vbparams=mweb:-2:-2"]);
     let rdd = Daemon::start(&rb, &format!("{name}R"), port + 10, &["-listen=1", "-bind=127.0.0.1", "-disablewallet", "-vbparams=cltv:-1:-1"]);
-    let owner_dir = tempfile::tempdir().unwrap();
-    let dir: PathBuf = owner_dir.path().into();
-    let store = Arc::new(Store::open(&dir.join("dexd.redb")).unwrap());
-    let keystore = Keystore::new(dir.join("wallet.dexw"), KdfParams::insecure_for_tests());
-    let owner = Node::new(NodeSettings { data_dir: dir.clone(), rpc_listen: String::new(), network: Network::Regtest }, keystore, store);
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
     let connect = HashMap::from([(CoinId::Ltc, vec![([127, 0, 0, 1], ltc.p2p_port).into()]), (CoinId::Rdd, vec![([127, 0, 0, 1], rdd.p2p_port).into()])]);
-    owner.start_chains(&[CoinId::Ltc, CoinId::Rdd], &connect);
-    let mut net = dex_net::NetConfig::new(Network::Regtest, vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()], dir.join("p2p.key"));
-    net.target_peers = 0;
-    net.mdns = false;
-    owner.start_p2p(net).unwrap();
+    let (mut nodes, mut dexds) = (Vec::new(), Vec::new());
+    for (i, d) in dirs.iter().enumerate() {
+        let dir: PathBuf = d.path().into();
+        let store = Arc::new(Store::open(&dir.join("dexd.redb")).unwrap());
+        let keystore = Keystore::new(dir.join("wallet.dexw"), KdfParams::insecure_for_tests());
+        let node = Node::new(NodeSettings { data_dir: dir.clone(), rpc_listen: String::new(), network: Network::Regtest }, keystore, store);
+        node.start_chains(&[CoinId::Ltc, CoinId::Rdd], &connect);
+        node.configure_watch(WatchSettings { serve: i > 0, ..Default::default() });
+        let mut net = dex_net::NetConfig::new(Network::Regtest, vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()], dir.join("p2p.key"));
+        net.target_peers = 0;
+        net.mdns = false;
+        node.start_p2p(net).unwrap();
+        node.start_watch().await;
+        while dexds.len() == i {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            dexds.extend(node.net_info().await.unwrap().listen_addrs.first().cloned());
+        }
+        nodes.push(node);
+    }
+    let owner = nodes.remove(0);
+    for at in &dexds[1..] {
+        owner.net_connect(at.clone()).await.unwrap();
+    }
     owner.wallet_restore("a-test-password".into(), OWNER_WORDS.into()).await.unwrap();
     owner.start_swaps().await;
     owner.start_orders().await;
     owner.allow_lock_first(true);
-    let mut owner_at = String::new();
-    while owner_at.is_empty() {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        owner_at = owner.net_info().await.unwrap().listen_addrs.first().cloned().unwrap_or_default();
-    }
     let addr = |words: &str, coin: CoinId, i: u32| dex_wallet::Wallet::from_words(words).unwrap().receive_address(coin, Network::Regtest, i).unwrap();
     let nobody_words = "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong";
     let nobody = [addr(nobody_words, CoinId::Ltc, 0), addr(nobody_words, CoinId::Rdd, 0)];
@@ -166,7 +183,7 @@ async fn world(port: u16, name: &str) -> Option<(World, Phone, String)> {
     mine(&ltc, 105, &nobody[0]);
     mine(&rdd, 1, &owner.wallet_new_address(CoinId::Rdd).await.unwrap().address);
     mine(&rdd, 61, &nobody[1]);
-    let mut w = World { before: (0, 0), ltc, rdd, owner, owner_at, nobody, phone_dir: tempfile::tempdir().unwrap(), _owner_dir: owner_dir };
+    let mut w = World { before: (0, 0), ltc, rdd, owner, watchers: nodes, dexds, nobody, phone_dir: tempfile::tempdir().unwrap(), _dirs: dirs };
     let mut phone = Phone::start(&w, 0);
     let t = Instant::now();
     while confirmed(&w.owner, CoinId::Rdd) == 0 || phone.balance("LTC") == 0 {
@@ -183,7 +200,16 @@ async fn world(port: u16, name: &str) -> Option<(World, Phone, String)> {
         assert!(t.elapsed() < Duration::from_secs(150), "the phone never saw the offer: {offers}");
         tokio::time::sleep(Duration::from_millis(500)).await;
     };
-    let r = phone.ask("swaps.take", json!({ "order_id": order, "amount": "1" }));
+    // refused, with nothing begun, until two dexds that watch swaps are found
+    let r = loop {
+        let r = phone.ask("swaps.take", json!({ "order_id": order, "amount": "1" }));
+        if !r["error"]["message"].as_str().is_some_and(|m| m.contains("needed to watch")) {
+            break r;
+        }
+        assert_eq!(phone.ask("swaps.list", json!({}))["result"], json!([]));
+        assert!(t.elapsed() < Duration::from_secs(200), "the watchers were never found: {r}");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    };
     assert_eq!((&r["result"]["locks_first"], &r["result"]["role"], &r["result"]["coin_a"]), (&json!(true), &json!("taker"), &json!("LTC")), "{r}");
     let id = r["result"]["swap_id"].as_str().unwrap().to_string();
     Some((w, phone, id))
@@ -214,7 +240,11 @@ async fn a_swap_completes_though_the_app_is_killed_again_and_again() {
             break;
         }
         assert!(!matches!(p.as_str(), "?" | "failed" | "aborted" | "refunded"), "the phone's swap went wrong: {last}");
-        assert!(t.elapsed() < Duration::from_secs(150), "never finished: {last}, {for_lock}/{for_claim} RDD blocks left, LTC waiting: {}, {}", waiting(&w.ltc), phone.ask("swaps.get", json!({ "swap_id": id })));
+        assert!(t.elapsed() < Duration::from_secs(240), "never finished: {last}, {for_lock}/{for_claim} RDD blocks left, LTC waiting: {}, {}", waiting(&w.ltc), phone.ask("swaps.get", json!({ "swap_id": id })));
+        if !matches!(p.as_str(), "accepted" | "funding_a") {
+            // (the owner leaves a job of its own with them before it locks)
+            assert!(w.watchers.iter().all(|n| n.watch_status().swaps >= 1) || p == "completed", "the coins left only once both had the refund ({p})");
+        }
         // killed as soon as each stage is seen, and every 12 seconds besides
         if killed_in.insert(p.clone()) || started.elapsed() > Duration::from_secs(12) {
             phone.kill();
@@ -310,5 +340,70 @@ async fn a_phone_switched_off_for_three_days_gets_its_coins_back_and_so_does_the
         assert!(t.elapsed() < Duration::from_secs(60), "not all back: phone {phone_ltc} -> {}, owner {owner_rdd} -> {}", phone.balance("LTC"), confirmed(&w.owner, CoinId::Rdd));
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
+    phone.kill();
+}
+
+/// The phone is at the bottom of the sea. Two dexds without a wallet bring its coins back, and a new phone, given nothing
+/// but the recovery words, finds them.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs LITECOIND and REDDCOIND"]
+async fn a_phone_lost_for_good_gets_its_coins_back_on_a_new_phone() {
+    const JUMP: u32 = 72 * 3600;
+    let Some((w, mut phone, id)) = world(29160, "PHC").await else { return };
+    let (phone_ltc, owner_rdd) = w.before;
+    let t = Instant::now();
+    let mut one = true;
+    while owner_state(&w, &id) != "waiting_for_secret" {
+        assert!(t.elapsed() < Duration::from_secs(120), "the owner never locked: {} / {}", phone.state(&id), owner_state(&w, &id));
+        mine(&w.ltc, 1, &w.nobody[0]);
+        if one && waiting(&w.rdd) {
+            mine(&w.rdd, 1, &w.nobody[1]);
+            one = false;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    phone.kill();
+    std::fs::remove_dir_all(w.phone_dir.path()).unwrap();
+    println!("both have locked; the phone and everything on it is gone");
+
+    let base = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + u64::from(JUMP);
+    let started = Instant::now();
+    let set_clocks = || {
+        for d in [&w.ltc, &w.rdd] {
+            d.rpc("setmocktime", json!([base + started.elapsed().as_secs()]));
+        }
+    };
+    set_clocks();
+    for n in w.watchers.iter().chain([&w.owner]) {
+        n.advance_clocks(JUMP);
+    }
+    mine(&w.ltc, 12, &w.nobody[0]);
+    mine(&w.rdd, 12, &w.nobody[1]);
+    // a watcher leaves the owner of a job 15 minutes to do it itself
+    tokio::time::sleep(Duration::from_secs(25)).await;
+    assert!(!waiting(&w.ltc), "the watchers wait their turn first");
+    for n in &w.watchers {
+        n.advance_clocks(1000);
+    }
+    let mut rdd_blocks = 12;
+    while w.watchers.iter().any(|n| n.watch_status().swaps > 0) || owner_state(&w, &id) != "refunded" {
+        assert!(started.elapsed() < Duration::from_secs(180), "not over: watching {:?}, owner {}", w.watchers.iter().map(|n| n.watch_status().swaps).collect::<Vec<_>>(), owner_state(&w, &id));
+        set_clocks();
+        mine(&w.ltc, 1, &w.nobody[0]);
+        if waiting(&w.rdd) && rdd_blocks > 0 || (owner_state(&w, &id) == "refunding_b" && rdd_blocks > 0 && started.elapsed() > Duration::from_secs(40)) {
+            mine(&w.rdd, 1, &w.nobody[1]);
+            rdd_blocks -= 1;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    println!("the watchers are done; a new phone is set up with the recovery words");
+    let new_dir = tempfile::tempdir().unwrap();
+    let mut phone = Phone::start_in(&w, new_dir.path(), JUMP);
+    let t = Instant::now();
+    while phone_ltc.abs_diff(phone.balance("LTC")) > 1_000_000 || owner_rdd.abs_diff(confirmed(&w.owner, CoinId::Rdd)) > 100_000_000 {
+        assert!(t.elapsed() < Duration::from_secs(90), "not all back: phone {phone_ltc} -> {}, owner {owner_rdd} -> {}", phone.balance("LTC"), confirmed(&w.owner, CoinId::Rdd));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    println!("back: {} of {phone_ltc}", phone.balance("LTC"));
     phone.kill();
 }

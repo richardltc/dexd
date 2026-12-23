@@ -139,6 +139,8 @@ fn start(dir: &Path, network: Network) -> Result<Running, String> {
     }
     let follow = node.clone();
     if swaps {
+        // a phone can be lost for good: its coins never leave before two other dexds hold its signed refund
+        node.configure_watch(dex_node::WatchSettings { require: true, ..Default::default() });
         // unfinished swaps go on from what was saved, before the app is told anything
         runtime.block_on(node.start_swaps());
         let _inside = runtime.enter();

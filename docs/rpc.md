@@ -169,7 +169,7 @@ When swaps are sent over the network, only messages from a swap's own counterpar
 
 ## watch.*
 
-In a swap, whoever locks second must be running to finish it. Before its coins leave, dexd hands the claim and the refund, already signed, to two other dexds. See `[watch]` in `dexd.toml` and [the design](spec/10-swap-watchers.md).
+In a swap, whoever locks second must be running to finish it. Before its coins leave (or yours, if you took an offer locking first), dexd hands the claim and the refund, already signed, to two other dexds. See `[watch]` in `dexd.toml` and [the design](spec/10-swap-watchers.md).
 
 | Method | Params | Result |
 |---|---|---|
