@@ -300,6 +300,15 @@ pub extern "C" fn dex_peer_offers_json() -> *mut c_char {
     }
 }
 
+/// Asks something of the phone's own swap engine: JSON `{"method", "params"}` in, `{"result"}` or `{"error": {code,
+/// message, hint}}` out (see `swaps::call`). Can wait for the other side, so call it off the screen's thread. Null only
+/// for a null request. Caller must free with `dex_string_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dex_swaps_json(req_json: *const c_char) -> *mut c_char {
+    let Some(raw) = (unsafe { from_c_str(req_json) }) else { return ptr::null_mut() };
+    into_c_string(crate::chains::swaps(&raw))
+}
+
 /// `{"receive": [script hex], "change": [script hex]}` for a JSON `{words, coin, network,
 /// receive, change}`, or null. Caller must free with `dex_string_free`.
 #[unsafe(no_mangle)]

@@ -1,14 +1,20 @@
 //! The phone as a dexd peer. dexd's own node, peer network and order book (`dex-node`, `dex-net`), showing the
-//! offers other dexd users make, with no gateway in between. It follows no chain and opens no wallet, so no coins can
-//! move. The gateway is used as before.
+//! offers other dexd users make, with no gateway in between.
+//!
+//! On mainnet it follows no chain and opens no wallet, so no coins can move. On the test networks it is a whole dexd: it
+//! also follows the chains and runs swaps, in which the phone always locks first (docs/spec/09-phone-swaps.md, and
+//! `swaps` for what the app can ask of it).
 
+use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dex_node::{Node, NodeSettings};
 use dex_store::Store;
-use dex_types::Network;
+use dex_types::{CoinId, Network};
 use dex_wallet::{KdfParams, Keystore};
 use serde::Serialize;
 use tokio::runtime::Runtime;
@@ -63,6 +69,25 @@ fn diagnose(network: Network) -> String {
     "There is no seed node to try.".into()
 }
 
+/// For tests on a machine of their own: which nodes to use instead of the ones found on the network.
+#[derive(Default)]
+pub struct TestNet {
+    pub coins: HashMap<CoinId, Vec<SocketAddr>>,
+    pub dexds: Vec<String>,
+}
+
+static TEST_NET: Mutex<Option<TestNet>> = Mutex::new(None);
+
+#[doc(hidden)]
+pub fn use_test_net(net: TestNet) {
+    *TEST_NET.lock().unwrap_or_else(|e| e.into_inner()) = Some(net);
+}
+
+/// Swaps from the phone are for test coins only until the later stages of the plan are done.
+pub(crate) fn swaps_allowed(network: Network) -> bool {
+    network != Network::Mainnet
+}
+
 struct Running {
     runtime: Runtime,
     node: Arc<Node>,
@@ -71,11 +96,25 @@ struct Running {
 
 static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
 
-fn start(dir: &Path, network: Network, bootstrap: &[&str]) -> Result<Running, String> {
+/// The app is in the background, and the node is kept only for a swap that has not finished.
+static BACKGROUND: AtomicBool = AtomicBool::new(false);
+
+fn start(dir: &Path, network: Network) -> Result<Running, String> {
+    let test = TEST_NET.lock().unwrap_or_else(|e| e.into_inner());
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().map_err(|e| e.to_string())?;
-    let store = Arc::new(Store::open(&dir.join(format!("peers-{}.redb", network.name()))).map_err(|e| e.message)?);
+    let swaps = swaps_allowed(network);
+    // what a swap needs to go on after the app was killed is kept in a folder and database of its own
+    let (data_dir, db) = if swaps { (dir.join(format!("dexd-{}", network.name())), "dexd.redb".to_string()) } else { (PathBuf::from(dir), format!("peers-{}.redb", network.name())) };
+    if swaps {
+        dex_wallet::fsutil::create_private_dir(&data_dir).map_err(|e| e.to_string())?;
+    }
+    let store = Arc::new(Store::open(&data_dir.join(db)).map_err(|e| e.message)?);
     let keystore = Keystore::new(dir.join("wallet.dexw"), KdfParams::default());
-    let node = Node::new(NodeSettings { data_dir: PathBuf::from(dir), rpc_listen: String::new(), network }, keystore, store);
+    let node = Node::new(NodeSettings { data_dir, rpc_listen: String::new(), network }, keystore, store);
+    let bootstrap: Vec<String> = match test.as_ref() {
+        Some(t) => t.dexds.clone(),
+        None => dex_net::default_seeds(network).iter().map(|s| s.to_string()).collect(),
+    };
     let mut net = dex_net::NetConfig::new(network, Vec::new(), dir.join("p2p.key"));
     net.bootstrap = bootstrap.iter().map(|a| dex_net::parse_address(a)).collect::<Result<_, _>>()?;
     net.peers_path = Some(dir.join("peers.txt"));
@@ -87,9 +126,24 @@ fn start(dir: &Path, network: Network, bootstrap: &[&str]) -> Result<Running, St
     net.relay_server = false;
     {
         let _inside = runtime.enter();
+        if swaps {
+            let none = HashMap::new();
+            let connect = test.as_ref().map_or(&none, |t| &t.coins);
+            let coins: Vec<CoinId> = if connect.is_empty() { vec![CoinId::Btc, CoinId::Ltc, CoinId::Rdd, CoinId::Divi] } else { connect.keys().copied().collect() };
+            node.start_chains_with(&coins, connect, |c| {
+                c.target_peers = c.target_peers.min(crate::chains::PEERS);
+                c.mempool = false;
+            });
+        }
         node.start_p2p(net).map_err(|e| e.message)?;
     }
     let follow = node.clone();
+    if swaps {
+        // unfinished swaps go on from what was saved, before the app is told anything
+        runtime.block_on(node.start_swaps());
+        let _inside = runtime.enter();
+        node.start_rebroadcast();
+    }
     runtime.spawn(async move {
         follow.start_orders().await;
         // asking for a pair's offers needs someone to ask
@@ -105,12 +159,21 @@ fn start(dir: &Path, network: Network, bootstrap: &[&str]) -> Result<Running, St
     Ok(Running { runtime, node, started: std::time::Instant::now() })
 }
 
-/// Starts the peer network if it is not running, and returns what is known now.
-pub fn offers(dir: &Path, network: Network) -> Result<PeersResult, String> {
+/// The node, started if it is not running, and what to run its work on.
+pub(crate) fn node(dir: &Path, network: Network) -> Result<(Arc<Node>, tokio::runtime::Handle), String> {
+    BACKGROUND.store(false, Ordering::SeqCst);
     let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
     if running.is_none() {
-        *running = Some(start(dir, network, dex_net::default_seeds(network))?);
+        *running = Some(start(dir, network)?);
     }
+    let r = running.as_ref().ok_or("not running")?;
+    Ok((r.node.clone(), r.runtime.handle().clone()))
+}
+
+/// Starts the peer network if it is not running, and returns what is known now.
+pub fn offers(dir: &Path, network: Network) -> Result<PeersResult, String> {
+    drop(node(dir, network)?);
+    let running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
     let r = running.as_ref().ok_or("not running")?;
     let info = r.runtime.block_on(r.node.net_info()).map_err(|e| e.message)?;
     let mut result = PeersResult { peers: info.peers.len(), relays: info.relays.len(), offers: Vec::new(), problem: None };
@@ -131,9 +194,37 @@ pub fn offers(dir: &Path, network: Network) -> Result<PeersResult, String> {
     Ok(result)
 }
 
-/// Drops every connection and thread.
+/// Drops every connection and thread, for an app that has gone to the background. While a swap is unfinished it goes on
+/// instead, for as long as the phone lets it, and stops when the swap is over. (Being stopped is safe at any moment: the
+/// phone locks first, and every step is saved before it is taken.)
 pub fn stop() {
-    let Some(r) = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
-    r.node.stop();
-    r.runtime.shutdown_background();
+    let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    if !running.as_ref().is_some_and(|r| r.node.swaps_unfinished() > 0) {
+        finish(running.take());
+        return;
+    }
+    if !BACKGROUND.swap(true, Ordering::SeqCst) {
+        std::thread::spawn(|| {
+            loop {
+                std::thread::sleep(Duration::from_secs(15));
+                let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+                if !BACKGROUND.load(Ordering::SeqCst) {
+                    return;
+                }
+                if !running.as_ref().is_some_and(|r| r.node.swaps_unfinished() > 0) {
+                    BACKGROUND.store(false, Ordering::SeqCst);
+                    finish(running.take());
+                    return;
+                }
+            }
+        });
+    }
+}
+
+fn finish(r: Option<Running>) {
+    let Some(Running { runtime, node, .. }) = r else { return };
+    node.stop();
+    drop(node);
+    // waits a moment, so that the database is closed before it can be opened again
+    runtime.shutdown_timeout(Duration::from_secs(3));
 }

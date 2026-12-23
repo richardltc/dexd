@@ -24,7 +24,7 @@ use crate::verify::verify_tx_proof;
 
 /// Connections per coin: enough for the three-group quorum of proof-of-stake coins, without costing
 /// the phone what a desktop's eight would.
-const PEERS: usize = 5;
+pub(crate) const PEERS: usize = 5;
 /// How many checkpoints (about three months each) behind the newest one the phone will read headers
 /// from. A limit, because the height comes from the gateway: without it a dishonest one could make
 /// the phone download a whole chain.
@@ -333,6 +333,14 @@ pub fn listen(coin: &str, scripts: &[String], on: bool) -> Result<ListenResult, 
 pub fn peer_offers() -> Result<crate::peers::PeersResult, String> {
     let chains = CHAINS.get().ok_or("the header check has not been started")?;
     crate::peers::offers(&chains.dir, chains.network)
+}
+
+/// Asks something of the phone's own swap engine (see `swaps::call`). Returns the answer as JSON.
+pub fn swaps(request: &str) -> String {
+    match CHAINS.get() {
+        Some(c) => crate::swaps::call(&c.dir, c.network, request),
+        None => crate::swaps::failed(&dex_types::DexError::internal("the app's core has not been started")),
+    }
 }
 
 /// Reads the chain for the wallet's own coins (see `own::scan`). Returns at once with what is known so far.

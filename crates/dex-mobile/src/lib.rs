@@ -13,6 +13,7 @@ pub mod own;
 pub mod peers;
 pub mod ffi;
 pub mod rpc_client;
+pub mod swaps;
 pub mod transport;
 pub mod verify;
 

@@ -214,6 +214,11 @@ impl Node {
 
     /// Starts following the chains of `coins` on the node's network (call once, inside the runtime).
     pub fn start_chains(&self, coins: &[CoinId], connect: &HashMap<CoinId, Vec<SocketAddr>>) {
+        self.start_chains_with(coins, connect, |_| {});
+    }
+
+    /// `start_chains`, changing each coin's settings first: a phone keeps fewer connections than a desktop.
+    pub fn start_chains_with(&self, coins: &[CoinId], connect: &HashMap<CoinId, Vec<SocketAddr>>, tune: impl Fn(&mut dex_spv::SyncConfig)) {
         let handles = coins
             .iter()
             .filter_map(|&c| match dex_chain::params(c, self.settings.network) {
@@ -222,6 +227,7 @@ impl Node {
                     cfg.connect = connect.get(&c).cloned().unwrap_or_default();
                     cfg.start_height = self.scan_want(c);
                     cfg.cache_path = Some(self.settings.data_dir.join(format!("headers-{}-{}.bin", c.ticker(), self.settings.network.name())));
+                    tune(&mut cfg);
                     Some(dex_spv::sync::spawn(p, cfg))
                 }
                 None => {
@@ -532,6 +538,12 @@ impl Node {
         self.open(Arc::new(wallet), timeout_secs).await;
         tracing::info!("wallet unlocked");
         self.wallet_status().await
+    }
+
+    /// Opens a wallet the caller has already unlocked from the wallet file (the phone app does that itself, and the
+    /// password check is slow on purpose, so it is not done twice).
+    pub async fn wallet_use(self: &Arc<Self>, wallet: Wallet) {
+        self.open(Arc::new(wallet), None).await;
     }
 
     /// Checks a password against the wallet file without unlocking or changing anything.

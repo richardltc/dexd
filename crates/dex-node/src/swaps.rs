@@ -918,7 +918,8 @@ impl Node {
         self.swaps.outbox.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect()
     }
 
-    pub(crate) fn swaps_unfinished(&self) -> usize {
+    /// How many swaps are still running.
+    pub fn swaps_unfinished(&self) -> usize {
         self.swaps.unfinished.load(std::sync::atomic::Ordering::SeqCst)
     }
 }

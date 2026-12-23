@@ -1,4 +1,4 @@
-# Swaps on the phone (approved 2026-12-23; stage 1 built, test coins only)
+# Swaps on the phone (approved 2026-12-23; stages 1 and 2 built, test coins only)
 
 **Build order (user, 2026-12-23):** first, in the desktop dexd, watchers and a longer gap between the refund times
 ([10-swap-watchers.md](10-swap-watchers.md)); then the reversed order for phones described here.
@@ -33,6 +33,7 @@ later or a month later.
 | Before locking | The swap lapses | None |
 | While sending its lock | The saved transaction is sent again, or nothing was locked | None |
 | After locking, before claiming | Both sides take their own coins back | None |
+| While sending its claim | If a peer took it, it is on the network. If none did, the secret is still unknown, and it is not shown after the deadline | None, see below |
 | Just after sending its claim | The claim is already on the network | None, see below |
 
 T2 (the maker's refund) is about 12 h ahead and T1 (the phone's) about 60 h.
@@ -69,7 +70,14 @@ phone before locking** (a watcher, or a file the user saves). Otherwise a lost p
 1. **Reversed swap between two desktop-style nodes. Done 2026-12-23.** The first locker switched off at 75 moments of a
    swap, for 10 minutes to 3 weeks (750 runs, simulated): always both paid or both refunded. On real regtest nodes, from
    an offer in the book, with the first locker switched off and restarted while its coins were locked.
-2. **Engine in the app**, the same tests with the app killed. No real coins.
+2. **Engine in the app. Done 2026-12-23, test networks only, no screens yet.** The node the app already ran to find
+   offers (`crates/dex-mobile/src/peers.rs`) is, on a test network, a whole dexd: chains, wallet, swaps. The app asks it
+   with dexd's own method names (`dex_swaps_json`, `crates/dex-mobile/src/swaps.rs`), and `swaps.take` always locks first.
+   In the background it keeps running only while a swap is unfinished. Tested as a separate process on real regtest
+   nodes: killed (SIGKILL) 14 times across every step of one swap, which completed; and killed with both sides locked
+   and off for three days, after which both had their own coins back.
+   Still separate from this: the app's own balance and sending code (`chains.rs`, `own.rs`), which should later use the
+   engine too, so that the two can never spend the same coin or follow the chains twice.
 3. **The off-phone refund and the watcher.** Tests: phone destroyed; watcher restarted; fee spike; reorg.
 4. **Screens, a notification and Android's foreground service**, tried on a real phone with the screen off.
 5. **Small real swaps**, LTC with RDD or DIVI. Only then switched on by default.
