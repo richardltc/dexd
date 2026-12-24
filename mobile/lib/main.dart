@@ -1170,6 +1170,70 @@ class _SwapTabState extends State<_SwapTab> {
     _fromAmount.addListener(_limitSend);
     _fromAmount.addListener(_retype);
     _toAmount.addListener(_retype);
+    _fromAmount.addListener(_keepQuote);
+  }
+
+  Timer? _quoteTimer;
+
+  /// What the quote shown (or being asked for) is for: the amount, the coins and the offers there are.
+  String _quoteFor = '';
+  String? _quoteNote;
+  bool _quoteFailed = false;
+  DateTime _quoteAsked = DateTime(0);
+
+  /// "Swap now": keeps "You get" at what the offers give for what is typed, as the phone's own dexd works it out, so it
+  /// is what the review will say. Asked again only when the amount, the coins or the offers change.
+  void _keepQuote() {
+    if (_mode != _SwapMode.now) return;
+    final send = parseAmount(_fromAmount.text);
+    final (from, to) = (_fromCoin, _toCoin);
+    final ids = [
+      for (final o in widget.offers)
+        if (o.giveCoin == to && o.getCoin == from) '${o.orderId}:${o.giveUnits}',
+    ]..sort();
+    final key = send == null || ids.isEmpty ? '' : '$send $from $to ${ids.join(' ')}';
+    final again = _quoteFailed && DateTime.now().difference(_quoteAsked).inSeconds >= 15;
+    if (key == _quoteFor && !again) return;
+    _quoteTimer?.cancel();
+    _quoteFor = key;
+    _quoteFailed = false;
+    _toAmount.clear(); // never an old answer beside a new amount
+    setState(() => _quoteNote = key.isEmpty ? null : 'Working out what you get…');
+    if (key.isEmpty) return;
+    _quoteTimer = Timer(const Duration(milliseconds: 400), () async {
+      _quoteAsked = DateTime.now();
+      String note;
+      var get = '';
+      var failed = false;
+      try {
+        final q = await callSwaps('swap.quote', {'give': '${formatUnits(send!)} $from', 'get': to}) as Map<String, dynamic>;
+        final gets = BigInt.from(q['get_units'] as int);
+        get = formatUnits(gets);
+        note = quoteNote(send, BigInt.from(q['give_units'] as int), gets, from, to);
+      } on SwapError catch (e) {
+        note = e.message.isEmpty ? 'No price right now.' : '${e.message[0].toUpperCase()}${e.message.substring(1)}${e.message.endsWith('.') ? '' : '.'}';
+        failed = true;
+      }
+      if (!mounted || key != _quoteFor || _mode != _SwapMode.now) return;
+      _toAmount.text = get;
+      setState(() {
+        _quoteNote = note;
+        _quoteFailed = failed;
+      });
+    });
+  }
+
+  void _setMode(_SwapMode mode) {
+    if (mode == _mode) return;
+    _quoteTimer?.cancel();
+    _quoteFor = '';
+    _quoteFailed = false;
+    _toAmount.clear();
+    setState(() {
+      _mode = mode;
+      _quoteNote = null;
+    });
+    _keepQuote();
   }
 
   /// The most that can be sent: the wallet's balance. A coin still being checked may show too little for now, so the
@@ -1196,7 +1260,9 @@ class _SwapTabState extends State<_SwapTab> {
     super.didUpdateWidget(old);
     // a balance can go down: after the frame, as changing the text rebuilds
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _limitSend();
+      if (!mounted) return;
+      _limitSend();
+      _keepQuote();
     });
   }
 
@@ -1259,6 +1325,7 @@ class _SwapTabState extends State<_SwapTab> {
       _toAmount.clear();
     });
     _limitSend();
+    _keepQuote();
   }
 
   /// "Swap now": every swap the offers make possible for the coin being sent, or the others when there are none.
@@ -1360,7 +1427,7 @@ class _SwapTabState extends State<_SwapTab> {
               ...rows('Offering $_toCoin for your $_fromCoin', take),
               Align(
                 alignment: AlignmentDirectional.centerStart,
-                child: TextButton(onPressed: () => setState(() => _mode = _SwapMode.now), child: const Text('Swap now instead')),
+                child: TextButton(onPressed: () => _setMode(_SwapMode.now), child: const Text('Swap now instead')),
               ),
             ],
           ],
@@ -1371,6 +1438,7 @@ class _SwapTabState extends State<_SwapTab> {
 
   @override
   void dispose() {
+    _quoteTimer?.cancel();
     _fromAmount.dispose();
     _toAmount.dispose();
     super.dispose();
@@ -1386,6 +1454,7 @@ class _SwapTabState extends State<_SwapTab> {
       _toAmount.text = oldFromText;
     });
     _limitSend();
+    _keepQuote();
   }
 
   void _selectFrom(String coin) {
@@ -1401,6 +1470,7 @@ class _SwapTabState extends State<_SwapTab> {
       _fromCoin = coin;
     });
     _limitSend();
+    _keepQuote();
   }
 
   void _selectTo(String coin) {
@@ -1413,6 +1483,7 @@ class _SwapTabState extends State<_SwapTab> {
       _toCoin = coin;
     });
     _limitSend();
+    _keepQuote();
   }
 
   void _onPrimaryAction() {
@@ -1597,7 +1668,7 @@ class _SwapTabState extends State<_SwapTab> {
             ButtonSegment(value: _SwapMode.offer, label: Text('Set my rate')),
           ],
           selected: {_mode},
-          onSelectionChanged: (sel) => setState(() => _mode = sel.first),
+          onSelectionChanged: (sel) => _setMode(sel.first),
         ),
         const SizedBox(height: 16),
         Stack(
@@ -1616,10 +1687,19 @@ class _SwapTabState extends State<_SwapTab> {
                 const SizedBox(height: 20),
                 _CoinAmountCard(
                   label: 'You get',
-                  meta: toMetaWidget,
+                  meta: _mode == _SwapMode.now && matching.isNotEmpty
+                      ? Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Semantics(liveRegion: true, child: Text(_quoteNote ?? 'Enter what you send to see what you get.', style: smallStyle)),
+                            toMetaWidget,
+                          ],
+                        )
+                      : toMetaWidget,
+                  readOnly: _mode == _SwapMode.now,
                   coin: _toCoin,
                   controller: _toAmount,
-                  hint: _mode == _SwapMode.now ? 'Quoted automatically' : '0.0',
+                  hint: '0.0',
                   onCoinChanged: _selectTo,
                 ),
               ],
@@ -1747,8 +1827,11 @@ class _CoinAmountCard extends StatelessWidget {
     required this.controller,
     required this.hint,
     required this.onCoinChanged,
+    this.readOnly = false,
   });
 
+  /// Shown, not typed: what a quote gives.
+  final bool readOnly;
   final String label;
   final Widget meta;
   final String coin;
@@ -1797,6 +1880,7 @@ class _CoinAmountCard extends StatelessWidget {
                 Expanded(
                   child: TextField(
                     controller: controller,
+                    readOnly: readOnly,
                     inputFormatters: [_amountOnly],
                     keyboardType: const TextInputType.numberWithOptions(decimal: true),
                     textAlign: TextAlign.end,

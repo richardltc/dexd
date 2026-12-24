@@ -34,6 +34,11 @@ void main() {
     expect(rateWords(BigInt.zero, coins('1'), 'DIVI', 'LTC'), '');
   });
 
+  test('a quote says its rate, and what it leaves unused', () {
+    expect(quoteNote(coins('575'), coins('575'), coins('5'), 'RDD', 'DIVI'), '1 DIVI = 115 RDD, before network fees.');
+    expect(quoteNote(coins('600'), coins('575'), coins('5'), 'RDD', 'DIVI'), 'Uses 575 of your 600 RDD. 1 DIVI = 115 RDD, before network fees.');
+  });
+
   test('the swaps on offer: added up, with the best rate, the coin being sent first', () {
     final all = swapOptions([
       offer('RDD', '520', 'DIVI', '5'),

@@ -85,6 +85,13 @@ String rateWords(BigInt num, BigInt den, String send, String get) {
   return '1 $a = ${formatUnits((value + step ~/ BigInt.two) ~/ step * step)} $b';
 }
 
+/// Under "You get" in "Swap now": the rate of a quote, and how much of what was typed it leaves unused.
+String quoteNote(BigInt typed, BigInt give, BigInt get, String send, String receive) {
+  final rate = '${rateWords(get, give, send, receive)}, before network fees.';
+  if (give >= typed) return rate;
+  return 'Uses ${formatUnits(give)} of your ${formatUnits(typed)} $send. $rate';
+}
+
 /// Rounds a SUGGESTED amount so it reads easily: whole coins from 100, two decimals from 1, four figures below that.
 BigInt tidyAmount(BigInt units) {
   final one = BigInt.from(100000000);

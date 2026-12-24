@@ -121,6 +121,17 @@ pub(crate) fn plan(taken: Side, orders: &[Candidate], target: Target) -> Plan {
     Plan { fills, give: give_total, get: get_total, complete }
 }
 
+/// The least that must be given for any of `orders` to be taken: many can only be taken whole.
+fn least_give(taken: Side, orders: &[Candidate]) -> Option<u64> {
+    orders
+        .iter()
+        .filter_map(|o| match taken {
+            Side::Sell => o.price.quote_for_base(Amount(o.min_base), Rounding::Up).map(|a| a.0),
+            Side::Buy => Some(o.min_base),
+        })
+        .min()
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct QuoteFill {
     pub order_id: String,
@@ -248,7 +259,11 @@ impl Node {
         let cands: Vec<Candidate> = orders.iter().filter_map(|o| Some(Candidate { base_amount: o.body.base_amount, min_base: min_take(o)?, price: price_of(o)? })).collect();
         let planned = plan(taken, &cands, target);
         if planned.fills.is_empty() {
-            return Err(DexError::new(ErrorCode::NotEnoughLiquidity, format!("no orders can fill {give} for {get} right now")));
+            let least = match target {
+                Target::Give(_) => least_give(taken, &cands).map(|l| format!(": the smallest offer needs {} {give_coin}", Amount(l).format(give_coin.decimals()))),
+                Target::Get(_) => None,
+            };
+            return Err(DexError::new(ErrorCode::NotEnoughLiquidity, format!("no orders can fill {give} for {get} right now{}", least.unwrap_or_default())));
         }
         if lock_first {
             self.check_lock_first_size((give_coin, planned.give), (get_coin, planned.get))?;
@@ -482,6 +497,19 @@ mod tests {
         assert!(!p.complete);
         let p = plan(Side::Sell, &[cand(1, 100, 50, 5, 1)], Target::Get(10));
         assert!(p.fills.is_empty(), "10 is under the order's minimum of 50");
+    }
+
+    #[test]
+    fn the_least_to_give_is_enough_and_one_unit_less_is_not() {
+        // whole offers only, one of them at a price that does not divide evenly
+        let orders = vec![cand(1, 500, 500, 115, 1), cand(2, 7, 7, 1001, 2)];
+        for taken in [Side::Sell, Side::Buy] {
+            let least = least_give(taken, &orders).unwrap();
+            assert!(!plan(taken, &orders, Target::Give(least)).fills.is_empty());
+            assert!(plan(taken, &orders, Target::Give(least - 1)).fills.is_empty());
+        }
+        assert_eq!(least_give(Side::Sell, &orders), Some(3504));
+        assert_eq!(least_give(Side::Sell, &[]), None);
     }
 
     #[test]

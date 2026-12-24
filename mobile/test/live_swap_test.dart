@@ -100,7 +100,10 @@ void main() {
     await tester.drag(list, const Offset(0, 1500));
     await until('the offer', () => shows('Available: '));
     await tester.enterText(find.byType(TextField).first, '5');
-    await live();
+    // what comes back is shown at once, not only in the review
+    String getting() => tester.widget<TextField>(find.byType(TextField).at(1)).controller!.text;
+    await until('what 5 LTC gives', () => getting().isNotEmpty);
+    expect(shows(', before network fees.'), isTrue);
     await picture('amount');
 
     // the usual rate and other people's offers, for setting your own
@@ -126,6 +129,7 @@ void main() {
     for (var turn = 0;; turn++) {
       await tester.tap(find.text('Review swap'));
       await until('a price', () => shows('Start swap (') || shows('Get a new price'));
+      if (shows('Start swap (')) expect(shows('${getting()} BTC'), isTrue, reason: 'the review gives what the Swap page said');
       if (turn == 0) await picture('review');
       if (shows('Start swap (')) {
         await tester.tap(find.textContaining('Start swap ('));

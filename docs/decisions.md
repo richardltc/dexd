@@ -851,3 +851,9 @@ Follows `docs/pairing-proposal.md` and the choices of the same day. What exists 
 - **Reported by Kay (tester):** with 500 RDD to swap, it was not clear that nobody offered DIVI, what else could be swapped, or what a normal rate would be.
 - **Built, in dexd's page and the phone app (user):** a plain notice when nobody offers the chosen swap; a list of every swap on offer for the coin being sent; and, under "Set my rate", the usual rate, your own rate, a warning when they are more than 10% apart, and other people's offers. The usual rate comes from other people's offers, or in dexd from the outside price sites if the owner switched them on. The phone asks no price site.
 - **Also fixed:** the Swap page did not ask to hear offers itself (only Home did); the price of an offer was worked out with floating-point numbers, and is now exact to 8 decimals and never rounded against the person making it; changing a coin clears the amounts.
+
+## 2026-12-24: the phone's Swap page shows what you get as you type
+
+- **Reported by the user:** sending RDD for DIVI, "You get" only said "Quoted automatically"; the amount appeared after "Review swap".
+- **Built:** "You get" is filled in from the phone's own `swap.quote`, the same answer the review shows, and asked again only when the amount, the coins or the offers change. It cannot be typed in under "Swap now". Below it: the rate, and how much of the amount is left unused.
+- **Too little for any offer:** the error 1305 of `swap.quote` now names the least amount that can be given (many offers can only be taken whole). dexd's own page shows the same message.
