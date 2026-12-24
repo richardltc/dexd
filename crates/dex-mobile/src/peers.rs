@@ -22,6 +22,12 @@ use tokio::runtime::Runtime;
 const TARGET_PEERS: usize = 4;
 const MAX_INBOUND: usize = 8;
 const MAX_CONNECTIONS: usize = 24;
+/// The dexds asked first to watch a swap with real coins, before any others the peer network names. Both run on the
+/// project's main server for now (docs/spec/09-phone-swaps.md).
+const WATCHERS: [&str; 2] = [
+    "/ip4/172.237.100.109/tcp/7651/p2p/12D3KooWCQhL3Mb41r2ezwEgaLh9oPykn2gWzSJ6XUyqgvjSpta7",
+    "/ip4/172.237.100.109/tcp/7653/p2p/12D3KooWBVwgbWRpawgBEHXfAbd4S8nxU7wuFNv13X2A3PtR1WrX",
+];
 const PAIRS: [&str; 6] = ["BTC-DIVI", "BTC-LTC", "BTC-RDD", "DIVI-LTC", "DIVI-RDD", "LTC-RDD"];
 
 /// An offer as the app shows it. Amounts are text, so none is too large for the app's numbers.
@@ -183,7 +189,9 @@ fn start(dir: &Path, network: Network) -> Result<Running, String> {
     runtime.spawn(send_again(Arc::downgrade(&node)));
     let follow = node.clone();
     // a phone can be lost for good: its coins never leave before two other dexds hold its signed refund
-    node.configure_watch(dex_node::WatchSettings { require: true, ..Default::default() });
+    let first = if network == Network::Mainnet { &WATCHERS[..] } else { &[] };
+    let watchers = first.iter().map(|a| dex_net::parse_address(a)).collect::<Result<_, _>>()?;
+    node.configure_watch(dex_node::WatchSettings { require: true, peers: watchers, ..Default::default() });
     // unfinished swaps go on from what was saved, before the app is told anything
     runtime.block_on(node.start_swaps());
     runtime.spawn(async move {
@@ -287,4 +295,21 @@ fn finish(r: Option<Running>) {
     drop(node);
     // waits a moment, so that the database is closed before it can be opened again
     runtime.shutdown_timeout(Duration::from_secs(3));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_watchers_are_two_different_dexds_named_by_peer_id() {
+        let ids: Vec<String> = WATCHERS
+            .iter()
+            .map(|a| {
+                dex_net::parse_address(a).unwrap();
+                a.split_once("/p2p/").expect("a peer id, so nobody else can answer in its place").1.to_string()
+            })
+            .collect();
+        assert_ne!(ids[0], ids[1]);
+    }
 }

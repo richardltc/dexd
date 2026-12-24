@@ -833,3 +833,4 @@ Follows `docs/pairing-proposal.md` and the choices of the same day. What exists 
 - **Size limit (user): about 50 dollars**, in fixed amounts per coin and for all unfinished phone swaps together. See `docs/spec/09-phone-swaps.md`.
 - **Watchers (user): both on the main server**, for the trial only. They do not protect against that server failing while the phone is lost.
 - **`taker_locks_first` stays off by default.** The owner of an offer switches it on.
+- **Set up on 2026-12-24:** the main server's dexd now watches (this needs its four coins switched on, since a watcher reads the chains), and a second dexd there does the same on port 7653. The app has both addresses built in and asks them first. **Open:** port 7653 is not reachable from outside yet, so the phone may be refused for want of a second watcher. The rule of two stays.
