@@ -795,7 +795,7 @@ checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
 
 [[package]]
 name = "dex-chain"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "bitcoin",
  "dex-types",
@@ -807,7 +807,7 @@ dependencies = [
 
 [[package]]
 name = "dex-cli"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "clap",
  "dex-rpc",
@@ -820,7 +820,7 @@ dependencies = [
 
 [[package]]
 name = "dex-gateway"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "async-trait",
  "bitcoin",
@@ -849,7 +849,7 @@ dependencies = [
 
 [[package]]
 name = "dex-mobile"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "dex-chain",
  "dex-net",
@@ -871,7 +871,7 @@ dependencies = [
 
 [[package]]
 name = "dex-net"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "bitcoin",
  "ciborium",
@@ -887,7 +887,7 @@ dependencies = [
 
 [[package]]
 name = "dex-node"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "async-trait",
  "bitcoin",
@@ -915,7 +915,7 @@ dependencies = [
 
 [[package]]
 name = "dex-prices"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "rustls",
  "serde_json",
@@ -927,7 +927,7 @@ dependencies = [
 
 [[package]]
 name = "dex-rpc"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "bitcoin",
  "bytes",
@@ -958,7 +958,7 @@ dependencies = [
 
 [[package]]
 name = "dex-spv"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "async-trait",
  "bitcoin",
@@ -979,7 +979,7 @@ dependencies = [
 
 [[package]]
 name = "dex-store"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "dex-types",
  "redb",
@@ -988,7 +988,7 @@ dependencies = [
 
 [[package]]
 name = "dex-swap"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "async-trait",
  "bitcoin",
@@ -1009,14 +1009,14 @@ dependencies = [
 
 [[package]]
 name = "dex-testnodes"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "dex-types"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -1024,7 +1024,7 @@ dependencies = [
 
 [[package]]
 name = "dex-update"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -1040,7 +1040,7 @@ dependencies = [
 
 [[package]]
 name = "dex-wallet"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "argon2",
  "bip39",
@@ -1059,7 +1059,7 @@ dependencies = [
 
 [[package]]
 name = "dexd"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "clap",
  "dex-net",
