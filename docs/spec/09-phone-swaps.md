@@ -141,5 +141,6 @@ phone's lock **and** the phone is lost before it is next switched on, the refund
 5. A size limit on phone swaps at first: about 50 dollars.
 6. For the first real swaps both watchers run on the user's main server. **What that leaves open:** if that server fails and
    the phone is lost during the same swap, the coins in it are lost. A second host is needed before anyone else uses this.
+   **2026-12-24:** the app now names one watcher on the main server and one on a second host, run by another person.
 
 This replaces the gateway watchtower in [08-mobile-gateway.md](08-mobile-gateway.md).

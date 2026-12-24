@@ -840,3 +840,8 @@ Follows `docs/pairing-proposal.md` and the choices of the same day. What exists 
 - **Removed (user):** the gateway settings, its figures in Activity, the connection at startup and all gateway code in the app and `dex-mobile`. The Rust client is kept only as a test of the gateway (`bins/dex-gateway/tests/client`). The gateway on the server still runs, for older copies of the app; switching it off is a separate decision.
 - **App version (user):** Settings shows the version (that of the dexd inside), a build number and the commit. The build number is the date and hour in UTC, `YYMMDDHH`, so it goes up by itself.
 - **Balances and payments are shown without unlocking (user).** Unlocking is still needed to send, swap, get a new address or see the recovery words. Whoever holds the unlocked phone can see what the wallet holds. Only the phone app does this; dexd on a computer keeps nothing readable. See "One wallet" in `docs/spec/09-phone-swaps.md`.
+
+## 2026-12-24: a watcher on a second server
+
+- **The app's second watcher is now on another person's server** (`152.53.111.201:7651`, dexd 0.2.2), in place of the one on port 7653 of the main server. Both were asked over the internet and said they watch.
+- **The second dexd on the main server is switched off (user)**, so a phone cannot end up with both its watchers on one server. Phone swaps are refused while either server is down, unless the peer network names another watcher.

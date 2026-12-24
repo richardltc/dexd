@@ -22,11 +22,11 @@ use tokio::runtime::Runtime;
 const TARGET_PEERS: usize = 4;
 const MAX_INBOUND: usize = 8;
 const MAX_CONNECTIONS: usize = 24;
-/// The dexds asked first to watch a swap with real coins, before any others the peer network names. Both run on the
-/// project's main server for now (docs/spec/09-phone-swaps.md).
+/// The dexds asked first to watch a swap with real coins, before any others the peer network names. They run on two
+/// servers with different owners, so one failing does not leave a swap unwatched (docs/spec/09-phone-swaps.md).
 const WATCHERS: [&str; 2] = [
     "/ip4/172.237.100.109/tcp/7651/p2p/12D3KooWCQhL3Mb41r2ezwEgaLh9oPykn2gWzSJ6XUyqgvjSpta7",
-    "/ip4/172.237.100.109/tcp/7653/p2p/12D3KooWBVwgbWRpawgBEHXfAbd4S8nxU7wuFNv13X2A3PtR1WrX",
+    "/ip4/152.53.111.201/tcp/7651/p2p/12D3KooWMmtCqcTTqc1ZLs9ssHk41kSubL9TUuoFXf8zGp7NvV6N",
 ];
 const PAIRS: [&str; 6] = ["BTC-DIVI", "BTC-LTC", "BTC-RDD", "DIVI-LTC", "DIVI-RDD", "LTC-RDD"];
 
@@ -316,5 +316,7 @@ mod tests {
             })
             .collect();
         assert_ne!(ids[0], ids[1]);
+        let host = |a: &str| a.split('/').nth(2).unwrap().to_string();
+        assert_ne!(host(WATCHERS[0]), host(WATCHERS[1]), "two servers, so one failing leaves the other");
     }
 }
