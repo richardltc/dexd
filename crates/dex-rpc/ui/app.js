@@ -1448,11 +1448,12 @@ function offerRow(o, onCancel) {
   const taken = o.own && made > left
     ? h("span", { class: "sub" }, `${fmtUnits(made - left, base)} of ${fmtUnits(made, base)} ${base} taken. The amounts here are what is left.`)
     : null;
+  const parts = o.own ? h("span", { class: "sub" }, o.min_base_amount_units < left ? `Can be taken in parts, from ${fmtUnits(o.min_base_amount_units, base)} ${base}.` : "Must be taken whole.") : null;
   const paused = o.own && o.until_cancelled && !o.live;
   const status = paused ? h("span", { class: "tag warn" }, "Paused")
     : o.own && o.until_cancelled ? "Open until you cancel" : `Open until ${when(o.expires_at)}`;
   return h("tr", {},
-    cell("Offer", [h("strong", {}, `${o.side === "sell" ? "Selling" : "Buying"} ${base}`), h("span", { class: "muted" }, ` for ${quote}`), taken], "kind"),
+    cell("Offer", [h("strong", {}, `${o.side === "sell" ? "Selling" : "Buying"} ${base}`), h("span", { class: "muted" }, ` for ${quote}`), taken, parts], "kind"),
     cell("You give", groupText(give), "num"),
     cell("You get", groupText(get), "num"),
     cell("Price", groupText(`${plainPrice(o.price)} ${quote} per ${base}`), "num"),
@@ -1553,7 +1554,7 @@ async function viewMarkets() {
   const price = h("input", { id: "of-price", inputmode: "decimal", autocomplete: "off", placeholder: "0.0", required: true });
   const leastNote = h("div", { class: "least", "aria-live": "polite" });
   const sideNote = h("p", { class: "muted sidenote", "aria-live": "polite" });
-  const minimum = h("input", { id: "of-min", inputmode: "decimal", autocomplete: "off", placeholder: "no minimum" });
+  const minimum = h("input", { id: "of-min", inputmode: "decimal", autocomplete: "off", placeholder: "all of it" });
   const amountLabel = h("label", { for: "of-amount" });
   const priceLabel = h("label", { for: "of-price" });
   const sellBtn = h("button", { type: "button", class: "seg sell", onclick: () => { side = "sell"; give = sel.pair.split("-")[0]; offerError.replaceChildren(); offerWords(); } });
@@ -2505,6 +2506,16 @@ function offerPrice(send, get, fromIsBase) {
   return fromIsBase ? (get * ONE + send - 1n) / send : (send * ONE) / get;
 }
 
+/** The smallest part of an offer that someone may take, in the pair's first coin: a tenth of it, or more where network fees
+ * would eat a smaller swap (the same least that dexd checks), and never more than the offer. Units and price to 8 decimals. */
+function smallestPart(amount, price, leastBase, leastQuote) {
+  const fromQuote = (leastQuote * 100000000n + price - 1n) / price;
+  const least = leastBase > fromQuote ? leastBase : fromQuote;
+  const tenth = amount / 10n;
+  const part = tenth > least ? tenth : least;
+  return part > 0n && part < amount ? part : amount;
+}
+
 async function viewQuickSwap() {
   const coins = (S.coins ?? []).map((c) => c.coin).filter(Boolean);
   if (coins.length < 2) coins.push("LTC", "RDD", "BTC", "DIVI");
@@ -2550,6 +2561,10 @@ async function viewQuickSwap() {
   const noneBox = h("div", { role: "status" }); // "nobody offers this right now", where it cannot be missed
   const optionsBox = h("section", { class: "card qs-more" }); // Swap now: what else can be had for the coin being sent
   const rateBox = h("section", { class: "card qs-more" }); // Set my rate: the usual rate, and yours
+  const partsOn = h("input", { type: "checkbox", id: "qs-parts", checked: true });
+  const partsNote = h("p", { class: "muted qs-basis", "aria-live": "polite" });
+  const partsBox = h("section", { class: "card qs-more" }, // Set my rate: whether the offer can be split
+    h("label", { class: "check", for: "qs-parts" }, partsOn, h("span", {}, "Let people take part of this offer")), partsNote);
   const othersBox = h("section", { class: "card qs-more" }); // Set my rate: other people's offers on these coins
   const errorBoxSlot = h("div", {});
   const quoteSlot = h("div", { class: "qs-quote" });
@@ -2585,10 +2600,41 @@ async function viewQuickSwap() {
     drawQuote();
     showShares();
     drawRate();
+    drawParts();
   }
   slider.addEventListener("input", () => setShare(Number(slider.value), true));
   fromAmt.addEventListener("input", amountChanged);
   toAmt.addEventListener("input", amountChanged);
+  partsOn.addEventListener("change", () => drawParts());
+  /** The offer as typed, in the pair's first coin, with its price and the smallest part (null: not two amounts yet). */
+  function typedOffer() {
+    const pair = pairOf(fromCoin, toCoin);
+    const fromIsBase = fromCoin === pair.split("-")[0];
+    const send = toScaled(fromAmt.value), get = toScaled(toAmt.value);
+    if (!send || !get) return null;
+    const price = offerPrice(send, get, fromIsBase), amount = fromIsBase ? send : get;
+    if (price <= 0n) return { fromIsBase, amount, price, part: amount };
+    const v = books.get(pair);
+    const least = (units, coin) => BigInt(units ?? 0) * 10n ** BigInt(8 - (DECIMALS[coin] ?? 8));
+    const [base, quoteCoin] = pair.split("-");
+    const part = partsOn.checked ? smallestPart(amount, price, least(v?.least_base_units, base), least(v?.least_quote_units, quoteCoin)) : amount;
+    return { fromIsBase, amount, price, part };
+  }
+  function drawParts() {
+    partsBox.hidden = mode !== "offer";
+    if (partsBox.hidden) return;
+    const o = typedOffer();
+    let text;
+    if (!partsOn.checked) text = "Someone has to take all of it in one swap, so fewer people can.";
+    else if (!o || o.price <= 0n) text = "The smallest part is a tenth of your offer. What is left stays on offer.";
+    else if (o.part === o.amount) text = "This offer is too small to split: network fees would take too much of each part.";
+    else {
+      const other = (o.part * o.price) / 100000000n;
+      const [gives, gets] = o.fromIsBase ? [o.part, other] : [other, o.part];
+      text = `Someone can take as little as ${roughUnits(gives, fromCoin)} ${fromCoin} for ${roughUnits(gets, toCoin)} ${toCoin}. What is left stays on offer. You pay network fees for each part taken.`;
+    }
+    if (partsNote.textContent !== text) partsNote.textContent = text;
+  }
   /** Brings the buttons, slider and note in line with the amount typed and what is free. */
   function showShares() {
     const max = sendMax();
@@ -2801,6 +2847,7 @@ async function viewQuickSwap() {
     showShares();
     drawOptions();
     drawRate();
+    drawParts();
     drawOthers();
   }
 
@@ -2928,7 +2975,10 @@ async function viewQuickSwap() {
       }
       cta.disabled = true;
       try {
-        const made = await rpc("orders.create", { pair, side, amount, price: fmtScaled(price) });
+        const params = { pair, side, amount, price: fmtScaled(price) };
+        const { part, amount: all } = typedOffer();
+        if (part < all) params.min_amount = fmtScaled(part);
+        const made = await rpc("orders.create", params);
         errorBoxSlot.replaceChildren(h("div", { class: "alert ok" }, made.summary, " ", h("a", { href: "#/offers" }, "See my offers")));
       } catch (e) {
         errorBoxSlot.replaceChildren(errorBox(e));
@@ -2953,6 +3003,7 @@ async function viewQuickSwap() {
         toMeta)),
     noneBox,
     rateBox,
+    partsBox,
     h("div", { class: "qs-summary" },
       h("div", { class: "qs-summary-row" }, dirText, modeHint)),
     cta,

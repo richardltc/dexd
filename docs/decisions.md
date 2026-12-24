@@ -857,3 +857,9 @@ Follows `docs/pairing-proposal.md` and the choices of the same day. What exists 
 - **Reported by the user:** sending RDD for DIVI, "You get" only said "Quoted automatically"; the amount appeared after "Review swap".
 - **Built:** "You get" is filled in from the phone's own `swap.quote`, the same answer the review shows, and asked again only when the amount, the coins or the offers change. It cannot be typed in under "Swap now". Below it: the rate, and how much of the amount is left unused.
 - **Too little for any offer:** the error 1305 of `swap.quote` now names the least amount that can be given (many offers can only be taken whole). dexd's own page shows the same message.
+
+## 2026-12-24: offers made on the Swap page can be taken in parts
+
+- **Reported by the user:** on the phone, 228 RDD could not take part of an offer of 5 DIVI for 575 RDD. The Swap page never gave a smallest part, and `orders.create` without `min_amount` means the whole offer.
+- **Decision (user):** "Set my rate" has a tick box, "Let people take part of this offer", on by default. The smallest part is a tenth of the offer, or more where network fees would be over a tenth of a smaller swap (the least of 2026-12-16). Unticked, the offer must be taken whole. My Offers says which it is.
+- **Unchanged:** the RPC default (`min_amount` left out means the whole amount), and offers that already exist.
