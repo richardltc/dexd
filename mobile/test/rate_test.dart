@@ -26,4 +26,25 @@ void main() {
     expect(tidyAmount(coins('0.00123456')), coins('0.001235'));
     expect(tidyAmount(BigInt.from(7)), BigInt.from(7));
   });
+
+  test('a rate reads as one coin for at least one of the other', () {
+    expect(rateWords(coins('1095'), coins('10'), 'DIVI', 'RDD'), '1 DIVI = 109.5 RDD');
+    expect(rateWords(coins('10'), coins('1095'), 'RDD', 'DIVI'), '1 DIVI = 109.5 RDD');
+    expect(rateWords(coins('0.0004079'), coins('10'), 'DIVI', 'LTC'), '1 LTC = 24515.8 DIVI');
+    expect(rateWords(BigInt.zero, coins('1'), 'DIVI', 'LTC'), '');
+  });
+
+  test('the swaps on offer: added up, with the best rate, the coin being sent first', () {
+    final all = swapOptions([
+      offer('RDD', '520', 'DIVI', '5'),
+      offer('DIVI', '10', 'RDD', '1150'),
+      offer('DIVI', '4', 'RDD', '440'),
+      offer('DIVI', '0.5', 'LTC', '1'),
+    ], 'RDD');
+    expect([for (final o in all) '${o.send}-${o.get}'], ['RDD-DIVI', 'DIVI-RDD', 'LTC-DIVI']);
+    expect(all.first.count, 2);
+    expect(all.first.units, coins('14'));
+    expect(all.first.rate, '1 DIVI = 110 RDD');
+    expect(swapOptions(const [], 'RDD'), isEmpty);
+  });
 }

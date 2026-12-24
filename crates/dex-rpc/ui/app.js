@@ -2476,6 +2476,35 @@ async function drawSwapBar() {
 
 // ---------------------------------------------------------------- quick swap (mobile-inspired From -> To view)
 
+/** Puts `kids` in a box only when they differ from what it shows, so a refresh neither takes the keyboard's place on a button
+ * nor makes a screen reader say the same thing again. */
+function redrawIn(box, kids) {
+  const next = h("div", {}, kids);
+  if (next.innerHTML !== box.innerHTML) box.replaceChildren(...next.childNodes);
+}
+
+/** A price (second coin per one of the first, scaled by 10^8) in words, turned round when that reads better: a price below 1
+ * becomes "1 LTC = about 24,515.8 DIVI". `short` keeps six figures, for a rate that is only shown as a guide. */
+function rateWords(price, base, quote, short = false) {
+  if (!price || price <= 0n) return "";
+  const six = (v) => {
+    const step = 10n ** BigInt(Math.max(0, v.toString().length - 6));
+    return groupText(fmtScaled(((v + step / 2n) / step) * step));
+  };
+  if (price >= 100000000n) return `1 ${base} = ${short ? six(price) : groupText(fmtScaled(price))} ${quote}`;
+  return `1 ${quote} = about ${six(10n ** 16n / price)} ${base}`;
+}
+
+/** What `amount` (scaled) of one coin comes to in the other at a price, whichever side it is on. */
+const atPrice = (amount, price, isBase) => (isBase ? (amount * price) / 100000000n : (amount * 100000000n) / price);
+
+/** The price to publish for "send this, get that", to 8 decimals. What does not fit is rounded so that the person never gets
+ * less for their coins than they typed. 0n when it is too small to write. */
+function offerPrice(send, get, fromIsBase) {
+  const ONE = 100000000n;
+  return fromIsBase ? (get * ONE + send - 1n) / send : (send * ONE) / get;
+}
+
 async function viewQuickSwap() {
   const coins = (S.coins ?? []).map((c) => c.coin).filter(Boolean);
   if (coins.length < 2) coins.push("LTC", "RDD", "BTC", "DIVI");
@@ -2485,6 +2514,11 @@ async function viewQuickSwap() {
   let balances = [];
   let book = null;
   let quote = null;
+  const pairs = pairsOf(coins);
+  const books = new Map(); // every pair's book, for what else can be swapped
+  let peerCount = null; // other dexds connected (null: not known yet)
+  let trades = []; // finished swaps seen on the network, newest first
+  let asked = false; // other dexds have had a moment to answer with their offers
   // arriving from a Buy, Sell or "Make an offer" link
   if (swapStart) {
     const { from, to, mode: want } = swapStart;
@@ -2513,6 +2547,10 @@ async function viewQuickSwap() {
   const dirText = h("strong", {}, `${fromCoin} → ${toCoin}`);
   const modeHint = h("span", { class: "muted" }, "Takes best available offers");
   const cta = h("button", { type: "button", class: "qs-cta" }, "Review swap");
+  const noneBox = h("div", { role: "status" }); // "nobody offers this right now", where it cannot be missed
+  const optionsBox = h("section", { class: "card qs-more" }); // Swap now: what else can be had for the coin being sent
+  const rateBox = h("section", { class: "card qs-more" }); // Set my rate: the usual rate, and yours
+  const othersBox = h("section", { class: "card qs-more" }); // Set my rate: other people's offers on these coins
   const errorBoxSlot = h("div", {});
   const quoteSlot = h("div", { class: "qs-quote" });
 
@@ -2546,6 +2584,7 @@ async function viewQuickSwap() {
     quote = null;
     drawQuote();
     showShares();
+    drawRate();
   }
   slider.addEventListener("input", () => setShare(Number(slider.value), true));
   fromAmt.addEventListener("input", amountChanged);
@@ -2579,9 +2618,9 @@ async function viewQuickSwap() {
     fromSel.value = fromCoin;
     toSel.value = toCoin;
     dirText.textContent = `${fromCoin} → ${toCoin}`;
-    modeHint.textContent = mode === "now" ? "Takes best available offers" : "Leaves an offer on the book";
+    modeHint.textContent = mode === "offer" ? "Leaves an offer on the book" : nobody() ? "No offers to take" : "Takes best available offers";
     toAmt.placeholder = mode === "now" ? "Quoted automatically" : "0.0";
-    cta.textContent = mode === "now" ? "Review swap" : "Create offer";
+    cta.textContent = mode === "offer" ? "Create offer" : nobody() ? "Set my rate instead" : "Review swap";
     nowBtn.setAttribute("aria-pressed", String(mode === "now"));
     offerBtn.setAttribute("aria-pressed", String(mode === "offer"));
   }
@@ -2605,16 +2644,164 @@ async function viewQuickSwap() {
     const availUnits = fromIsBase ? BigInt(book.offered_quote_units ?? 0) : BigInt(book.offered_base_units ?? 0);
     const yours = fromIsBase ? (book.yours_bid_count ?? 0) : (book.yours_ask_count ?? 0);
     const count = (fromIsBase ? (book.bid_count ?? 0) : (book.ask_count ?? 0)) - yours; // only other people's can be taken
-    if (count > 0) {
-      toMeta.textContent = `Available: ${fmtUnits(availUnits, toCoin)} ${toCoin} (${count} ${count === 1 ? "offer" : "offers"})`;
-    } else if (mode === "now") {
-      const switchLink = h("button", { type: "button", class: "qs-link" }, "Set my rate");
-      switchLink.addEventListener("click", () => { mode = "offer"; quote = null; drawQuote(); syncIcons(); drawMeta(); });
-      if (yours) toMeta.replaceChildren(`No offers from other people for ${fromCoin} → ${toCoin} right now. The ${yours === 1 ? "one offer there is" : `${yours} offers there are`} yours: `, h("a", { href: "#/offers" }, "see My Offers"), ".");
-      else toMeta.replaceChildren(`No offers for ${fromCoin} → ${toCoin} right now. `, switchLink, " to put yours on the book — your coins stay in your wallet until someone takes it.");
-    } else {
-      toMeta.textContent = yours ? `You have ${yours === 1 ? "an offer" : `${yours} offers`} for ${fromCoin} → ${toCoin} already. Your coins stay in your wallet until someone takes it.` : `Be the first to offer ${fromCoin} → ${toCoin}. Your coins stay in your wallet until someone takes it.`;
+    if (count > 0) toMeta.textContent = `Available: ${fmtUnits(availUnits, toCoin)} ${toCoin} (${count} ${count === 1 ? "offer" : "offers"})`;
+    else if (mode === "now") toMeta.textContent = peerCount === 0 ? "Looking for other dexds…" : looking() ? "Looking for offers…" : `No ${toCoin} on offer for ${fromCoin} right now.`;
+    else toMeta.textContent = yours ? `You have ${yours === 1 ? "an offer" : `${yours} offers`} for ${fromCoin} → ${toCoin} already. Your coins stay in your wallet until someone takes it.` : "Your coins stay in your wallet until someone takes your offer.";
+    drawNone(yours);
+  }
+
+  // ---- what other people offer
+
+  /** Other people's offers in one direction: they give `to` and want `from`. `rows` is best first. null while loading. */
+  function offersFor(from, to) {
+    const pair = pairOf(from, to);
+    const v = books.get(pair);
+    if (!v) return null;
+    const [base, quoteCoin] = pair.split("-");
+    const isBase = from === base;
+    const yours = (isBase ? v.yours_bid_count : v.yours_ask_count) ?? 0;
+    return {
+      from, to, base, quoteCoin,
+      rows: (isBase ? v.bids : v.asks).filter((o) => !o.own),
+      count: ((isBase ? v.bid_count : v.ask_count) ?? 0) - yours,
+      units: BigInt((isBase ? v.offered_quote_units : v.offered_base_units) ?? 0),
+    };
+  }
+  /** Nobody else offers the chosen swap, and that is known (not still loading, and there are others to hear from). */
+  function nobody() {
+    return !looking() && peerCount !== 0 && offersFor(fromCoin, toCoin)?.count === 0;
+  }
+  /** Too soon to say that there are no offers: none has been heard at all, and it was only just asked. */
+  function looking() {
+    return !asked && ![...books.values()].some((v) => countOf(v) > 0);
+  }
+  function setMode(m) {
+    mode = m;
+    quote = null;
+    errorBoxSlot.replaceChildren();
+    drawQuote();
+    drawAll();
+  }
+  function choose(from, to) {
+    if (from !== fromCoin) fromAmt.value = "";
+    toAmt.value = "";
+    fromCoin = from;
+    toCoin = to;
+    quote = null;
+    errorBoxSlot.replaceChildren();
+    drawQuote();
+    refreshData().catch(() => {});
+  }
+  function drawNone(yours) {
+    const show = mode === "now" && nobody();
+    redrawIn(noneBox, show ? [h("div", { class: "alert warn" },
+      h("strong", {}, `Nobody is offering ${toCoin} for ${fromCoin} right now.`),
+      h("span", { class: "fix" }, yours ? [`The only ${yours === 1 ? "offer is" : "offers are"} yours: `, h("a", { href: "#/offers" }, "see My Offers"), ". "] : null,
+        "Pick another swap below, or set your own rate and wait for someone to take it."))] : []);
+  }
+
+  /** One swap someone's offers make possible: what it costs, how much there is, and a button to pick it. */
+  function optionRow(o) {
+    const picked = o.from === fromCoin && o.to === toCoin;
+    const best = o.rows[0];
+    return h("li", { class: "hm-route" },
+      h("span", { class: "hm-route-icons", "aria-hidden": "true" }, coinIcon(o.from, 24), "→", coinIcon(o.to, 24)),
+      h("span", { class: "hm-route-text" }, h("strong", {}, `${o.from} → ${o.to}`),
+        h("small", { class: "muted num" }, best ? `${rateWords(toScaled(best.price), o.base, o.quoteCoin)} · ` : "", `up to ${roughUnits(o.units, o.to)} ${o.to}`)),
+      picked ? h("span", { class: "tag ok" }, "Chosen")
+        : h("button", { type: "button", class: "secondary small", "aria-label": `Choose ${o.from} to ${o.to}`, onclick: () => choose(o.from, o.to) }, "Choose"));
+  }
+  function drawOptions() {
+    optionsBox.hidden = mode !== "now";
+    if (optionsBox.hidden) return;
+    const find = (from, tos) => tos.map((to) => offersFor(from, to)).filter((o) => o?.count > 0);
+    const here = find(fromCoin, coins.filter((c) => c !== fromCoin));
+    const loading = looking() || pairs.some((p) => !books.has(p));
+    const kids = [h("h2", {}, `What you can get for ${fromCoin} now`)];
+    if (here.length) kids.push(h("ul", { class: "hm-list" }, here.map(optionRow)));
+    else if (loading) kids.push(h("p", { class: "muted" }, "Looking for offers…"));
+    else if (peerCount === 0) kids.push(h("p", { class: "muted" }, "Looking for other dexds. Their offers show here once dexd finds them."));
+    else {
+      const elsewhere = coins.filter((c) => c !== fromCoin).flatMap((c) => find(c, coins.filter((x) => x !== c)));
+      kids.push(h("p", { class: "muted" }, `Nobody is offering anything for ${fromCoin} right now.`));
+      if (elsewhere.length) kids.push(h("h3", {}, "Other swaps on offer"), h("ul", { class: "hm-list" }, elsewhere.map(optionRow)));
+      else kids.push(h("p", { class: "muted" }, "There are no other offers either."));
     }
+    redrawIn(optionsBox, kids);
+  }
+
+  // ---- setting your own rate
+
+  function drawRate() {
+    rateBox.hidden = mode !== "offer";
+    if (rateBox.hidden) return;
+    const pair = pairOf(fromCoin, toCoin);
+    const [base, quoteCoin] = pair.split("-");
+    const isBase = fromCoin === base;
+    const v = books.get(pair);
+    const usual = v?.suggested_price ? toScaled(v.suggested_price) : null;
+    const send = toScaled(fromAmt.value), get = toScaled(toAmt.value);
+    const kids = [h("h2", {}, "The rate")];
+    if (!v) kids.push(h("p", { class: "muted" }, "Looking for the usual rate…"));
+    else if (!usual) {
+      kids.push(h("p", { class: "muted" }, "No usual rate is known: nobody else has offered these coins for each other. ",
+        S.prices?.enabled ? "The price sites have none either. Check an exchange before you set yours."
+          : [isDevice ? "Check an exchange first." : ["You can ", h("a", { href: "#/settings" }, "switch on outside prices"), " to see one, or check an exchange first."]]));
+    } else {
+      kids.push(h("p", { class: "qs-rate num" }, "Usual rate: ", h("strong", {}, rateWords(usual, base, quoteCoin, true))));
+      const suggested = send ? toScaled(tidyPrice(fmtScaled(atPrice(send, usual, isBase)))) : null;
+      if (suggested) {
+        const use = h("button", { type: "button", class: "secondary small" }, "Use this rate");
+        use.addEventListener("click", () => { toAmt.value = fmtScaled(suggested); amountChanged(); toAmt.focus(); });
+        kids.push(h("p", { class: "qs-rate num" }, `${groupText(fmtScaled(send))} ${fromCoin} is about ${groupText(fmtScaled(suggested))} ${toCoin} `, get === suggested ? null : use));
+      } else kids.push(h("p", { class: "muted" }, `Enter how much ${fromCoin} you send to see what it comes to.`));
+      if (send && get && suggested) {
+        const off = ((get > suggested ? get - suggested : suggested - get) * 100n) / suggested;
+        if (off > 10n) kids.push(h("div", { class: "alert warn", role: "status" }, get > suggested
+          ? `You ask ${off >= 1000n ? "more than 10 times" : `about ${off}% more than`} the usual rate, so nobody may take it.`
+          : `You would get about ${off}% less than the usual rate. Check it before you create the offer.`));
+      }
+      kids.push(h("p", { class: "muted qs-basis" }, "This is ", v.suggested_basis, ". A starting point, not advice."));
+    }
+    if (send && get) {
+      const mine = offerPrice(send, get, isBase);
+      if (mine > 0n) kids.push(h("p", { class: "qs-rate num" }, "Your rate: ", h("strong", {}, rateWords(mine, base, quoteCoin, true))));
+    }
+    const last = trades.find((t) => t.pair === pair);
+    const b = last && toScaled(last.base_amount), q = last && toScaled(last.quote_amount);
+    if (b && q) kids.push(h("p", { class: "muted num qs-basis" }, `Last swap seen: ${rateWords((q * 100000000n) / b, base, quoteCoin, true)}, ${when(last.time)}.`));
+    redrawIn(rateBox, kids);
+  }
+
+  /** Other people's offers on these two coins: the ones competing with yours, and the ones you could take instead. */
+  function drawOthers() {
+    othersBox.hidden = mode !== "offer";
+    if (othersBox.hidden) return;
+    const same = offersFor(toCoin, fromCoin), take = offersFor(fromCoin, toCoin);
+    if (!same || !take) return redrawIn(othersBox, [h("h2", {}, "Other people's offers"), h("p", { class: "muted" }, "Looking for offers…")]);
+    // an offer gives its first coin when it is selling, the second when it is buying
+    const gives = (o, coin, base) => (coin === base ? BigInt(o.base_amount_units) : (BigInt(o.base_amount_units) * toScaled(o.price)) / 100000000n);
+    const rows = (x) => h("ul", { class: "qs-offers num" }, x.rows.slice(0, 5).map((o) => h("li", {},
+      h("span", {}, rateWords(toScaled(o.price), x.base, x.quoteCoin)),
+      h("span", { class: "muted" }, `${roughUnits(gives(o, x.to, x.base), x.to)} ${x.to}`))),
+      x.count > 5 ? h("li", {}, h("span", { class: "muted" }, `and ${x.count - Math.min(5, x.rows.length)} more`)) : null);
+    const kids = [h("h2", {}, "Other people's offers")];
+    if (!same.count && !take.count) kids.push(h("p", { class: "muted" }, peerCount === 0 ? "Looking for other dexds. Their offers show here once dexd finds them." : looking() ? "Looking for offers…" : `None for ${fromCoin} and ${toCoin} right now: yours would be the first.`));
+    if (same.count) kids.push(h("h3", {}, `Also offering ${fromCoin} for ${toCoin}`), rows(same));
+    if (take.count) {
+      const now = h("button", { type: "button", class: "secondary small", onclick: () => setMode("now") }, "Swap now instead");
+      kids.push(h("h3", {}, `Offering ${toCoin} for your ${fromCoin}`), rows(take), h("p", { class: "qs-basis" }, "You could take one of these without waiting. ", now));
+    }
+    redrawIn(othersBox, kids);
+  }
+
+  function drawAll() {
+    syncIcons();
+    drawMeta();
+    showShares();
+    drawOptions();
+    drawRate();
+    drawOthers();
   }
 
   function drawQuote() {
@@ -2649,30 +2836,39 @@ async function viewQuickSwap() {
   async function refreshData() {
     syncIcons();
     const pair = pairOf(fromCoin, toCoin);
-    const [bs, bk] = await Promise.all([
+    if (bookPair !== pair) { book = books.get(pair) ?? null; bookPair = pair; }
+    drawAll();
+    const [bs, bk, peers] = await Promise.all([
       rpc("wallet.balance").catch(() => balances),
       rpc("book.get", { pair, depth: 20 }).catch(() => null),
+      rpc("net.info").then((n) => (n.peers || []).length).catch(() => null),
     ]);
     balances = bs ?? [];
-    if (pair !== pairOf(fromCoin, toCoin)) return; // the coins were changed while this was being fetched
-    book = bk;
-    bookPair = pair;
-    drawMeta();
-    showShares();
+    peerCount = peers;
+    if (bk) books.set(pair, bk);
+    if (pair === pairOf(fromCoin, toCoin)) { // the coins may have been changed while this was being fetched
+      book = bk;
+      bookPair = pair;
+    }
+    drawAll();
+    await Promise.all(pairs.filter((p) => p !== pair).map((p) => rpc("book.get", { pair: p, depth: 20 }).then((v) => books.set(p, v)).catch(() => {})));
+    drawAll();
   }
 
   fromSel.addEventListener("change", () => {
     const next = fromSel.value;
     if (next === toCoin) toCoin = fromCoin;
     fromCoin = next;
+    fromAmt.value = toAmt.value = ""; // an amount of one coin means nothing in another
     quote = null;
     drawQuote();
     refreshData();
   });
   toSel.addEventListener("change", () => {
     const next = toSel.value;
-    if (next === fromCoin) fromCoin = toCoin;
+    if (next === fromCoin) { fromCoin = toCoin; fromAmt.value = ""; }
     toCoin = next;
+    toAmt.value = "";
     quote = null;
     drawQuote();
     refreshData();
@@ -2685,10 +2881,11 @@ async function viewQuickSwap() {
     drawQuote();
     refreshData();
   });
-  nowBtn.addEventListener("click", () => { mode = "now"; quote = null; drawQuote(); syncIcons(); drawMeta(); });
-  offerBtn.addEventListener("click", () => { mode = "offer"; quote = null; drawQuote(); syncIcons(); drawMeta(); });
+  nowBtn.addEventListener("click", () => setMode("now"));
+  offerBtn.addEventListener("click", () => setMode("offer"));
 
   cta.addEventListener("click", async () => {
+    if (mode === "now" && nobody()) return setMode("offer");
     errorBoxSlot.replaceChildren();
     quote = null;
     drawQuote();
@@ -2719,14 +2916,19 @@ async function viewQuickSwap() {
       const fromIsBase = fromCoin === base;
       const side = fromIsBase ? "sell" : "buy";
       const amount = fromIsBase ? send : get;
-      const priceNum = Number(fromIsBase ? get : send) / Number(amount);
-      if (!Number.isFinite(priceNum) || priceNum <= 0) {
-        errorBoxSlot.replaceChildren(h("div", { class: "alert warn" }, "Enter valid positive amounts."));
+      const sendUnits = toScaled(send), getUnits = toScaled(get);
+      if (!sendUnits || !getUnits) {
+        errorBoxSlot.replaceChildren(h("div", { class: "alert warn" }, "Enter both amounts as plain numbers above zero, with at most 8 decimals."));
+        return;
+      }
+      const price = offerPrice(sendUnits, getUnits, fromIsBase);
+      if (price <= 0n) {
+        errorBoxSlot.replaceChildren(h("div", { class: "alert warn" }, "That rate is too small to offer. Check both amounts."));
         return;
       }
       cta.disabled = true;
       try {
-        const made = await rpc("orders.create", { pair, side, amount, price: priceNum.toFixed(8) });
+        const made = await rpc("orders.create", { pair, side, amount, price: fmtScaled(price) });
         errorBoxSlot.replaceChildren(h("div", { class: "alert ok" }, made.summary, " ", h("a", { href: "#/offers" }, "See my offers")));
       } catch (e) {
         errorBoxSlot.replaceChildren(errorBox(e));
@@ -2749,16 +2951,31 @@ async function viewQuickSwap() {
         h("div", { class: "qs-card-label" }, "You get"),
         h("div", { class: "qs-row" }, h("div", { class: "qs-coin" }, toIcon, toSel), toAmt),
         toMeta)),
+    noneBox,
+    rateBox,
     h("div", { class: "qs-summary" },
       h("div", { class: "qs-summary-row" }, dirText, modeHint)),
     cta,
     errorBoxSlot,
-    quoteSlot);
+    quoteSlot,
+    optionsBox,
+    othersBox);
 
-  showShares();
+  drawAll();
   page("Swap", h("h1", {}, "Swap"), h("p", { class: "lead" }, "Pick what you send and what you get — no buy/sell pair math needed."), backupBanner(), body);
-  await refreshData();
+  await refreshData().catch(() => {});
+  // ask to hear every pair's offers: Home does this too, but this may be the first page opened
+  Promise.all(pairs.map((p) => rpc("book.watch", { pair: p }).catch(() => {}))).then(() => refreshData()).catch(() => {});
+  setTimeout(() => { asked = true; drawAll(); }, 6000);
+  rpc("trades.recent", { limit: 1000 }).then((r) => { trades = r.trades || []; drawRate(); }).catch(() => {});
   every(15000, () => refreshData().catch(() => {}));
+  listen("book.subscribe", {}, (n) => {
+    if (n.kind === "missed") return void refreshData().catch(() => {});
+    if (n.kind !== "book") return;
+    books.set(n.pair, n.book);
+    if (n.pair === pairOf(fromCoin, toCoin)) { book = n.book; bookPair = n.pair; }
+    drawAll();
+  });
 }
 
 // ---------------------------------------------------------------- routing

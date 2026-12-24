@@ -39,6 +39,52 @@ Rate? suggestedRate(Iterable<MarketOrder> offers, String send, String get) {
   return null;
 }
 
+/// Someone's offers that make one swap possible now: send [send], get [get].
+class SwapOption {
+  const SwapOption(this.send, this.get, this.count, this.units, this.best);
+
+  final String send;
+  final String get;
+  final int count;
+
+  /// How much of [get] they offer together.
+  final BigInt units;
+
+  /// The offer that gives the most for what is sent.
+  final MarketOrder best;
+
+  String get rate => rateWords(best.giveUnits, best.getUnits, send, get);
+}
+
+/// Every swap that offers make possible, the ones sending [first] at the front.
+List<SwapOption> swapOptions(Iterable<MarketOrder> offers, String first) {
+  final found = <(String, String), SwapOption>{};
+  for (final o in offers) {
+    if (o.giveUnits <= BigInt.zero || o.getUnits <= BigInt.zero) continue;
+    final key = (o.getCoin, o.giveCoin);
+    final had = found[key];
+    final better = had == null || o.giveUnits * had.best.getUnits > had.best.giveUnits * o.getUnits;
+    found[key] = SwapOption(o.getCoin, o.giveCoin, (had?.count ?? 0) + 1, (had?.units ?? BigInt.zero) + o.giveUnits, better ? o : had.best);
+  }
+  final all = found.values.toList();
+  all.sort((a, b) {
+    final front = (a.send == first ? 0 : 1) - (b.send == first ? 0 : 1);
+    return front != 0 ? front : '${a.send}${a.get}'.compareTo('${b.send}${b.get}');
+  });
+  return all;
+}
+
+/// "1 DIVI = 109.5 RDD" for getting [num] of [get] for [den] of [send], turned round so the figure is not below 1. Shown
+/// to six figures.
+String rateWords(BigInt num, BigInt den, String send, String get) {
+  if (num <= BigInt.zero || den <= BigInt.zero) return '';
+  final one = BigInt.from(100000000);
+  final (a, b, value) = num >= den ? (send, get, num * one ~/ den) : (get, send, den * one ~/ num);
+  final digits = value.toString().length;
+  final step = BigInt.from(10).pow(digits > 6 ? digits - 6 : 0);
+  return '1 $a = ${formatUnits((value + step ~/ BigInt.two) ~/ step * step)} $b';
+}
+
 /// Rounds a SUGGESTED amount so it reads easily: whole coins from 100, two decimals from 1, four figures below that.
 BigInt tidyAmount(BigInt units) {
   final one = BigInt.from(100000000);

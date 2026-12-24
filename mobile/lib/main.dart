@@ -91,6 +91,10 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
   /// Offers heard straight from other dexd users, and how many of them this phone is connected to.
   List<MarketOrder> _offers = const [];
   int _dexPeers = 0;
+
+  /// Set for a moment after connecting: the other dexds have not had time to send their offers, so it is too soon to say
+  /// that there are none.
+  Timer? _lookingForOffers;
   /// Why there are none, as the core reports it.
   String? _peersProblem;
   Timer? _peersTimer;
@@ -149,6 +153,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
     _peersTimer?.cancel();
     _stopChains?.cancel();
     _swaps.dispose();
+    _lookingForOffers?.cancel();
     super.dispose();
   }
 
@@ -312,8 +317,15 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       final heard = jsonEncode(result);
       if (heard == _lastHeard) return; // nothing new: leave the screen alone
       _lastHeard = heard;
+      final peers = (result['peers'] as num).toInt();
+      if (_dexPeers == 0 && peers > 0) {
+        _lookingForOffers?.cancel();
+        _lookingForOffers = Timer(const Duration(seconds: 10), () {
+          if (mounted) setState(() => _lookingForOffers = null);
+        });
+      }
       setState(() {
-        _dexPeers = (result['peers'] as num).toInt();
+        _dexPeers = peers;
         _peersProblem = result['problem'] as String?;
         _offers = [
           for (final o in (result['offers'] as List<dynamic>).cast<Map<String, dynamic>>())
@@ -974,6 +986,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
     final pages = <Widget>[
       _SwapTab(
         networkConnected: _dexPeers > 0,
+        looking: _dexPeers == 0 || (_lookingForOffers != null && _offers.isEmpty),
         offers: _offers,
         balances: _confirmedBalances,
         checking: _busy,
@@ -1115,6 +1128,7 @@ String _asOf(int seconds) {
 class _SwapTab extends StatefulWidget {
   const _SwapTab({
     required this.networkConnected,
+    required this.looking,
     required this.offers,
     required this.balances,
     required this.checking,
@@ -1126,6 +1140,9 @@ class _SwapTab extends StatefulWidget {
   });
 
   final bool networkConnected;
+
+  /// No offer has been heard yet, and it is too soon to say that there are none.
+  final bool looking;
   final List<MarketOrder> offers;
   final Map<String, BigInt> balances;
   final Set<String> checking;
@@ -1191,10 +1208,16 @@ class _SwapTabState extends State<_SwapTab> {
   Widget _suggestion(TextStyle? style, TextStyle? link) {
     final rate = suggestedRate(widget.offers, _fromCoin, _toCoin);
     if (rate == null) {
-      return Text('Nobody has offered on these coins yet, so there is nothing to suggest. Check a price on an exchange first.', style: style);
+      if (widget.looking) return Text('Looking for the usual rate…', style: style);
+      return Text('Nobody has offered on these coins yet, so there is no usual rate to show. Check a price on an exchange first.', style: style);
     }
     final send = parseAmount(_fromAmount.text);
-    if (send == null) return Text('Enter what you send to see a suggested amount.', style: style);
+    if (send == null) {
+      return Text(
+        'Usual rate: ${rateWords(rate.num, rate.den, _fromCoin, _toCoin)}. Enter what you send to see what it comes to.',
+        style: style,
+      );
+    }
     final suggested = tidyAmount(rate.amountFor(send));
     if (suggested <= BigInt.zero) return const SizedBox.shrink();
     final typed = parseAmount(_toAmount.text);
@@ -1202,11 +1225,12 @@ class _SwapTabState extends State<_SwapTab> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
+        Text('Usual rate: ${rateWords(rate.num, rate.den, _fromCoin, _toCoin)}', style: style),
         Wrap(
           crossAxisAlignment: WrapCrossAlignment.center,
           spacing: 6,
           children: [
-            Text('Suggested: ${formatUnits(suggested)} $_toCoin', style: style),
+            Text('${formatUnits(send)} $_fromCoin is about ${formatUnits(suggested)} $_toCoin', style: style),
             if (typed != suggested)
               InkWell(
                 onTap: () => _toAmount.text = formatUnits(suggested),
@@ -1214,6 +1238,7 @@ class _SwapTabState extends State<_SwapTab> {
               ),
           ],
         ),
+        if (typed != null) Text('Your rate: ${rateWords(typed, send, _fromCoin, _toCoin)}', style: style),
         Text('From ${rate.basis}. A starting point, not advice.', style: style),
         if (typed != null && percent > BigInt.from(10))
           Text(
@@ -1223,6 +1248,124 @@ class _SwapTabState extends State<_SwapTab> {
             style: style?.copyWith(color: Theme.of(context).colorScheme.error),
           ),
       ],
+    );
+  }
+
+  void _choose(SwapOption o) {
+    setState(() {
+      if (o.send != _fromCoin) _fromAmount.clear();
+      _fromCoin = o.send;
+      _toCoin = o.get;
+      _toAmount.clear();
+    });
+    _limitSend();
+  }
+
+  /// "Swap now": every swap the offers make possible for the coin being sent, or the others when there are none.
+  Widget _options(TextTheme text, TextStyle? small) {
+    final all = swapOptions(widget.offers, _fromCoin);
+    final here = all.where((o) => o.send == _fromCoin).toList();
+    final shown = here.isNotEmpty ? here : all;
+    return Card(
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text('What you can get for $_fromCoin now', style: text.titleSmall?.copyWith(fontWeight: FontWeight.w600)),
+            const SizedBox(height: 6),
+            if (widget.looking)
+              Text('Looking for offers…', style: small)
+            else if (here.isEmpty)
+              Text(
+                'Nobody is offering anything for $_fromCoin right now.${all.isEmpty ? ' There are no other offers either.' : ' Other swaps on offer:'}',
+                style: small,
+              ),
+            if (!widget.looking)
+              for (final o in shown)
+                Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Row(
+                    children: [
+                      _CoinIcon(ticker: o.send, size: 20),
+                      const Icon(Icons.arrow_right_alt, size: 18),
+                      _CoinIcon(ticker: o.get, size: 20),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text('${o.send} to ${o.get}', style: text.bodyMedium?.copyWith(fontWeight: FontWeight.w600)),
+                            Text('${o.rate} · up to ${formatUnits(o.units)} ${o.get}', style: small),
+                          ],
+                        ),
+                      ),
+                      if (o.send == _fromCoin && o.get == _toCoin)
+                        Padding(padding: const EdgeInsets.symmetric(horizontal: 12), child: Text('Chosen', style: small))
+                      else
+                        TextButton(
+                          onPressed: () => _choose(o),
+                          child: Text('Choose', semanticsLabel: 'Choose ${o.send} to ${o.get}'),
+                        ),
+                    ],
+                  ),
+                ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// "Set my rate": what other people offer on these two coins, best first.
+  Widget _others(TextTheme text, TextStyle? small) {
+    List<MarketOrder> best(String give, String get) => widget.offers
+        .where((o) => o.giveCoin == give && o.getCoin == get && o.giveUnits > BigInt.zero && o.getUnits > BigInt.zero)
+        .toList()
+      ..sort((a, b) => (b.giveUnits * a.getUnits).compareTo(a.giveUnits * b.getUnits));
+    final same = best(_fromCoin, _toCoin);
+    final take = best(_toCoin, _fromCoin);
+    List<Widget> rows(String title, List<MarketOrder> list) => [
+          Padding(
+            padding: const EdgeInsets.only(top: 8, bottom: 2),
+            child: Text(title, style: text.bodyMedium?.copyWith(fontWeight: FontWeight.w600)),
+          ),
+          for (final o in list.take(5))
+            Row(
+              children: [
+                Expanded(child: Text(rateWords(o.giveUnits, o.getUnits, o.getCoin, o.giveCoin), style: small)),
+                Text('${formatUnits(o.giveUnits)} ${o.giveCoin}', style: small),
+              ],
+            ),
+          if (list.length > 5) Text('and ${list.length - 5} more', style: small),
+        ];
+    return Card(
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text("Other people's offers", style: text.titleSmall?.copyWith(fontWeight: FontWeight.w600)),
+            if (same.isEmpty && take.isEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text(
+                  widget.looking ? 'Looking for offers…' : 'None for $_fromCoin and $_toCoin right now.',
+                  style: small,
+                ),
+              ),
+            if (same.isNotEmpty) ...rows('Also offering $_fromCoin for $_toCoin', same),
+            if (take.isNotEmpty) ...[
+              ...rows('Offering $_toCoin for your $_fromCoin', take),
+              Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: TextButton(onPressed: () => setState(() => _mode = _SwapMode.now), child: const Text('Swap now instead')),
+              ),
+            ],
+          ],
+        ),
+      ),
     );
   }
 
@@ -1250,6 +1393,11 @@ class _SwapTabState extends State<_SwapTab> {
       if (coin == _toCoin) {
         _toCoin = _fromCoin;
       }
+      if (coin != _fromCoin) {
+        // an amount of one coin means nothing in another
+        _fromAmount.clear();
+        _toAmount.clear();
+      }
       _fromCoin = coin;
     });
     _limitSend();
@@ -1259,7 +1407,9 @@ class _SwapTabState extends State<_SwapTab> {
     setState(() {
       if (coin == _fromCoin) {
         _fromCoin = _toCoin;
+        _fromAmount.clear();
       }
+      if (coin != _toCoin) _toAmount.clear();
       _toCoin = coin;
     });
     _limitSend();
@@ -1432,21 +1582,11 @@ class _SwapTabState extends State<_SwapTab> {
                 'Available: ${formatUnits(availableToUnits)} $_toCoin (${matching.length} ${matching.length == 1 ? 'offer' : 'offers'})',
                 style: smallStyle,
               )
-            : Wrap(
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    spacing: 4,
-                    children: [
-                      Text('No offers for $_fromCoin → $_toCoin right now.', style: smallStyle),
-                      InkWell(
-                        onTap: () => setState(() => _mode = _SwapMode.offer),
-                        child: Text('Set my rate', style: linkStyle),
-                      ),
-                      Text(
-                        '— your coins stay in your wallet until someone takes it.',
-                        style: smallStyle,
-                      ),
-                    ],
-                  );
+            : Text(widget.looking ? 'Looking for offers…' : 'No $_toCoin on offer for $_fromCoin right now.', style: smallStyle);
+    // nothing to take: said where it cannot be missed, and the button does not pretend otherwise
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final warnColor = dark ? const Color(0xFFF2C96B) : const Color(0xFF854D0E); // as on dexd's own page
+    final nobody = _mode == _SwapMode.now && !widget.looking && matching.isEmpty;
 
     return ListView(
       padding: const EdgeInsets.all(16),
@@ -1476,15 +1616,7 @@ class _SwapTabState extends State<_SwapTab> {
                 const SizedBox(height: 20),
                 _CoinAmountCard(
                   label: 'You get',
-                  meta: _mode == _SwapMode.now
-                      ? toMetaWidget
-                      : Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            if (matching.isNotEmpty || !widget.networkConnected) toMetaWidget,
-                            _suggestion(smallStyle, linkStyle),
-                          ],
-                        ),
+                  meta: toMetaWidget,
                   coin: _toCoin,
                   controller: _toAmount,
                   hint: _mode == _SwapMode.now ? 'Quoted automatically' : '0.0',
@@ -1504,6 +1636,45 @@ class _SwapTabState extends State<_SwapTab> {
             ),
           ],
         ),
+        if (_mode == _SwapMode.offer) ...[
+          const SizedBox(height: 16),
+          Card(
+            margin: EdgeInsets.zero,
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text('The rate', style: textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600)),
+                  const SizedBox(height: 6),
+                  _suggestion(smallStyle, linkStyle),
+                ],
+              ),
+            ),
+          ),
+        ],
+        if (nobody) ...[
+          const SizedBox(height: 16),
+          Semantics(
+            liveRegion: true,
+            child: Container(
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(color: dark ? const Color(0xFF352A0D) : const Color(0xFFFDF3D7), borderRadius: BorderRadius.circular(12)),
+              child: Row(
+                children: [
+                  Icon(Icons.info_outline, color: warnColor),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      'Nobody is offering $_toCoin for $_fromCoin right now. Pick another swap below, or look again later.',
+                      style: textTheme.bodyMedium?.copyWith(color: warnColor),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
         const SizedBox(height: 16),
         Card(
           child: Padding(
@@ -1547,10 +1718,16 @@ class _SwapTabState extends State<_SwapTab> {
         ),
         const SizedBox(height: 16),
         FilledButton(
-          onPressed: _onPrimaryAction,
+          onPressed: nobody ? null : _onPrimaryAction,
           style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(48)),
-          child: Text(_mode == _SwapMode.now ? 'Review swap' : 'Create offer'),
+          child: Text(_mode == _SwapMode.offer ? 'Create offer' : nobody ? 'No offers to take' : 'Review swap'),
         ),
+        if (_mode == _SwapMode.offer) ...[
+          const SizedBox(height: 8),
+          Text('This app cannot publish offers yet. To put yours up, use dexd on a computer.', style: smallStyle),
+        ],
+        const SizedBox(height: 16),
+        _mode == _SwapMode.now ? _options(textTheme, smallStyle) : _others(textTheme, smallStyle),
       ],
     );
   }

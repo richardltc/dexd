@@ -845,3 +845,9 @@ Follows `docs/pairing-proposal.md` and the choices of the same day. What exists 
 
 - **The app's second watcher is now on another person's server** (`152.53.111.201:7651`, dexd 0.2.2), in place of the one on port 7653 of the main server. Both were asked over the internet and said they watch.
 - **The second dexd on the main server is switched off (user)**, so a phone cannot end up with both its watchers on one server. Phone swaps are refused while either server is down, unless the peer network names another watcher.
+
+## 2026-12-24: the Swap page says what can be swapped and at what rate
+
+- **Reported by Kay (tester):** with 500 RDD to swap, it was not clear that nobody offered DIVI, what else could be swapped, or what a normal rate would be.
+- **Built, in dexd's page and the phone app (user):** a plain notice when nobody offers the chosen swap; a list of every swap on offer for the coin being sent; and, under "Set my rate", the usual rate, your own rate, a warning when they are more than 10% apart, and other people's offers. The usual rate comes from other people's offers, or in dexd from the outside price sites if the owner switched them on. The phone asks no price site.
+- **Also fixed:** the Swap page did not ask to hear offers itself (only Home did); the price of an offer was worked out with floating-point numbers, and is now exact to 8 decimals and never rounded against the person making it; changing a coin clears the amounts.

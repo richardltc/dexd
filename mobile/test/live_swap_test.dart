@@ -86,14 +86,41 @@ void main() {
     await until('the button for test coins', () => shows('Get test coins'));
     await tester.tap(find.text('Get test coins'));
     await until('the test coins', () => shows('Your balance: ') && !shows('Your balance: 0 '));
-    await tester.tap(find.byType(DropdownButton<String>).last);
+    // nobody offers RDD here: it says so, the button cannot be pressed, and what can be swapped is listed to pick from
+    await until('the other swaps', () => shows('Nobody is offering RDD for LTC right now'));
+    expect(tester.widget<FilledButton>(find.widgetWithText(FilledButton, 'No offers to take')).onPressed, isNull);
+    await until('the offer in the list', () => shows('LTC to BTC'));
+    final list = find.byType(Scrollable).first;
+    final pick = find.bySemanticsLabel('Choose LTC to BTC');
+    await tester.scrollUntilVisible(pick, 150, scrollable: list);
     await live();
-    await tester.tap(find.text('BTC').last);
+    await picture('nobody');
+    await tester.tap(pick);
     await live();
+    await tester.drag(list, const Offset(0, 1500));
     await until('the offer', () => shows('Available: '));
     await tester.enterText(find.byType(TextField).first, '5');
     await live();
     await picture('amount');
+
+    // the usual rate and other people's offers, for setting your own
+    await tester.tap(find.text('Set my rate'));
+    await live();
+    expect(shows('Usual rate: 1 '), isTrue);
+    final use = find.text('Use this');
+    await tester.scrollUntilVisible(use, 150, scrollable: list);
+    await live();
+    await tester.tap(use);
+    await live();
+    expect(shows('Your rate: 1 '), isTrue);
+    await tester.drag(list, const Offset(0, -1500));
+    await live();
+    expect(shows("Other people's offers"), isTrue);
+    await picture('rate');
+    await tester.drag(list, const Offset(0, 1500));
+    await live();
+    await tester.tap(find.text('Swap now'));
+    await live();
 
     // refused with a plain reason until the watchers have been found
     for (var turn = 0;; turn++) {
