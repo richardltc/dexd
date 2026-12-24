@@ -1099,7 +1099,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
               child: Image.asset('assets/coins/dexd.png', width: 26, height: 26),
             ),
             const SizedBox(width: 8),
-            const Text(swapsOn ? 'Test coins' : 'dexd mobile', style: TextStyle(fontWeight: FontWeight.w700)),
+            const Text(testCoins ? 'Test coins' : 'dexd mobile', style: TextStyle(fontWeight: FontWeight.w700)),
           ],
         ),
         actions: [
@@ -1343,7 +1343,7 @@ class _SwapTabState extends State<_SwapTab> {
       return;
     }
     final isOffer = _mode == _SwapMode.offer;
-    if (swapsOn && !isOffer) {
+    if (!isOffer) {
       if (parseAmount(sendText) == null) {
         ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Enter an amount greater than zero.')));
         return;
@@ -1353,7 +1353,7 @@ class _SwapTabState extends State<_SwapTab> {
       return;
     }
     final getText = _toAmount.text.trim();
-    if (isOffer && getText.isEmpty) {
+    if (getText.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Enter how much $_toCoin you want to receive.')),
       );
@@ -1371,7 +1371,7 @@ class _SwapTabState extends State<_SwapTab> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Text(isOffer ? 'Review offer' : 'Review swap', style: tt.titleLarge),
+              Text('Review offer', style: tt.titleLarge),
               const SizedBox(height: 12),
               Card(
                 child: Padding(
@@ -1391,7 +1391,7 @@ class _SwapTabState extends State<_SwapTab> {
                         children: [
                           Text('You get', style: tt.bodyMedium?.copyWith(color: sc.onSurfaceVariant)),
                           Text(
-                            getText.isEmpty ? 'Best available $_toCoin' : '$getText $_toCoin',
+                            '$getText $_toCoin',
                             style: tt.titleMedium?.copyWith(fontWeight: FontWeight.w700),
                           ),
                         ],
@@ -1407,7 +1407,7 @@ class _SwapTabState extends State<_SwapTab> {
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      'Swaps are not available in this app yet',
+                      'Publishing offers is not available in this app yet',
                       style: tt.bodySmall?.copyWith(color: sc.onSurfaceVariant),
                     ),
                   ),
@@ -1419,12 +1419,12 @@ class _SwapTabState extends State<_SwapTab> {
                   Navigator.pop(ctx);
                   ScaffoldMessenger.of(context).showSnackBar(
                     SnackBar(
-                      content: const Text('Swaps are not available in this app yet.'),
+                      content: const Text('Publishing offers is not available in this app yet.'),
                     ),
                   );
                 },
                 style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(48)),
-                child: Text(isOffer ? 'Publish offer' : 'Start swap'),
+                child: const Text('Publish offer'),
               ),
             ],
           ),
@@ -1482,7 +1482,7 @@ class _SwapTabState extends State<_SwapTab> {
             onTap: widget.onOpenWallet,
             child: Text('Receive $_fromCoin', style: linkStyle),
           ),
-        if (swapsOn && (_fromCoin == 'LTC' || _fromCoin == 'BTC') && fromBalance == BigInt.zero)
+        if (testCoins && (_fromCoin == 'LTC' || _fromCoin == 'BTC') && fromBalance == BigInt.zero)
           InkWell(
             onTap: () => unawaited(widget.onTestCoins(_fromCoin)),
             child: Text('Get test coins', style: linkStyle),
@@ -2828,7 +2828,7 @@ class _ActivityTab extends StatelessWidget {
                   child: ListTile(
                     leading: Icon(Icons.shield_outlined),
                     title: Text('No active swaps'),
-                    subtitle: Text(swapsOn ? 'Start one from the Swap tab.' : 'Swapping is not available in this app yet.'),
+                    subtitle: Text('Start one from the Swap tab.'),
                   ),
                 )
               : Column(

@@ -1,4 +1,4 @@
-# Swaps on the phone (approved 2026-12-23; stages 1 to 4 built and tried on a real phone; test coins only)
+# Swaps on the phone (approved 2026-12-23; stages 1 to 4 built and tried on a real phone with test coins; stage 5, small real swaps, begun)
 
 **Build order (user, 2026-12-23):** first, in the desktop dexd, watchers and a longer gap between the refund times
 ([10-swap-watchers.md](10-swap-watchers.md)); then the reversed order for phones described here.
@@ -22,7 +22,8 @@ yes (1) or no (3 and a reason), and on yes sends the ordinary `Propose` with tha
 is exactly what it asked for, from the same peer, once. The rest is the ordinary swap, with the same saved steps,
 deadlines and watchers. Older dexds answer with nothing, and the taker is told the owner cannot do this.
 
-`swaps.take` has `lock_first`; the owner must set `[swaps] taker_locks_first = true`. **Both sides refuse on mainnet.**
+`swaps.take` has `lock_first`; the owner must set `[swaps] taker_locks_first = true`. On mainnet both sides
+refuse more than the size limit below.
 
 Nobody can learn the secret unless the phone itself chooses to claim, while it is awake. Until then a switched-off
 phone only delays things: the maker gets its coins back after T2, and the phone can take its own back after T1, a day
@@ -67,7 +68,9 @@ phone's lock **and** the phone is lost before it is next switched on, the refund
 - Whoever holds the secret can wait and decide whether to finish, as prices move. Today that is the maker; here it is
   the phone. Makers need a setting to accept phone takers, and may want shorter times.
 - A phone whose swap fails waits about two and a half days for its own coins.
-- **Phone swaps start with a size limit.** The amount is still to be decided.
+- **Phone swaps start with a size limit** (user, 2026-12-23): about 50 dollars, as fixed amounts at that day's prices: 0.00106
+  BTC, 1.18 LTC, 2,870,000 RDD, 28,700 DIVI (`most` in `lock_first.rs`). On the phone it covers either side of the swap, and
+  all its unfinished swaps together; the offer's owner checks each swap.
 - A phone that walks away leaves the maker's coins tied up until T2.
 
 ## Stages (each tested on regtest before the next)
@@ -125,7 +128,6 @@ phone's lock **and** the phone is lost before it is next switched on, the refund
 - **The date:** a desktop dexd reads from a checkpoint, up to three months of blocks more than a new wallet needs. A phone
   gives a date, and until its block is known the wallet is "still being read", never empty. The block is worked out from the
   usual time between blocks and then checked against the block's own time, so a chain that ran fast cannot hide a coin.
-- Swaps with real coins are still refused (`BEGINS_A_SWAP`).
 
 ## Decided (user, 2026-12-23)
 
@@ -133,6 +135,8 @@ phone's lock **and** the phone is lost before it is next switched on, the refund
 2. Its refund is kept off the phone before it locks: with a watcher, or in a file the user saves.
 3. No publishing of offers from the phone for now.
 4. Whoever locks second has at least two watchers, and about 48 h between the refund times.
-5. A size limit on phone swaps at first. **Open: how much.**
+5. A size limit on phone swaps at first: about 50 dollars.
+6. For the first real swaps both watchers run on the user's main server. **What that leaves open:** if that server fails and
+   the phone is lost during the same swap, the coins in it are lost. A second host is needed before anyone else uses this.
 
 This replaces the gateway watchtower in [08-mobile-gateway.md](08-mobile-gateway.md).

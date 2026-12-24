@@ -826,3 +826,10 @@ Follows `docs/pairing-proposal.md` and the choices of the same day. What exists 
 - **The gateway is no longer asked about the wallet.** It is left only in Settings; removing it there, and the gateway code in `dex-mobile`, is a later step.
 - **Changed for users:** a restored wallet whose date is not known is read from the newest checkpoint (about three months) and says so, with a "Look for older coins" button that takes a date. Before, the date was guessed from the gateway. A date more than two years back is now followed.
 - **Fault found and fixed, in dexd too:** for up to 10 minutes after a payment was in a block it was still listed as waiting as well, and its change was counted as on its way. What could be spent was right.
+
+## 2026-12-23: first real swaps from the phone
+
+- **Go on to small real swaps now (user):** the app's own security work (signing key, screenshots, Android backups) is postponed, and the swap of over an hour with the phone untouched has not been tried first. If Android stops the app, the watchers finish or refund.
+- **Size limit (user): about 50 dollars**, in fixed amounts per coin and for all unfinished phone swaps together. See `docs/spec/09-phone-swaps.md`.
+- **Watchers (user): both on the main server**, for the trial only. They do not protect against that server failing while the phone is lost.
+- **`taker_locks_first` stays off by default.** The owner of an offer switches it on.

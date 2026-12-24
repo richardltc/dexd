@@ -66,7 +66,8 @@ external = []
 [swaps]
 # Let people who take your offers lock their coins first and hold the swap's secret, with you locking second. Made for
 # phones, which may be switched off at any moment. The one with the secret can wait and see how the price moves before
-# finishing, so only switch it on if you accept that. Test networks only for now: it does nothing on mainnet.
+# finishing, so only switch it on if you accept that. While this is new, real swaps of this kind are
+# limited to about 50 dollars each.
 taker_locks_first = false
 
 [watch]

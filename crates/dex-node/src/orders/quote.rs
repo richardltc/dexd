@@ -160,6 +160,7 @@ pub(crate) struct StoredQuote {
     give_coin: CoinId,
     get_coin: CoinId,
     give_units: u64,
+    get_units: u64,
     expires_at: u64,
     /// `(order id, base units)` of each fill.
     fills: Vec<(OrderId, u64)>,
@@ -193,6 +194,11 @@ fn parse_side(text: &str, what: &str) -> Result<(CoinId, Option<Amount>), DexErr
 impl Node {
     /// Prices a swap: give one coin, get another, one of the two amounts fixed.
     pub async fn swap_quote(self: &Arc<Self>, give: String, get: String) -> Result<Quote, DexError> {
+        self.swap_quote_as(give, get, false).await
+    }
+
+    /// `swap_quote`; with `lock_first`, one that `swap_start_as` would refuse for its size is refused here already.
+    pub async fn swap_quote_as(self: &Arc<Self>, give: String, get: String, lock_first: bool) -> Result<Quote, DexError> {
         let ((give_coin, give_amt), (get_coin, get_amt)) = (parse_side(&give, "give")?, parse_side(&get, "get")?);
         let target = match (give_amt, get_amt) {
             (Some(g), None) => Target::Give(g.0),
@@ -243,6 +249,9 @@ impl Node {
         let planned = plan(taken, &cands, target);
         if planned.fills.is_empty() {
             return Err(DexError::new(ErrorCode::NotEnoughLiquidity, format!("no orders can fill {give} for {get} right now")));
+        }
+        if lock_first {
+            self.check_lock_first_size((give_coin, planned.give), (get_coin, planned.get))?;
         }
         let mut warnings = Vec::new();
         if !planned.complete
@@ -324,7 +333,7 @@ impl Node {
             if q.len() >= MAX_QUOTES {
                 return Err(DexError::new(ErrorCode::SwapNotPossible, "too many quotes are open; wait a minute"));
             }
-            q.insert(quote_id.clone(), StoredQuote { give_coin, get_coin, give_units: planned.give, expires_at, fills: stored });
+            q.insert(quote_id.clone(), StoredQuote { give_coin, get_coin, give_units: planned.give, get_units: planned.get, expires_at, fills: stored });
         }
         Ok(Quote {
             quote_id,
@@ -367,6 +376,10 @@ impl Node {
         }
         if !ws.backup_confirmed {
             return Err(DexError::new(ErrorCode::SwapNotPossible, "confirm your recovery-word backup first (wallet.backup_challenge, then wallet.confirm_backup): swapping with an unbacked wallet risks losing coins for good"));
+        }
+        if lock_first {
+            // of all its swaps together, before the first one begins
+            self.check_lock_first_size((stored.give_coin, stored.give_units), (stored.get_coin, stored.get_units))?;
         }
         for c in self.coins_list().into_iter().filter(|c| c.coin == stored.give_coin.ticker() || c.coin == stored.get_coin.ticker()) {
             if !c.synced && !c.nearly_synced() {

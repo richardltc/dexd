@@ -11,8 +11,8 @@ import 'package:flutter/material.dart';
 
 import 'rust_bridge.dart';
 
-/// Swaps from the app are for test coins only for now; the core refuses them on mainnet too.
-const swapsOn = appNetwork != 'mainnet';
+/// A build for trying things with coins that are worth nothing. With real coins the core keeps swaps small for now.
+const testCoins = appNetwork != 'mainnet';
 
 /// Two dexds must hold the phone's refund before its coins leave (`WANTED` in dexd's watcher).
 const watchersWanted = 2;

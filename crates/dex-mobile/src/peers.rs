@@ -1,8 +1,8 @@
 //! The phone as a dexd: dexd's own node, wallet, light clients, peer network and order book (`dex-node`, `dex-net`), with
 //! no gateway in between. It is the app's only wallet: balances, payments and swaps all choose from the same coins.
 //!
-//! Swaps, in which the phone always locks first (docs/spec/09-phone-swaps.md), are for the test networks only so far. See
-//! `swaps` for what the app can ask.
+//! In a swap the phone always locks first, and with real coins only small amounts (docs/spec/09-phone-swaps.md). See `swaps`
+//! for what the app can ask.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -95,11 +95,6 @@ pub fn use_test_net_json(json: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Swaps from the phone are for test coins only until the later stages of the plan are done.
-pub(crate) fn swaps_allowed(network: Network) -> bool {
-    network != Network::Mainnet
-}
-
 struct Running {
     runtime: Runtime,
     node: Arc<Node>,
@@ -141,7 +136,6 @@ fn start(dir: &Path, network: Network) -> Result<Running, String> {
     let test = TEST_NET.lock().unwrap_or_else(|e| e.into_inner());
     let test = test.as_ref().filter(|_| network != Network::Mainnet);
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().map_err(|e| e.to_string())?;
-    let swaps = swaps_allowed(network);
     // payments and swaps have to go on after the app was killed: kept in a folder and database of their own
     let data_dir = dir.join(format!("dexd-{}", network.name()));
     dex_wallet::fsutil::create_private_dir(&data_dir).map_err(|e| e.to_string())?;
@@ -188,12 +182,10 @@ fn start(dir: &Path, network: Network) -> Result<Running, String> {
     }
     runtime.spawn(send_again(Arc::downgrade(&node)));
     let follow = node.clone();
-    if swaps {
-        // a phone can be lost for good: its coins never leave before two other dexds hold its signed refund
-        node.configure_watch(dex_node::WatchSettings { require: true, ..Default::default() });
-        // unfinished swaps go on from what was saved, before the app is told anything
-        runtime.block_on(node.start_swaps());
-    }
+    // a phone can be lost for good: its coins never leave before two other dexds hold its signed refund
+    node.configure_watch(dex_node::WatchSettings { require: true, ..Default::default() });
+    // unfinished swaps go on from what was saved, before the app is told anything
+    runtime.block_on(node.start_swaps());
     runtime.spawn(async move {
         follow.start_orders().await;
         // asking for a pair's offers needs someone to ask
@@ -252,7 +244,7 @@ pub fn swaps_in_progress() -> usize {
 /// Takes unfinished swaps up again without the app's screens, after Android ended the app and started only its service.
 /// The wallet stays locked: what was signed ahead is enough to finish what had begun.
 pub fn resume(dir: &Path, network: Network) -> Result<(), String> {
-    if !swaps_allowed(network) || RUNNING.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+    if RUNNING.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
         return Ok(());
     }
     drop(node(dir, network)?);

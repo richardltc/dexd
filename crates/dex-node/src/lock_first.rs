@@ -42,9 +42,36 @@ const PROPOSAL_WAIT: Duration = Duration::from_secs(30);
 /// The owner answers within this, so the taker (which waits 30 s) is never left guessing.
 const ANSWER_WITHIN: Duration = Duration::from_secs(15);
 
-/// Tested with test coins only so far. Both sides refuse on mainnet until that changes.
-fn allowed_on(network: Network) -> bool {
-    network != Network::Mainnet
+/// The most that may be at stake with real coins while this is new (user, 2026-12-23): about 50 dollars of each coin at that
+/// day's prices, rounded down. Fixed amounts, so that no price service has to be asked or believed.
+const fn most(coin: CoinId) -> u64 {
+    match coin {
+        CoinId::Btc => 106_000,                  // 0.00106
+        CoinId::Ltc => 118_000_000,              // 1.18
+        CoinId::Rdd => 287_000_000_000_000,      // 2,870,000
+        CoinId::Divi => 2_870_000_000_000,       // 28,700
+        // not swapped by phones yet
+        CoinId::Pec => 0,
+    }
+}
+
+/// How much of `most` this is, in millionths, rounded up. A swap counts for the larger of its two sides.
+fn share(a: (CoinId, u64), b: (CoinId, u64)) -> u128 {
+    let one = |(coin, units): (CoinId, u64)| match most(coin) {
+        0 => u128::MAX / 1_000_000,
+        m => (u128::from(units) * 1_000_000).div_ceil(m.into()),
+    };
+    one(a).max(one(b))
+}
+
+/// May a swap of these two amounts begin while swaps worth `running` (in millionths) are unfinished?
+fn check_size(network: Network, running: u128, gives: (CoinId, u64), gets: (CoinId, u64)) -> Result<(), DexError> {
+    if network != Network::Mainnet || running.saturating_add(share(gives, gets)) <= 1_000_000 {
+        return Ok(());
+    }
+    let text = |(coin, _): (CoinId, u64)| format!("{} {coin}", Amount(most(coin)).format(coin.decimals()));
+    let also = if running > 0 { ", counting the swaps that have not finished" } else { "" };
+    Err(not_possible(format!("swaps from a phone are kept small while they are new: at most {} or {} at a time{also}", text(gives), text(gets))))
 }
 
 /// What the taker asks for. Coin A is the taker's here: it is locked first.
@@ -114,11 +141,21 @@ impl Node {
 
     // ---- the taker
 
+    /// Refuses what would put more at stake than is allowed for now, together with our swaps of this kind still running.
+    pub(crate) fn check_lock_first_size(&self, gives: (CoinId, u64), gets: (CoinId, u64)) -> Result<(), DexError> {
+        let mut running = 0u128;
+        for (_, bytes) in self.store.list_swaps()? {
+            let st = decode_record(&bytes)?.state;
+            if st.role == Role::Maker && !st.phase.is_final() {
+                running = running.saturating_add(share((st.proposal.coin_a, st.proposal.amount_a), (st.proposal.coin_b, st.proposal.amount_b)));
+            }
+        }
+        check_size(self.settings.network, running, gives, gets)
+    }
+
     /// Asks the owner of an offer for a swap in which we lock first. We give coin A.
     pub(crate) async fn take_locking_first(self: &Arc<Self>, owner: PeerId, order_id: SwapId, coin_a: CoinId, coin_b: CoinId, a: Amount, b: Amount) -> Result<SwapInfo, DexError> {
-        if !allowed_on(self.settings.network) {
-            return Err(not_possible("locking first is not switched on for mainnet yet: it has only been tested with test coins"));
-        }
+        self.check_lock_first_size((coin_a, a.0), (coin_b, b.0))?;
         // those who are to keep our refund, in case this device is lost
         self.check_watchers(coin_a, coin_b, Some(owner)).await?;
         let ask = Ask { swap_id: new_swap_id()?, order_id, coin_a, coin_b, amount_a: a.0, amount_b: b.0 };
@@ -218,9 +255,10 @@ impl Node {
     async fn answer_ask(self: &Arc<Self>, from: PeerId, ask: Ask) -> Result<(), (Refusal, String)> {
         use Refusal::*;
         let not_now = |e: DexError| (NotNow, e.message);
-        if !self.lock_first.allow.load(std::sync::atomic::Ordering::Relaxed) || !allowed_on(self.settings.network) {
+        if !self.lock_first.allow.load(std::sync::atomic::Ordering::Relaxed) {
             return Err((Off, "it is not switched on".into()));
         }
+        check_size(self.settings.network, 0, (ask.coin_a, ask.amount_a), (ask.coin_b, ask.amount_b)).map_err(not_now)?;
         // we will lock second, so the same rule about watchers holds as for any swap in which we do
         tokio::time::timeout(ANSWER_WITHIN, self.check_watchers(ask.coin_a, ask.coin_b, Some(from))).await.map_err(|_| (NotNow, "no watchers were found in time".to_string()))?.map_err(not_now)?;
         let env = self.swap_env(ask.coin_a, ask.coin_b).map_err(not_now)?;
@@ -319,7 +357,18 @@ mod tests {
     }
 
     #[test]
-    fn not_on_mainnet_yet() {
-        assert!(!allowed_on(Network::Mainnet) && allowed_on(Network::Regtest));
+    fn real_swaps_are_kept_small_together() {
+        use CoinId::*;
+        let ok = |running, a, b| check_size(Network::Mainnet, running, a, b).is_ok();
+        assert!(ok(0, (Ltc, most(Ltc)), (Rdd, most(Rdd))), "the limit itself is allowed");
+        assert!(!ok(0, (Ltc, most(Ltc) + 1), (Rdd, 1)), "one unit more given");
+        assert!(!ok(0, (Ltc, 1), (Rdd, most(Rdd) + 1)), "or received");
+        assert!(!ok(0, (Ltc, u64::MAX), (Btc, u64::MAX)));
+        let half = share((Ltc, most(Ltc) / 2), (Divi, 1));
+        assert!(ok(half, (Rdd, most(Rdd) / 2), (Ltc, 1)));
+        assert!(!ok(half, (Rdd, most(Rdd) / 2 + most(Rdd) / 1000), (Ltc, 1)), "with one of another coin running");
+        assert!(check_size(Network::Regtest, u128::MAX, (Ltc, u64::MAX), (Rdd, 1)).is_ok(), "test coins have no limit");
+        let e = check_size(Network::Mainnet, 0, (Ltc, u64::MAX), (Rdd, 1)).unwrap_err().message;
+        assert!(e.contains("1.18 LTC") && e.contains("2870000"), "{e}");
     }
 }

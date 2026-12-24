@@ -1,6 +1,6 @@
 //! The app's wallet and swaps: the phone's own dexd (see `peers`), asked with the same method names, and answering with the
 //! same objects, as dexd's JSON-RPC (docs/rpc.md). In a swap the phone always locks first (docs/spec/09-phone-swaps.md),
-//! so it can be switched off or killed at any moment. Swaps are for test networks only for now; the wallet is not.
+//! so it can be switched off or killed at any moment. With real coins the engine keeps its swaps small for now.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -141,7 +141,7 @@ async fn answer(node: Arc<Node>, method: String, p: Params) -> Result<Value, Dex
         "app.state" => state(&node).await,
         "coins.list" => value(node.coins_list()),
         // never the other way round: a phone that locked second could lose its coins by being off
-        "swap.quote" => value(node.swap_quote(p.give, p.get).await?),
+        "swap.quote" => value(node.swap_quote_as(p.give, p.get, true).await?),
         "swap.start" => value(node.swap_start_as(p.quote_id, true).await?),
         "swaps.take" => value(node.swaps_take_as(p.order_id, p.amount, true).await?),
         "swaps.list" => value(node.swaps_list()?),
@@ -152,15 +152,9 @@ async fn answer(node: Arc<Node>, method: String, p: Params) -> Result<Value, Dex
     }
 }
 
-/// What is refused with real coins, before anything is started.
-const BEGINS_A_SWAP: [&str; 3] = ["swap.quote", "swap.start", "swaps.take"];
-
 fn run(dir: &Path, network: Network, request: &str) -> Result<Value, DexError> {
     // nothing of the request is repeated in the error: it may hold the words
     let Request { method, params } = serde_json::from_str(request).map_err(|_| DexError::new(ErrorCode::InvalidParams, "the request is not valid"))?;
-    if !crate::peers::swaps_allowed(network) && BEGINS_A_SWAP.contains(&method.as_str()) {
-        return Err(DexError::new(ErrorCode::SwapNotPossible, "swaps from the phone are not switched on yet: they have only been tested with test coins"));
-    }
     let (node, on) = crate::peers::node(dir, network).map_err(DexError::internal)?;
     let (tell, told) = std::sync::mpsc::channel();
     on.spawn(async move {
@@ -188,16 +182,6 @@ pub fn advance_clocks(dir: &Path, network: Network, secs: u32) -> Result<(), Str
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_swap_with_real_coins_is_refused_and_starts_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        for method in BEGINS_A_SWAP {
-            let v: Value = serde_json::from_str(&call(dir.path(), Network::Mainnet, &json!({ "method": method }).to_string())).unwrap();
-            assert_eq!(v["error"]["code"], ErrorCode::SwapNotPossible as i32, "{v}");
-        }
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "no file was made");
-    }
 
     #[test]
     fn a_bad_request_does_not_repeat_the_words() {

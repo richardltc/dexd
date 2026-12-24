@@ -1364,6 +1364,18 @@ mod tests {
         (Node::new(NodeSettings { data_dir: dir.path().into(), rpc_listen: "127.0.0.1:0".into(), network: Network::Mainnet }, keystore, store), dir)
     }
 
+    #[tokio::test]
+    async fn a_phone_swap_over_the_limit_is_refused_before_anyone_is_asked() {
+        let (n, _d) = mainnet_node();
+        let owner = dex_net::PeerId::random();
+        let take = |ltc| n.take_locking_first(owner, [1; 32], CoinId::Ltc, CoinId::Rdd, Amount(ltc), Amount(1));
+        let e = take(118_000_001).await.unwrap_err();
+        assert!(e.message.contains("1.18 LTC"), "{}", e.message);
+        // within the limit it goes on to the next step, for which this node has no network
+        let e = take(118_000_000).await.unwrap_err();
+        assert!(!e.message.contains("1.18 LTC"), "{}", e.message);
+    }
+
     fn with_min(maker: &Arc<Node>, min: u64, nonce: u64) -> SignedOrder {
         let now = unix_now();
         let body = OrderBody { maker: vec![], pair: "LTC-RDD".into(), side: Side::Sell, base_amount: 100_000_000, min_base_amount: min, price_num: 5, price_den: 1, created_at: now, expires_at: now + 600, nonce };
