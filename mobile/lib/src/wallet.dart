@@ -1,4 +1,4 @@
-import 'gateway_client.dart';
+import 'models.dart';
 import 'rate.dart';
 
 /// The wallet as the phone's own dexd reports it (`app.state`), ready for the screens. The app keeps no list of coins of
@@ -30,7 +30,7 @@ class WalletView {
   final Map<String, String> notes;
 
   /// Newest first, with payments not yet in a block at the top.
-  final List<GatewayTxHistoryItem> history;
+  final List<WalletTx> history;
 
   factory WalletView.fromState(Map<String, dynamic> state) {
     final tips = <String, ChainTip>{};
@@ -41,7 +41,7 @@ class WalletView {
     for (final c in (state['coins'] as List).cast<Map<String, dynamic>>()) {
       final coin = c['coin'] as String;
       final time = (c['time'] as num).toInt();
-      if (time > 0) tips[coin] = ChainTip(height: (c['height'] as num).toInt(), hash: '', merkleRoot: '', time: time);
+      if (time > 0) tips[coin] = ChainTip(height: (c['height'] as num).toInt(), time: time);
       final reading = c['reading_percent'] as num?;
       if (c['state'] != 'synced' || reading != null) busy.add(coin);
       notes[coin] = [
@@ -65,7 +65,7 @@ class WalletView {
     }
     final history = [
       for (final t in (state['transactions'] as List).cast<Map<String, dynamic>>())
-        GatewayTxHistoryItem(
+        WalletTx(
           coin: t['coin'] as String,
           txid: t['txid'] as String,
           height: (t['height'] as num?)?.toInt() ?? 0,
@@ -93,12 +93,12 @@ BigInt signedAmount(String text) {
 }
 
 /// The wallet's transactions with those only just heard of, one line for each.
-List<GatewayTxHistoryItem> withIncoming(List<GatewayTxHistoryItem> history, Iterable<GatewayTxHistoryItem> incoming) {
+List<WalletTx> withIncoming(List<WalletTx> history, Iterable<WalletTx> incoming) {
   final listed = {for (final t in history) '${t.coin}:${t.txid}'};
   return sorted([...incoming.where((t) => !listed.contains('${t.coin}:${t.txid}')), ...history]);
 }
 
-List<GatewayTxHistoryItem> sorted(List<GatewayTxHistoryItem> rows) => rows
+List<WalletTx> sorted(List<WalletTx> rows) => rows
   ..sort((a, b) {
     if ((a.confirmations == 0) != (b.confirmations == 0)) return a.confirmations == 0 ? -1 : 1;
     final byTime = b.timestamp.compareTo(a.timestamp);

@@ -1,4 +1,4 @@
-//! End-to-end test connecting `dex-mobile` (`GatewayChainBackend` + `HttpGatewayClient` +
+//! End-to-end test connecting a gateway client (`GatewayChainBackend` + `HttpGatewayClient` +
 //! `GatewaySwapTransport`) to two live `dex-gateway` servers over localhost HTTP JSON-RPC.
 
 use std::sync::Arc;
@@ -6,12 +6,16 @@ use std::sync::Arc;
 use bitcoin::ScriptBuf;
 use dex_chain::{OutPoint, Tx, TxIn, TxOut, Txid, params};
 use dex_gateway::server::{GatewayState, serve};
-use dex_mobile::{GatewayChainBackend, GatewaySwapTransport, HttpGatewayClient};
 use dex_spv::ChainBackend;
 use dex_spv::header::{Block, BlockHeader, merkle_root};
 use dex_swap::SwapMessage;
 use dex_swap::exec::SwapTransport;
 use dex_types::{Amount, CoinId, Network};
+
+mod client;
+use client::backend::GatewayChainBackend;
+use client::rpc_client::HttpGatewayClient;
+use client::transport::GatewaySwapTransport;
 
 fn coinbase(script: ScriptBuf, value: u64, tag: u8) -> Tx {
     Tx {

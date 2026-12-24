@@ -822,10 +822,10 @@ dependencies = [
 name = "dex-gateway"
 version = "0.2.1"
 dependencies = [
+ "async-trait",
  "bitcoin",
  "clap",
  "dex-chain",
- "dex-mobile",
  "dex-net",
  "dex-spv",
  "dex-swap",
@@ -851,14 +851,11 @@ dependencies = [
 name = "dex-mobile"
 version = "0.2.1"
 dependencies = [
- "async-trait",
- "bitcoin",
  "dex-chain",
  "dex-net",
  "dex-node",
  "dex-spv",
  "dex-store",
- "dex-swap",
  "dex-testnodes",
  "dex-types",
  "dex-wallet",
@@ -867,7 +864,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
  "tracing",
  "zeroize",

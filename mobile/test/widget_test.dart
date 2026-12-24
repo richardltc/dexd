@@ -1,4 +1,5 @@
 import 'package:dex_mobile/main.dart';
+import 'package:dex_mobile/src/rust_bridge.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -40,7 +41,7 @@ void main() {
     await tester.tap(find.text('Activity'));
     await tester.pumpAndSettle();
     expect(find.text('The network'), findsOneWidget);
-    expect(find.text('mobile apps connected'), findsOneWidget);
+    expect(find.text('dexds connected'), findsOneWidget);
     await tester.scrollUntilVisible(find.text('No active swaps'), 200);
     expect(find.text('No active swaps'), findsOneWidget);
     await tester.scrollUntilVisible(find.text('No open offers'), 200);
@@ -48,7 +49,7 @@ void main() {
 
     await tester.tap(find.text('Settings'));
     await tester.pumpAndSettle();
-    expect(find.text('Gateway URL'), findsOneWidget);
-    expect(find.text('Check gateway'), findsOneWidget);
+    expect(find.text('App version'), findsOneWidget);
+    expect(find.text('$appVersion (build $appBuild)'), findsOneWidget);
   });
 }

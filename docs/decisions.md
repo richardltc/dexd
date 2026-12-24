@@ -834,3 +834,8 @@ Follows `docs/pairing-proposal.md` and the choices of the same day. What exists 
 - **Watchers (user): both on the main server**, for the trial only. They do not protect against that server failing while the phone is lost.
 - **`taker_locks_first` stays off by default.** The owner of an offer switches it on.
 - **Set up on 2026-12-24:** the main server's dexd now watches (this needs its four coins switched on, since a watcher reads the chains), and a second dexd there does the same on port 7653. The app has both addresses built in and asks them first. **Open:** port 7653 is not reachable from outside yet, so the phone may be refused for want of a second watcher. The rule of two stays.
+
+## 2026-12-24: no gateway in the app
+
+- **Removed (user):** the gateway settings, its figures in Activity, the connection at startup and all gateway code in the app and `dex-mobile`. The Rust client is kept only as a test of the gateway (`bins/dex-gateway/tests/client`). The gateway on the server still runs, for older copies of the app; switching it off is a separate decision.
+- **App version (user):** Settings shows the version (that of the dexd inside), a build number and the commit. The build number is the date and hour in UTC, `YYMMDDHH`, so it goes up by itself.

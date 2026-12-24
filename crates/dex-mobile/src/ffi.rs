@@ -5,7 +5,7 @@ use std::ffi::{CStr, CString, c_char};
 use std::ptr;
 
 use crate::api::{
-    address_script_hex, check_tips_json, core_version,
+    core_version,
     derive_change_address, derive_receive_address, encode_qr_rows, generate_wallet_words, supported_coins,
     validate_address, wallet_exists, wallet_save_new, wallet_unlock_words,
 };
@@ -43,20 +43,6 @@ pub unsafe extern "C" fn dex_validate_address(
         return 0;
     };
     if validate_address(c, n, a) { 1 } else { 0 }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn dex_check_tips_json(
-    tips_json: *const c_char,
-    single_home_gateway: i32,
-    max_skew: u32,
-) -> *mut c_char {
-    let Some(raw) = (unsafe { from_c_str(tips_json) }) else {
-        return into_c_string(r#"{"swaps_paused":true,"agreed_height":null,"warning":"Null tip input."}"#.into());
-    };
-    let res = check_tips_json(raw, single_home_gateway != 0, max_skew);
-    let json = serde_json::to_string(&res).unwrap_or_else(|_| r#"{"swaps_paused":true}"#.into());
-    into_c_string(json)
 }
 
 /// Generates a fresh BIP39 mnemonic (`12` or `24` words). Caller must free with `dex_string_free`.
@@ -138,27 +124,6 @@ pub unsafe extern "C" fn dex_wallet_unlock_words(
     };
     match wallet_unlock_words(&p, &pw) {
         Ok(words) => into_c_string(words),
-        Err(_) => ptr::null_mut(),
-    }
-}
-
-/// Returns the lowercase hex `script_pubkey` for `address` (or null on failure).
-/// Caller must free with `dex_string_free`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn dex_address_script_hex(
-    coin: *const c_char,
-    network: *const c_char,
-    address: *const c_char,
-) -> *mut c_char {
-    let (Some(c), Some(n), Some(a)) = (
-        unsafe { from_c_str(coin) },
-        unsafe { from_c_str(network) },
-        unsafe { from_c_str(address) },
-    ) else {
-        return ptr::null_mut();
-    };
-    match address_script_hex(&c, &n, &a) {
-        Ok(hex_script) => into_c_string(hex_script),
         Err(_) => ptr::null_mut(),
     }
 }
@@ -282,7 +247,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn c_abi_round_trips_version_coins_and_tip_check() {
+    fn c_abi_round_trips_version_coins_and_addresses() {
         unsafe {
             let v_ptr = dex_core_version();
             assert!(!v_ptr.is_null());
@@ -293,12 +258,6 @@ mod tests {
             let coins: serde_json::Value = serde_json::from_str(CStr::from_ptr(c_ptr).to_str().unwrap()).unwrap();
             assert_eq!(coins.as_array().unwrap().len(), 4);
             dex_string_free(c_ptr);
-
-            let tips = CString::new(r#"[{"gateway":"gw1","height":10,"hash":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]}]"#).unwrap();
-            let res_ptr = dex_check_tips_json(tips.as_ptr(), 1, 2);
-            let res: serde_json::Value = serde_json::from_str(CStr::from_ptr(res_ptr).to_str().unwrap()).unwrap();
-            assert_eq!(res["swaps_paused"], false);
-            dex_string_free(res_ptr);
 
             let w_ptr = dex_generate_words(12);
             assert!(!w_ptr.is_null());

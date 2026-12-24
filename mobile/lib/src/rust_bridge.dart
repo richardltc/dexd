@@ -9,6 +9,13 @@ const appNetwork = String.fromEnvironment('DEX_NETWORK', defaultValue: 'mainnet'
 /// Only in a build for test coins: which nodes to use, as JSON.
 const appTestNet = String.fromEnvironment('DEX_TEST_NET');
 
+/// Which build this is, as `mobile/build.sh` fills it in. The version is the dexd inside it; the build number only goes up.
+const appVersion = String.fromEnvironment('APP_VERSION', defaultValue: 'development');
+const appBuild = String.fromEnvironment('APP_BUILD', defaultValue: '-');
+
+/// The commit it was made from, with a `+` if there were changes not committed yet.
+const appCommit = String.fromEnvironment('APP_COMMIT', defaultValue: '-');
+
 typedef _StringFnNative = Pointer<Uint8> Function();
 typedef _StringFnDart = Pointer<Uint8> Function();
 typedef _GenerateWordsNative = Pointer<Uint8> Function(Uint32);
@@ -41,10 +48,6 @@ typedef _ValidateAddrNative =
     Int32 Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>);
 typedef _ValidateAddrDart =
     int Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>);
-typedef _AddressScriptNative =
-    Pointer<Uint8> Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>);
-typedef _AddressScriptDart =
-    Pointer<Uint8> Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>);
 typedef _ValidateTwoNative = Int32 Function(Pointer<Uint8>, Pointer<Uint8>);
 typedef _ValidateTwoDart = int Function(Pointer<Uint8>, Pointer<Uint8>);
 typedef _QrRowsNative = Pointer<Uint8> Function(Pointer<Uint8>);
@@ -87,7 +90,6 @@ class DexRustCore {
     this._walletSaveNew,
     this._walletUnlockWords,
     this._validateAddress,
-    this._addressScriptHex,
     this._qrRowsJson,
     this._chainsInit,
     this._chainsStop,
@@ -109,7 +111,6 @@ class DexRustCore {
   final _WalletSaveDart _walletSaveNew;
   final _WalletUnlockDart _walletUnlockWords;
   final _ValidateAddrDart _validateAddress;
-  final _AddressScriptDart _addressScriptHex;
   final _QrRowsDart _qrRowsJson;
   final _ValidateTwoDart _chainsInit;
   final void Function() _chainsStop;
@@ -157,11 +158,6 @@ class DexRustCore {
         lib
             .lookup<NativeFunction<_ValidateAddrNative>>('dex_validate_address')
             .asFunction<_ValidateAddrDart>(),
-        lib
-            .lookup<NativeFunction<_AddressScriptNative>>(
-              'dex_address_script_hex',
-            )
-            .asFunction<_AddressScriptDart>(),
         lib
             .lookup<NativeFunction<_QrRowsNative>>('dex_qr_rows_json')
             .asFunction<_QrRowsDart>(),
@@ -292,23 +288,6 @@ class DexRustCore {
       return _withCString(network, (nPtr) {
         return _withCString(address, (aPtr) {
           return _validateAddress(cPtr, nPtr, aPtr) != 0;
-        });
-      });
-    });
-  }
-
-  String? addressScriptHex({
-    required String coin,
-    required String address,
-    String network = appNetwork,
-  }) {
-    return _withCString(coin, (cPtr) {
-      return _withCString(network, (nPtr) {
-        return _withCString(address, (aPtr) {
-          final ptr = _addressScriptHex(cPtr, nPtr, aPtr);
-          if (ptr == nullptr) return null;
-          final hexStr = _readAndFreeCString(ptr, _free);
-          return hexStr.isEmpty ? null : hexStr;
         });
       });
     });

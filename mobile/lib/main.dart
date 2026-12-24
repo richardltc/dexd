@@ -5,7 +5,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import 'src/gateway_client.dart';
+import 'src/models.dart';
 import 'src/rate.dart';
 import 'src/rust_bridge.dart';
 import 'src/swaps.dart';
@@ -45,7 +45,7 @@ class _CoinIcon extends StatelessWidget {
   }
 }
 
-/// Non-custodial Flutter client for dexd (`docs/spec/08-mobile-gateway.md`).
+/// Non-custodial Flutter client for dexd (`docs/spec/09-phone-swaps.md`).
 /// Uses a direct "You send → You get" model instead of buy/sell order-book jargon.
 class DexMobileApp extends StatelessWidget {
   const DexMobileApp({super.key});
@@ -87,7 +87,6 @@ class _HomeShell extends StatefulWidget {
 
 class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
   int _tab = 0;
-  GatewayInfo? _gatewayInfo;
   Map<String, ChainTip> _tips = const {};
   /// Offers heard straight from other dexd users, and how many of them this phone is connected to.
   List<MarketOrder> _offers = const [];
@@ -102,10 +101,6 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
   String _lastWallet = '';
   String? _walletPath;
   String? _settingsPath;
-  String _gatewayUrl = 'http://127.0.0.1:7660';
-  String _webhookUrl = '';
-  String _gatewayPin = '';
-  bool _singleHomeGateway = false;
   bool _walletExists = false;
   bool _backupConfirmed = false;
   /// The recovery words are on screen only after the user asks for them.
@@ -135,9 +130,9 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
   /// locked. Display only: nothing spends from it.
   Map<String, (BigInt, int)> _lastBalances = {};
   String? _lastBalancesPath;
-  List<GatewayTxHistoryItem> _txHistory = const [];
+  List<WalletTx> _txHistory = const [];
   /// Payments seen coming in while a Receive screen was open, not yet in a block. Shown, never counted as money.
-  Map<String, List<GatewayTxHistoryItem>> _incoming = {};
+  Map<String, List<WalletTx>> _incoming = {};
 
   @override
   void initState() {
@@ -195,10 +190,6 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       core?.chainsInit(dir);
       final settingsPath = '$dir/settings.json';
       await _loadLastBalances();
-      String savedUrl = _gatewayUrl;
-      String savedWebhook = _webhookUrl;
-      String savedPin = _gatewayPin;
-      bool savedHome = _singleHomeGateway;
       int savedAutoLock = _autoLockMinutes;
       final savedIndexes = <String, int>{};
       int? savedSince;
@@ -208,12 +199,6 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       if (await settingsFile.exists()) {
         final raw = await settingsFile.readAsString();
         final map = jsonDecode(raw) as Map<String, dynamic>;
-        savedUrl = (map['gateway_url'] as String?)?.trim().isNotEmpty == true
-            ? (map['gateway_url'] as String).trim()
-            : savedUrl;
-        savedWebhook = (map['push_webhook'] as String?) ?? '';
-        savedPin = (map['gateway_pin'] as String?) ?? '';
-        savedHome = (map['single_home_gateway'] as bool?) ?? false;
         savedAutoLock = (map['auto_lock_mins'] as num?)?.toInt() ?? 5;
         savedSince = (map['wallet_since'] as num?)?.toInt();
         savedBackup = (map['backup_confirmed'] as bool?) ?? false;
@@ -244,10 +229,6 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       setState(() {
         _walletPath = walletPath;
         _settingsPath = settingsPath;
-        _gatewayUrl = savedUrl;
-        _webhookUrl = savedWebhook;
-        _gatewayPin = savedPin;
-        _singleHomeGateway = savedHome;
         _autoLockMinutes = savedAutoLock;
         _addressIndexes = savedIndexes;
         _walletSince = savedSince;
@@ -259,22 +240,6 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
           _walletExists = core.walletExists(walletPath);
         }
       });
-      // Automatically connect to a saved remote gateway on startup so offers & availability appear immediately.
-      if (savedUrl.isNotEmpty && savedUrl != 'http://127.0.0.1:7660') {
-        final uri = Uri.tryParse(savedUrl);
-        if (uri != null && uri.hasScheme && uri.host.isNotEmpty) {
-          final client = GatewayClient(endpoint: uri, pin: _gatewayPin);
-          try {
-            final info = await client.info();
-            if (mounted) {
-              _onGatewayUpdated(info);
-            }
-          } catch (_) {
-          } finally {
-            client.close();
-          }
-        }
-      }
     } catch (_) {}
   }
 
@@ -321,10 +286,6 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
     if (path == null) return;
     try {
       await File(path).writeAsString(jsonEncode({
-        'gateway_url': _gatewayUrl,
-        'push_webhook': _webhookUrl,
-        'gateway_pin': _gatewayPin,
-        'single_home_gateway': _singleHomeGateway,
         'auto_lock_mins': _autoLockMinutes,
         'address_indexes': _addressIndexes,
         if (_walletSince != null) 'wallet_since': _walletSince,
@@ -332,21 +293,6 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
         'backup_confirmed': _backupConfirmed,
       }));
     } catch (_) {}
-  }
-
-  Future<void> _saveSettings({
-    required String gatewayUrl,
-    required String webhookUrl,
-    required String gatewayPin,
-    required bool singleHomeGateway,
-  }) async {
-    setState(() {
-      _gatewayUrl = gatewayUrl;
-      _webhookUrl = webhookUrl;
-      _gatewayPin = gatewayPin;
-      _singleHomeGateway = singleHomeGateway;
-    });
-    await _persistSettings();
   }
 
   Future<void> _setAutoLockMinutes(int minutes) async {
@@ -497,14 +443,12 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
     }
   }
 
-  void _onGatewayUpdated(GatewayInfo? info) => setState(() => _gatewayInfo = info);
-
   /// Listens (or stops) for a payment to this coin's receive addresses, and adds what is seen to the list.
   Future<_Heard> _listen(String ticker, bool on) async {
     final reply = await listenInBackground(jsonEncode({'coin': ticker, 'on': on}));
     final rows = [
       for (final t in (reply?['seen'] as List<dynamic>? ?? const []).cast<Map<String, dynamic>>())
-        GatewayTxHistoryItem(
+        WalletTx(
           coin: ticker,
           txid: t['txid'] as String,
           height: 0,
@@ -1077,16 +1021,8 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
         onToggleBiometrics: _setBiometricsEnabled,
         onLockWallet: _lockWallet,
       ),
-      _ActivityTab(gatewayInfo: _gatewayInfo, peers: _dexPeers, problem: _peersProblem, offers: _offers, swaps: _swaps),
-      _SettingsTab(
-        initialUrl: _gatewayUrl,
-        initialWebhook: _webhookUrl,
-        initialPin: _gatewayPin,
-        initialSingleHomeGateway: _singleHomeGateway,
-        initialConnected: _gatewayInfo != null,
-        onSaveSettings: _saveSettings,
-        onConnected: _onGatewayUpdated,
-      ),
+      _ActivityTab(peers: _dexPeers, problem: _peersProblem, offers: _offers, swaps: _swaps),
+      const _SettingsTab(),
     ];
     final connected = _dexPeers > 0;
     final statusColor = connected ? Colors.green.shade600 : Theme.of(context).colorScheme.outline;
@@ -1793,7 +1729,7 @@ class _WalletTab extends StatelessWidget {
   final Map<String, String> notes;
   final Map<String, (BigInt, int)> lastBalances;
   final Set<String> busy;
-  final List<GatewayTxHistoryItem> txHistory;
+  final List<WalletTx> txHistory;
   final Future<void> Function() onRefresh;
   final VoidCallback onLookForOlderCoins;
   final Future<void> Function(String ticker) onNewAddress;
@@ -2502,9 +2438,8 @@ class _DonutPainter extends CustomPainter {
 }
 
 class _NetworkCard extends StatelessWidget {
-  const _NetworkCard({required this.gatewayInfo, required this.peers, required this.offers});
+  const _NetworkCard({required this.peers, required this.offers});
 
-  final GatewayInfo? gatewayInfo;
   final int peers;
   final List<MarketOrder> offers;
 
@@ -2700,19 +2635,11 @@ class _NetworkCard extends StatelessWidget {
                 const SizedBox(width: 8),
                 Expanded(
                   child: statTile(
-                    gatewayInfo != null ? '${gatewayInfo!.watchJobs}' : '—',
-                    gatewayInfo?.watchJobs == 1 ? 'watch job' : 'watch jobs',
+                    '$peers',
+                    peers == 1 ? 'dexd connected' : 'dexds connected',
                   ),
                 ),
               ],
-            ),
-            const SizedBox(height: 8),
-            statTile(
-              gatewayInfo != null ? '${gatewayInfo!.mobileClients}' : '—',
-              gatewayInfo?.mobileClients == 1
-                  ? 'mobile app connected'
-                  : 'mobile apps connected',
-              wide: true,
             ),
           ],
         ),
@@ -2792,9 +2719,8 @@ class _AwaitPaymentState extends State<_AwaitPayment> {
 }
 
 class _ActivityTab extends StatelessWidget {
-  const _ActivityTab({required this.gatewayInfo, required this.peers, required this.problem, required this.offers, required this.swaps});
+  const _ActivityTab({required this.peers, required this.problem, required this.offers, required this.swaps});
 
-  final GatewayInfo? gatewayInfo;
   final int peers;
   final String? problem;
   final List<MarketOrder> offers;
@@ -2815,7 +2741,7 @@ class _ActivityTab extends StatelessWidget {
           ),
         ),
         const SizedBox(height: 16),
-        _NetworkCard(gatewayInfo: gatewayInfo, peers: peers, offers: offers),
+        _NetworkCard(peers: peers, offers: offers),
         if (peers == 0 && problem != null)
           Card(
             margin: const EdgeInsets.only(bottom: 16),
@@ -2865,130 +2791,10 @@ class _ActivityTab extends StatelessWidget {
   }
 }
 
-enum _ConnState { needsCheck, checking, connected, failed }
+class _SettingsTab extends StatelessWidget {
+  const _SettingsTab();
 
-class _SettingsTab extends StatefulWidget {
-  const _SettingsTab({
-    required this.initialUrl,
-    required this.initialWebhook,
-    required this.initialPin,
-    required this.initialSingleHomeGateway,
-    required this.initialConnected,
-    required this.onSaveSettings,
-    required this.onConnected,
-  });
-
-  final String initialUrl;
-  final String initialWebhook;
-  final String initialPin;
-  final bool initialSingleHomeGateway;
-  final bool initialConnected;
-  final Future<void> Function({
-    required String gatewayUrl,
-    required String webhookUrl,
-    required String gatewayPin,
-    required bool singleHomeGateway,
-  }) onSaveSettings;
-  final void Function(GatewayInfo? info) onConnected;
-
-  @override
-  State<_SettingsTab> createState() => _SettingsTabState();
-}
-
-class _SettingsTabState extends State<_SettingsTab> {
-  late final TextEditingController _urlController;
-  late final TextEditingController _webhookController;
-  late final TextEditingController _pinController;
-  late bool _singleHomeGateway;
-  late _ConnState _connState;
-  String? _status;
-  late final String _rustCoreVersion = DexRustCore.tryOpen()?.coreVersion() ?? 'unavailable on host';
-
-  @override
-  void initState() {
-    super.initState();
-    _urlController = TextEditingController(text: widget.initialUrl);
-    _webhookController = TextEditingController(text: widget.initialWebhook);
-    _pinController = TextEditingController(text: widget.initialPin);
-    _singleHomeGateway = widget.initialSingleHomeGateway;
-    _connState = widget.initialConnected ? _ConnState.connected : _ConnState.needsCheck;
-  }
-
-  void _markNeedsCheck() {
-    if (_connState != _ConnState.needsCheck) {
-      setState(() => _connState = _ConnState.needsCheck);
-    }
-  }
-
-  @override
-  void dispose() {
-    _urlController.dispose();
-    _webhookController.dispose();
-    _pinController.dispose();
-    super.dispose();
-  }
-
-  Future<void> _persist() => widget.onSaveSettings(
-        gatewayUrl: _urlController.text.trim(),
-        webhookUrl: _webhookController.text.trim(),
-        gatewayPin: _pinController.text.trim(),
-        singleHomeGateway: _singleHomeGateway,
-      );
-
-  Future<void> _checkGateway() async {
-    setState(() {
-      _connState = _ConnState.checking;
-      _status = null;
-    });
-    final uri = Uri.tryParse(_urlController.text.trim());
-    if (uri == null || !gatewayUrlAllowed(uri)) {
-      setState(() {
-        _connState = _ConnState.failed;
-        _status = '$gatewayUrlRule (for example https://gateway.example.com).';
-      });
-      return;
-    }
-    final pin = _pinController.text.trim();
-    if (pin.isNotEmpty && normalizePin(pin) == null) {
-      setState(() {
-        _connState = _ConnState.failed;
-        _status = pinRule;
-      });
-      return;
-    }
-    await _persist();
-    final client = GatewayClient(endpoint: uri, pin: _pinController.text.trim());
-    try {
-      final info = await client.info();
-      final webhook = _webhookController.text.trim();
-      var pushNote = '';
-      if (webhook.isNotEmpty) {
-        final ok = await client.registerPushWebhook(
-          identity: 'mobile-device',
-          webhookUrl: webhook,
-        );
-        pushNote = ok ? ' · wake push registered' : ' · wake push rejected';
-      }
-      if (!mounted) return;
-      widget.onConnected(info);
-      setState(() {
-        _connState = _ConnState.connected;
-        _status =
-            'Connected: dex-gateway ${info.version} (${info.network}) — ${info.coins.join(', ')} · ${info.watchJobs} watch jobs$pushNote';
-      });
-    } catch (e) {
-      if (!mounted) return;
-      widget.onConnected(null);
-      setState(() {
-        _connState = _ConnState.failed;
-        _status = e is HandshakeException && pin.isEmpty
-            ? 'This gateway uses its own certificate. Enter its fingerprint below, as the gateway prints it.'
-            : 'Could not reach gateway: $e';
-      });
-    } finally {
-      client.close();
-    }
-  }
+  static final String _core = DexRustCore.tryOpen()?.coreVersion() ?? 'not available on this device';
 
   @override
   Widget build(BuildContext context) {
@@ -2996,83 +2802,32 @@ class _SettingsTabState extends State<_SettingsTab> {
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
-        Text('Gateways', style: textTheme.headlineSmall),
+        Text('Settings', style: textTheme.headlineSmall),
         const SizedBox(height: 4),
         Text(
-          'The phone checks that your coins are on the chain. It still relies on the gateway to list all of them, to say they are unspent, and for history and offers.',
-          style: textTheme.bodyMedium?.copyWith(
-            color: Theme.of(context).colorScheme.onSurfaceVariant,
-          ),
+          'This app runs its own dexd. It keeps your keys, checks the chains and finds other people by itself, so there is nothing to connect it to.',
+          style: textTheme.bodyMedium?.copyWith(color: Theme.of(context).colorScheme.onSurfaceVariant),
         ),
-        const SizedBox(height: 16),
-        TextField(
-          controller: _urlController,
-          onChanged: (_) => _markNeedsCheck(),
-          decoration: const InputDecoration(
-            labelText: 'Gateway URL',
-            border: OutlineInputBorder(),
-          ),
-        ),
-        const SizedBox(height: 8),
-        TextField(
-          controller: _pinController,
-          onChanged: (_) => _markNeedsCheck(),
-          autocorrect: false,
-          enableSuggestions: false,
-          maxLines: 2,
-          minLines: 1,
-          decoration: const InputDecoration(
-            labelText: 'Certificate fingerprint',
-            helperText: 'Required for a gateway reached by IP address. Leave empty only if it has a domain name with a normal certificate.',
-            helperMaxLines: 3,
-            border: OutlineInputBorder(),
-          ),
-        ),
-        const SizedBox(height: 8),
-        TextField(
-          controller: _webhookController,
-          onChanged: (_) => _markNeedsCheck(),
-          decoration: const InputDecoration(
-            labelText: 'Push wake webhook (optional, https://…)',
-            helperText: 'Not used yet: gateways do not send wake pings',
-            border: OutlineInputBorder(),
-          ),
-        ),
-        const SizedBox(height: 12),
-        Builder(
-          builder: (ctx) {
-            final scheme = Theme.of(ctx).colorScheme;
-            final (label, icon, bg, fg) = switch (_connState) {
-              _ConnState.needsCheck => ('Check gateway', Icons.network_check, null, null),
-              _ConnState.checking => ('Checking…', Icons.hourglass_top_rounded, null, null),
-              _ConnState.connected => ('Connected', Icons.check_circle_outline, Colors.green.shade700, Colors.white),
-              _ConnState.failed => ('Not connected — retry', Icons.error_outline, scheme.error, scheme.onError),
-            };
-            return FilledButton.icon(
-              onPressed: _connState == _ConnState.checking ? null : _checkGateway,
-              style: bg != null ? FilledButton.styleFrom(backgroundColor: bg, foregroundColor: fg) : null,
-              icon: _connState == _ConnState.checking
-                  ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
-                  : Icon(icon),
-              label: Text(label),
-            );
-          },
-        ),
-        if (_status != null) ...[
-          const SizedBox(height: 12),
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(12),
-              child: Text(_status!),
-            ),
-          ),
-        ],
         const SizedBox(height: 16),
         Card(
-          child: ListTile(
-            leading: const Icon(Icons.memory_rounded),
-            title: const Text('Embedded Rust core'),
-            subtitle: Text('dex-mobile $_rustCoreVersion'),
+          child: Column(
+            children: [
+              const ListTile(
+                leading: Icon(Icons.info_outline_rounded),
+                title: Text('App version'),
+                subtitle: Text('$appVersion (build $appBuild)'),
+              ),
+              const ListTile(
+                leading: Icon(Icons.commit_rounded),
+                title: Text('Made from'),
+                subtitle: Text(appCommit),
+              ),
+              ListTile(
+                leading: const Icon(Icons.memory_rounded),
+                title: const Text('dexd inside'),
+                subtitle: Text(_core),
+              ),
+            ],
           ),
         ),
       ],

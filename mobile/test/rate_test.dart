@@ -1,4 +1,4 @@
-import 'package:dex_mobile/src/gateway_client.dart';
+import 'package:dex_mobile/src/models.dart';
 import 'package:dex_mobile/src/rate.dart';
 import 'package:flutter_test/flutter_test.dart';
 

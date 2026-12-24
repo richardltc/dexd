@@ -1,4 +1,4 @@
-import 'package:dex_mobile/src/gateway_client.dart';
+import 'package:dex_mobile/src/models.dart';
 import 'package:dex_mobile/src/wallet.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -42,7 +42,7 @@ void main() {
 
   test('a payment seen coming in is listed once', () {
     final v = WalletView.fromState(state());
-    GatewayTxHistoryItem seen(String id) => GatewayTxHistoryItem(coin: 'LTC', txid: id, height: 0, confirmations: 0, deltaUnits: BigInt.one, timestamp: 300);
+    WalletTx seen(String id) => WalletTx(coin: 'LTC', txid: id, height: 0, confirmations: 0, deltaUnits: BigInt.one, timestamp: 300);
     expect([for (final t in withIncoming(v.history, [seen('new'), seen('arriving')])) t.txid], ['arriving', 'waiting', 'new', 'old']);
   });
 }

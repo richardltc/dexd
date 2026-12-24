@@ -37,6 +37,16 @@ if [[ -z "$NDK_DIR" || ! -d "$NDK_DIR" ]]; then
   exit 1
 fi
 
+# The app has the version of the dexd inside it. The build number is the date and hour (UTC, YYMMDDHH): Android only
+# installs an update over the app when its number is not lower.
+APP_VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$REPO_ROOT/Cargo.toml" | head -n 1)"
+APP_BUILD="$(date -u +%y%m%d%H)"
+APP_COMMIT="$(git -C "$REPO_ROOT" describe --always --exclude '*' --dirty=+ 2>/dev/null || echo unknown)"
+[[ -n "$APP_VERSION" ]] || { echo "error: no version in Cargo.toml" >&2; exit 1; }
+STAMP=(--build-name "$APP_VERSION" --build-number "$APP_BUILD"
+  "--dart-define=APP_VERSION=$APP_VERSION" "--dart-define=APP_BUILD=$APP_BUILD" "--dart-define=APP_COMMIT=$APP_COMMIT")
+echo "==> dexd mobile $APP_VERSION (build $APP_BUILD, $APP_COMMIT)"
+
 TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
 CLANG="$TOOLCHAIN/${RUST_TARGET}24-clang"
 AR="$TOOLCHAIN/llvm-ar"
@@ -66,7 +76,7 @@ h = sys.argv[1]
 net = {"coins": {"BTC": [f"{h}:29201"], "LTC": [f"{h}:29211"]}, "dexds": [f"{h}:{p}" for p in (29220, 29221, 29222)], "faucet": f"{h}:29230"}
 print(json.dumps({"DEX_NETWORK": "regtest", "DEX_TEST_NET": json.dumps(net)}))
 PY
-  (cd "$SCRIPT_DIR" && DEX_NETWORK=regtest "$FLUTTER" build apk --release --target-platform "$FLUTTER_TARGET" --dart-define-from-file="$DEFINES")
+  (cd "$SCRIPT_DIR" && DEX_NETWORK=regtest "$FLUTTER" build apk --release --target-platform "$FLUTTER_TARGET" "${STAMP[@]}" --dart-define-from-file="$DEFINES")
   APK="$SCRIPT_DIR/build/app/outputs/flutter-apk/dexd-mobile-testcoins-$ABI.apk"
   cp "$SCRIPT_DIR/build/app/outputs/flutter-apk/app-release.apk" "$APK"
   echo "==> APK: $APK"
@@ -85,14 +95,14 @@ case "$MODE" in
     ;;
   debug)
     echo "==> Building Android debug APK"
-    (cd "$SCRIPT_DIR" && "$FLUTTER" build apk --debug --target-platform "$FLUTTER_TARGET")
+    (cd "$SCRIPT_DIR" && "$FLUTTER" build apk --debug --target-platform "$FLUTTER_TARGET" "${STAMP[@]}")
     cp "$SCRIPT_DIR/build/app/outputs/flutter-apk/app-debug.apk" "$SCRIPT_DIR/build/app/outputs/flutter-apk/dexd-mobile-debug.apk"
     ls -lh "$SCRIPT_DIR/build/app/outputs/flutter-apk/dexd-mobile-debug.apk"
     echo "==> APK: $SCRIPT_DIR/build/app/outputs/flutter-apk/dexd-mobile-debug.apk"
     ;;
   release)
     echo "==> Building Android release APK (arm64-v8a)"
-    (cd "$SCRIPT_DIR" && "$FLUTTER" build apk --release --target-platform "$FLUTTER_TARGET")
+    (cd "$SCRIPT_DIR" && "$FLUTTER" build apk --release --target-platform "$FLUTTER_TARGET" "${STAMP[@]}")
     cp "$SCRIPT_DIR/build/app/outputs/flutter-apk/app-release.apk" "$SCRIPT_DIR/build/app/outputs/flutter-apk/dexd-mobile.apk"
     ls -lh "$SCRIPT_DIR/build/app/outputs/flutter-apk/dexd-mobile.apk"
     echo "==> APK: $SCRIPT_DIR/build/app/outputs/flutter-apk/dexd-mobile.apk"

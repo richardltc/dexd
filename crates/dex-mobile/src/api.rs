@@ -8,22 +8,12 @@ use dex_types::{CoinId, Network};
 use dex_wallet::{KdfParams, Keystore, Wallet};
 use serde::{Deserialize, Serialize};
 
-use crate::verify::{GatewayTip, check_tip_agreement};
-
 /// Coin metadata safe to pass directly across the FFI boundary.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoinSummary {
     pub ticker: String,
     pub name: String,
     pub decimals: u8,
-}
-
-/// Result of multi-gateway tip agreement check across the FFI boundary.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TipCheckResult {
-    pub swaps_paused: bool,
-    pub agreed_height: Option<u32>,
-    pub warning: Option<String>,
 }
 
 /// Returns the version of the embedded `dex-mobile` Rust core.
@@ -49,36 +39,6 @@ pub fn validate_address(coin: String, network: String, address: String) -> bool 
     let Ok(n) = network.parse::<Network>() else { return false };
     let Some(p) = params(c, n) else { return false };
     Address::parse(&address, p).is_ok()
-}
-
-/// Returns the lowercase hex `script_pubkey` for `address` on `coin`/`network`, ready for
-/// `chain.utxos`.
-pub fn address_script_hex(coin: &str, network: &str, address: &str) -> Result<String, String> {
-    let c: CoinId = coin.parse().map_err(|e: dex_types::UnknownCoin| e.to_string())?;
-    let n: Network = network.parse().map_err(|e: dex_types::UnknownNetwork| e.to_string())?;
-    let p = params(c, n).ok_or_else(|| format!("unsupported network {network} for {coin}"))?;
-    let parsed = Address::parse(address, p).map_err(|e| e.to_string())?;
-    Ok(hex::encode(parsed.script_pubkey().as_bytes()))
-}
-
-/// Evaluates tip agreement across JSON-encoded `GatewayTip` entries.
-pub fn check_tips_json(tips_json: String, single_home_gateway: bool, max_skew: u32) -> TipCheckResult {
-    let tips: Vec<GatewayTip> = match serde_json::from_str(&tips_json) {
-        Ok(t) => t,
-        Err(_) => {
-            return TipCheckResult {
-                swaps_paused: true,
-                agreed_height: None,
-                warning: Some("Invalid gateway tip data.".into()),
-            };
-        }
-    };
-    let res = check_tip_agreement(&tips, single_home_gateway, max_skew);
-    TipCheckResult {
-        swaps_paused: res.swaps_paused,
-        agreed_height: res.agreed_height,
-        warning: res.warning,
-    }
 }
 
 /// Generates a fresh BIP39 mnemonic (`12` or `24` words).
@@ -226,29 +186,14 @@ mod tests {
         for coin in ["BTC", "LTC", "RDD", "DIVI"] {
             let addr = derive_receive_address(&words, coin, "mainnet", 0).expect("derive receive address");
             assert!(validate_address(coin.into(), "mainnet".into(), addr.clone()));
-            let script = address_script_hex(coin, "mainnet", &addr).expect("script pubkey hex");
-            assert!(!script.is_empty());
-            assert!(hex::decode(&script).is_ok());
         }
     }
 
     #[test]
-    fn ffi_api_reports_coins_and_checks_tips() {
+    fn reports_its_coins_and_version() {
         let coins = supported_coins();
         assert_eq!(coins.len(), 4);
         assert_eq!(coins[0].ticker, "BTC");
         assert!(!core_version().is_empty());
-
-        let ok_json = serde_json::to_string(&vec![
-            GatewayTip { gateway: "gw1".into(), height: 100, hash: [1; 32] },
-            GatewayTip { gateway: "gw2".into(), height: 101, hash: [2; 32] },
-        ])
-        .unwrap();
-        let res = check_tips_json(ok_json, false, 2);
-        assert!(!res.swaps_paused);
-        assert_eq!(res.agreed_height, Some(100));
-
-        let bad = check_tips_json("not-json".into(), false, 2);
-        assert!(bad.swaps_paused);
     }
 }

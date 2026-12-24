@@ -16,7 +16,7 @@ use dex_spv::{BackendStatus, ChainBackend, ChainEvent, ChainTip, ChainUtxo, Scan
 use dex_types::{Amount, CoinId};
 use tokio::sync::broadcast;
 
-use crate::verify::{DEFAULT_MAX_TIP_SKEW, GatewayTip, check_tip_agreement, verify_tx_proof};
+use super::verify::{DEFAULT_MAX_TIP_SKEW, GatewayTip, check_tip_agreement, verify_tx_proof};
 
 /// Proof payload returned by a gateway for a confirmed transaction.
 #[derive(Clone, Debug)]

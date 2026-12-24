@@ -2,7 +2,7 @@
 /// site is asked). Whole-number arithmetic throughout; rates are kept as fractions.
 library;
 
-import 'gateway_client.dart';
+import 'models.dart';
 
 /// How much of the coin wanted for one of the coin sent, as `num / den`.
 class Rate {

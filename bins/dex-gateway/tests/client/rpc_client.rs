@@ -17,8 +17,8 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::backend::{GatewayClient, GatewayTxProof, GatewayUtxo};
-use crate::transport::RelaySender;
+use super::backend::{GatewayClient, GatewayTxProof, GatewayUtxo};
+use super::transport::RelaySender;
 
 /// HTTP JSON-RPC client targeting a single `dex-gateway` endpoint.
 pub struct HttpGatewayClient {
