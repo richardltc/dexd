@@ -367,7 +367,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
         _walletProblem = null;
         _tips = view.tips;
         _busy = view.busy;
-        if (words == null || !view.unlocked) return;
+        // locked or not: seeing what the wallet holds needs no password
         _notes = view.notes;
         _confirmedBalances = view.balances;
         _pendingBalances = view.returning;
@@ -964,13 +964,8 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
     setState(() {
       _walletWords = null;
       _showWords = false;
-      _notes = const {};
       _lastWallet = '';
       _addresses = const {};
-      _confirmedBalances = const {};
-      _pendingBalances = const {};
-      _txHistory = const [];
-      _incoming = {};
     });
   }
 
@@ -1397,7 +1392,11 @@ class _SwapTabState extends State<_SwapTab> {
             spacing: 4,
             children: [
               Text(
-                last == null ? 'Wallet locked' : 'Wallet locked · ${formatUnits(last.$1)} $_fromCoin ${_asOf(last.$2)}',
+                widget.balances.containsKey(_fromCoin)
+                    ? 'Your balance: ${formatUnits(fromBalance)} $_fromCoin'
+                    : last == null
+                        ? 'Wallet locked'
+                        : 'Your balance: ${formatUnits(last.$1)} $_fromCoin ${_asOf(last.$2)}',
                 style: smallStyle,
               ),
               InkWell(onTap: widget.onOpenWallet, child: Text('Unlock', style: linkStyle)),
@@ -2356,16 +2355,18 @@ class _WalletTab extends StatelessWidget {
               ),
             ),
           ),
-        if (walletWords != null) ...[
+        if (walletExists) ...[
           const SizedBox(height: 8),
           Text('Recent transactions', style: textTheme.titleMedium),
           const SizedBox(height: 8),
           if (txHistory.isEmpty)
-            const Card(
+            Card(
               child: ListTile(
-                leading: Icon(Icons.history_rounded),
-                title: Text('No transactions yet'),
-                subtitle: Text('Sends and receives appear here once this phone has read the chain.'),
+                leading: const Icon(Icons.history_rounded),
+                title: const Text('No transactions to show yet'),
+                subtitle: Text(walletWords == null && confirmedBalances.isEmpty
+                    ? 'Unlock the wallet once. After that they are shown without unlocking.'
+                    : 'Sends and receives appear here once this phone has read the chain.'),
               ),
             )
           else

@@ -165,6 +165,18 @@ impl ScanState {
         self.paid.clear();
     }
 
+    /// Forgets the wallet's own scripts and everything read. Swap contracts stay watched, and are read again.
+    pub fn forget_wallet(&mut self) {
+        let own = std::mem::take(&mut self.own);
+        self.watched.retain(|s| !own.contains(s));
+        self.scripts_version += 1;
+        self.reset();
+    }
+
+    pub fn own_scripts(&self) -> Vec<ScriptBuf> {
+        self.own.iter().cloned().collect()
+    }
+
     /// The swaps these contracts belong to have ended: blocks no longer have to be read whole for them. They stay
     /// watched, so a late payment to one is still seen.
     pub fn release_contract(&mut self, scripts: &[ScriptBuf]) {
@@ -811,6 +823,28 @@ mod tests {
         r.apply_block(20, bh(20), &next, p);
         same(&s, &r);
         assert_eq!(r.unspent().count(), 2, "the 4000 paid to the second address, and the 600");
+    }
+
+    #[test]
+    fn a_forgotten_wallet_leaves_nothing_behind_but_the_swaps() {
+        let p = params();
+        let (s, _) = scanned_state();
+        let bytes = s.snapshot(p);
+        let contract = ScriptBuf::from_bytes(vec![9; 23]);
+        let mut shown = fresh();
+        shown.restore(&bytes, p, 10, |h| Some(bh(h))).unwrap();
+        shown.watch_contract(std::slice::from_ref(&contract), 12);
+        shown.forget_wallet();
+        assert!(!shown.has_read() && shown.history().is_empty() && shown.utxos.is_empty() && shown.own_scripts().is_empty());
+        assert_eq!(shown.watched_scripts(), vec![contract.clone()]);
+        assert_eq!(shown.contract_floor(), Some(12));
+        // and it can start again from a saved scan, as an unlock does
+        let mut other_wallet = ScanState::default();
+        other_wallet.watch(&[mine()], 0, true);
+        other_wallet.forget_wallet();
+        other_wallet.watch(&[mine(), other()], 0, true);
+        other_wallet.restore(&bytes, p, 10, |h| Some(bh(h))).unwrap();
+        same(&other_wallet, &s);
     }
 
     #[test]

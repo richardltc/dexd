@@ -30,13 +30,19 @@ const PHONE_WORDS: &str = "legal winner thank year wave sausage worth useful leg
 fn phone_process() {
     let Ok(setup) = std::env::var("DEX_TEST_PHONE") else { return };
     let setup: Value = serde_json::from_str(&setup).unwrap();
-    let dir = setup["dir"].as_str().unwrap();
+    // as on Android: the app's own folder, and beside it the one that keeps what can be seen while locked
+    let app = Path::new(setup["dir"].as_str().unwrap());
+    let dir = &app.join("files");
+    for d in [dir, &app.join("no_backup")] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(dir.join("wallet.dexw"), "x").unwrap();
     let at = |k: &str| vec![([127, 0, 0, 1], setup[k].as_u64().unwrap() as u16).into()];
     peers::use_test_net(peers::TestNet { coins: HashMap::from([(CoinId::Ltc, at("ltc")), (CoinId::Rdd, at("rdd"))]), dexds: setup["dexds"].as_array().unwrap().iter().map(|a| a.as_str().unwrap().into()).collect() });
-    chains::init(dir, "regtest").unwrap();
+    chains::init(dir.to_str().unwrap(), "regtest").unwrap();
     let ahead = setup["ahead"].as_u64().unwrap() as u32;
     if ahead > 0 {
-        swaps::advance_clocks(Path::new(dir), Network::Regtest, ahead).unwrap();
+        swaps::advance_clocks(dir, Network::Regtest, ahead).unwrap();
     }
     for line in std::io::stdin().lock().lines() {
         let line = line.unwrap();

@@ -125,6 +125,9 @@ phone's lock **and** the phone is lost before it is next switched on, the refund
 - **Taken over on the first start** (`crates/dex-mobile/src/outbox.rs`, `crates/dex-node/src/takeover.rs`): signed payments
   not yet in a block (before any coin can be chosen; if they cannot be read the wallet stays shut), the number of addresses
   given out, and the date to read each chain from. The coins are then read once more from that date.
+- **While locked** balances and payments are still shown and kept up to date (`crates/dex-node/src/view.rs`). For that a copy
+  of the scan, which holds addresses and amounts but no key, is kept readable in the app's private folder that Android leaves
+  out of backups. It is only ever shown: unlocking drops it and goes on from the copy sealed with the wallet's key.
 - **The date:** a desktop dexd reads from a checkpoint, up to three months of blocks more than a new wallet needs. A phone
   gives a date, and until its block is known the wallet is "still being read", never empty. The block is worked out from the
   usual time between blocks and then checked against the block's own time, so a chain that ran fast cannot hide a coin.

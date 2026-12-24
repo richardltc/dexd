@@ -162,6 +162,16 @@ impl SyncHandle {
         scan.has_read().then(|| (scan.generation(), scan.snapshot(self.params)))
     }
 
+    /// Forgets the wallet's scripts and all that was read (see `ScanState::forget_wallet`).
+    pub fn forget_wallet(&self) {
+        lock(&self.shared.scan).forget_wallet();
+    }
+
+    /// The wallet's own scripts being watched.
+    pub fn own_scripts(&self) -> Vec<ScriptBuf> {
+        lock(&self.shared.scan).own_scripts()
+    }
+
     /// Changes whenever the scan's state does.
     pub fn scan_generation(&self) -> u64 {
         lock(&self.shared.scan).generation()

@@ -55,21 +55,23 @@ fn by_coin<T>(m: HashMap<String, T>) -> Result<HashMap<CoinId, T>, DexError> {
     m.into_iter().map(|(c, v)| Ok((coin(&c)?, v))).collect()
 }
 
-/// Everything the screens show, in one call.
+/// Everything the screens show, in one call. Balances and transactions are there while the wallet is locked too, once it
+/// has been unlocked on this phone (see `Node::keep_view`).
 async fn state(node: &Arc<Node>) -> Result<Value, DexError> {
     let unlocked = node.wallet_status().await?.unlocked;
-    let balances = if unlocked { node.wallet_balance(None)? } else { Vec::new() };
-    let (mut coins, mut transactions) = (Vec::new(), Vec::new());
+    let (mut balances, mut coins, mut transactions) = (Vec::new(), Vec::new(), Vec::new());
     for c in node.coins_list() {
         let id = coin(&c.coin)?;
         let Some(chain) = node.chain(id) else { continue };
         let time = |height: u32| chain.header_at(height).map_or(0, |h| h.time);
-        if unlocked {
+        let shown = node.wallet_shown(id);
+        if shown {
+            balances.extend(node.wallet_balance(Some(id))?);
             for t in node.wallet_transactions(id, Some(HISTORY), None)? {
                 transactions.push(json!({ "coin": c.coin, "txid": t.txid, "height": t.height, "confirmations": t.confirmations, "net": t.net, "time": t.height.map_or(0, time) }));
             }
         }
-        let read = if unlocked { node.wallet_scan_percent(id) } else { None };
+        let read = if shown { node.wallet_scan_percent(id) } else { None };
         coins.push(json!({ "coin": c.coin, "state": c.state, "height": c.verified_height, "time": time(c.verified_height), "reading_percent": read, "peers_disagree": c.swaps_paused }));
     }
     Ok(json!({ "unlocked": unlocked, "balances": balances, "coins": coins, "transactions": transactions, "swaps": node.swaps_list()? }))

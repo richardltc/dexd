@@ -71,7 +71,12 @@ fn the_apps_wallet_is_taken_over_and_no_coin_is_offered_twice() {
     mine(3);
 
     // what the old app left behind: a signed payment of the first coin that nobody has seen yet
-    let dir = tempfile::tempdir().unwrap();
+    let app = tempfile::tempdir().unwrap();
+    std::fs::create_dir(app.path().join("no_backup")).unwrap();
+    let dir = app.path().join("files");
+    std::fs::create_dir(&dir).unwrap();
+    // only its being there matters: the test hands over the words itself
+    std::fs::write(dir.join("wallet.dexw"), "x").unwrap();
     let raw = node.rpc("getrawtransaction", json!([first])).as_str().unwrap().to_string();
     let funding = Tx::deserialize(&hex::decode(raw).unwrap(), p).unwrap();
     let script = |a: &str| Address::parse(a, p).unwrap().script_pubkey();
@@ -80,11 +85,11 @@ fn the_apps_wallet_is_taken_over_and_no_coin_is_offered_twice() {
     let payee = node.rpc("getnewaddress", json!(["", "legacy"])).as_str().unwrap().to_string();
     let old = build_payment(p, &[coin], &[(script(&payee), Amount(COIN / 2))], &script(&w.change_address(CoinId::Ltc, net, 0).unwrap()), Amount(100_000), &w.key_ring(CoinId::Ltc, net, 5, 5).unwrap(), 0, SpendOptions::default()).unwrap();
     let old_id = old.txid(p).to_string();
-    let outbox = dir.path().join("outbox-LTC-regtest.json");
+    let outbox = dir.join("outbox-LTC-regtest.json");
     std::fs::write(&outbox, json!([{ "tx_raw": hex::encode(old.serialize(p)), "sent_at": 1, "tried_at": 1, "peers": 0 }]).to_string()).unwrap();
 
     use_test_net(TestNet { coins: HashMap::from([(CoinId::Ltc, vec![([127, 0, 0, 1], node.p2p_port).into()])]), dexds: Vec::new() });
-    chains::init(dir.path().to_str().unwrap(), "regtest").unwrap();
+    chains::init(dir.to_str().unwrap(), "regtest").unwrap();
     let open = || ok("wallet.use", json!({ "words": WORDS, "backup_confirmed": true, "given_out": { "LTC": 4 }, "since": { "LTC": now } }));
     open();
     assert!(balance().1, "still being read, not empty");
@@ -134,6 +139,42 @@ fn the_apps_wallet_is_taken_over_and_no_coin_is_offered_twice() {
         let (have, reading) = balance();
         !reading && have == old_change + sent["change_units"].as_u64().unwrap() + 7 * COIN
     });
+
+    // locked, and then closed and opened again without the words: everything is still shown, and goes on being right
+    let total = balance().0;
+    let shown = || {
+        let s = ok("app.state", json!({}));
+        assert_eq!(s["unlocked"], false);
+        let row = s["balances"].as_array().unwrap().iter().find(|b| b["coin"] == "LTC").cloned();
+        (row.filter(|b| b["scanning"] == false).and_then(|b| b["confirmed_units"].as_u64()), s["transactions"].as_array().unwrap().len())
+    };
+    std::thread::sleep(Duration::from_secs(12)); // saved every 10 s
+    ok("wallet.lock", json!({}));
+    let rows = shown().1;
+    assert_eq!(shown().0, Some(total));
+    pay(address(4), 3);
+    mine(1);
+    until("a payment that came while locked", || shown() == (Some(total + 3 * COIN), rows + 1));
+    std::thread::sleep(Duration::from_secs(12));
+    chains::stop();
+    pay(address(3), 4);
+    mine(1);
+    until("the wallet of a locked app just opened", || shown() == (Some(total + 7 * COIN), rows + 2));
+    // looking is all it allows
+    for (method, p) in [("wallet.send", json!({ "coin": "LTC", "address": payee, "amount": "1" })), ("wallet.new_address", json!({ "coin": "LTC" }))] {
+        assert_eq!(ask(method, p)["error"]["code"], dex_types::ErrorCode::WalletLocked as i32, "{method}");
+    }
+
+    // a changed file is not believed, and what is spent from never comes from it
+    chains::stop();
+    let file = app.path().join("no_backup/view-LTC-regtest.bin");
+    let mut bytes = std::fs::read(&file).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    std::fs::write(&file, bytes).unwrap();
+    assert_eq!(shown(), (None, 0));
+    open();
+    until("the sealed copy", || balance() == (total + 7 * COIN, false));
     chains::stop();
 }
 

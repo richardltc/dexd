@@ -839,3 +839,4 @@ Follows `docs/pairing-proposal.md` and the choices of the same day. What exists 
 
 - **Removed (user):** the gateway settings, its figures in Activity, the connection at startup and all gateway code in the app and `dex-mobile`. The Rust client is kept only as a test of the gateway (`bins/dex-gateway/tests/client`). The gateway on the server still runs, for older copies of the app; switching it off is a separate decision.
 - **App version (user):** Settings shows the version (that of the dexd inside), a build number and the commit. The build number is the date and hour in UTC, `YYMMDDHH`, so it goes up by itself.
+- **Balances and payments are shown without unlocking (user).** Unlocking is still needed to send, swap, get a new address or see the recovery words. Whoever holds the unlocked phone can see what the wallet holds. Only the phone app does this; dexd on a computer keeps nothing readable. See "One wallet" in `docs/spec/09-phone-swaps.md`.

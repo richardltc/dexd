@@ -18,13 +18,17 @@ void main() {
     tester.view.physicalSize = const Size(1080, 2200);
     tester.view.devicePixelRatio = 2.6;
     addTearDown(tester.view.reset);
-    final dir = Directory.systemTemp.createTempSync('dexd-live');
-    addTearDown(() => dir.deleteSync(recursive: true));
+    final app = Directory.systemTemp.createTempSync('dexd-live');
+    addTearDown(() => app.deleteSync(recursive: true));
+    // side by side, as Android has them
+    final dir = Directory('${app.path}/files')..createSync();
+    final noBackup = Directory('${app.path}/no_backup')..createSync();
     var serviceStarts = 0;
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('io.dexd/app'), (call) async {
       if (call.method == 'swapServiceStart') serviceStarts++;
       return switch (call.method) {
-        'getFilesDir' || 'getNoBackupDir' => dir.path,
+        'getFilesDir' => dir.path,
+        'getNoBackupDir' => noBackup.path,
         'swapServiceStart' => true,
         _ => false,
       };
@@ -159,6 +163,26 @@ void main() {
     await until('the payment in the list', () => shows('Sent 1.25'));
     await picture('sent');
     await until('its block', () => find.textContaining('1 conf').evaluate().isNotEmpty && !shows('not confirmed yet'));
+
+    // locked, and then started again locked: balances and payments stay on screen, and nothing can be sent
+    await live(12000); // what is shown is saved every 10 s
+    await tester.drag(find.byType(Scrollable).first, const Offset(0, 5000)); // back to the top
+    await live();
+    await tester.tap(find.widgetWithText(TextButton, 'Lock'));
+    await live(1000);
+    expect(shows('Unlock wallet'), isTrue);
+    await picture('locked-wallet');
+    core.chainsStop();
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpWidget(const DexMobileApp());
+    await until('the wallet to be found again', () => shows('Unlock'));
+    await until('the balance without unlocking', () => shows('Your balance: ') && !shows('as of'));
+    await tester.tap(find.descendant(of: find.byType(NavigationBar), matching: find.text('Wallet')));
+    await live(1000);
+    expect(shows('Unlock wallet'), isTrue);
+    await tester.scrollUntilVisible(find.textContaining('Sent 1.25'), 300, scrollable: find.byType(Scrollable).first);
+    await live();
+    await picture('locked-history');
     core.chainsStop();
   }, skip: !env.containsKey('DEX_LIVE'), timeout: const Timeout(Duration(minutes: 9)));
 }

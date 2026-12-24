@@ -184,6 +184,11 @@ fn start(dir: &Path, network: Network) -> Result<Running, String> {
             c.target_peers = c.target_peers.min(crate::chains::PEERS);
             c.mempool = false;
         });
+        // Balances and history can be seen while the wallet is locked. Kept where Android never copies it into a backup:
+        // the folder beside the app's own (`noBackupFilesDir`), which the app makes before it asks anything.
+        if let Some(place) = dir.parent().map(|p| p.join("no_backup")).filter(|p| p.is_dir()) {
+            node.keep_view(&place);
+        }
         node.start_p2p(net).map_err(|e| e.message)?;
     }
     runtime.spawn(send_again(Arc::downgrade(&node)));

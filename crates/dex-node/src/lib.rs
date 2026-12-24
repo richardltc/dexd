@@ -59,6 +59,7 @@ mod swaps;
 mod takeover;
 mod trades;
 mod update;
+mod view;
 mod watcher;
 mod lock_first;
 pub use watcher::{WatchSettings, WatchStatus};
@@ -92,6 +93,7 @@ pub struct Node {
     /// True once the wallet has been unlocked, so its addresses are being watched.
     tracked: std::sync::atomic::AtomicBool,
     scan_saver_started: std::sync::atomic::AtomicBool,
+    view: view::View,
     /// Signed transactions we broadcast that no block has settled yet, per coin. Also saved in the store.
     pending: std::sync::Mutex<HashMap<CoinId, Vec<dex_chain::Tx>>>,
     /// Coins whose pending list could not be read, so the error is logged once, not on every balance request.
@@ -151,6 +153,7 @@ impl Node {
             restart: std::sync::atomic::AtomicBool::new(false),
             chains: std::sync::OnceLock::new(),
             tracked: std::sync::atomic::AtomicBool::new(false),
+            view: Default::default(),
             scan_saver_started: std::sync::atomic::AtomicBool::new(false),
             pending: std::sync::Mutex::new(HashMap::new()),
             pending_unreadable: Default::default(),
@@ -653,6 +656,7 @@ impl Node {
 
     /// Tells every coin's scanner which scripts belong to the wallet.
     fn track_wallet(&self, wallet: &Wallet) {
+        self.drop_view();
         for h in self.chains.get().map(|v| v.as_slice()).unwrap_or_default() {
             let scripts: Vec<_> = self.wallet_scripts(wallet, h).into_iter().map(|(s, _, _)| s).collect();
             let coin = h.params.coin;
@@ -689,25 +693,34 @@ impl Node {
 
     /// Saves each coin's wallet scan (encrypted with a key from the wallet's seed) a few seconds after it changes, so a
     /// restart carries on instead of reading every block again. Only while the wallet is unlocked: the key exists only then.
-    /// A crash loses at most the last few seconds of reading. Started once, by the first unlock.
+    /// A crash loses at most the last few seconds of reading. Started once, by the first unlock or `keep_view`, which has
+    /// a copy for showing saved too, locked or not.
     fn start_scan_saver(self: &Arc<Self>) {
         if self.scan_saver_started.swap(true, std::sync::atomic::Ordering::Relaxed) {
             return;
         }
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
-            let mut saved: std::collections::HashMap<CoinId, u64> = std::collections::HashMap::new();
+            let mut saved: HashMap<CoinId, u64> = HashMap::new();
+            let mut viewed: HashMap<CoinId, u64> = HashMap::new();
             loop {
                 tokio::time::sleep(Duration::from_secs(10)).await;
                 let Some(node) = weak.upgrade() else { return };
-                let Some(wallet) = node.wallet.lock().await.wallet.clone() else { continue };
+                let wallet = node.wallet.lock().await.wallet.clone();
                 for h in node.chains.get().map(|v| v.as_slice()).unwrap_or_default() {
                     let coin = h.params.coin;
-                    if saved.get(&coin) == Some(&h.scan_generation()) {
+                    let now = h.scan_generation();
+                    let (seal, view) = (wallet.is_some() && saved.get(&coin) != Some(&now), node.view.is_kept() && viewed.get(&coin) != Some(&now));
+                    if !seal && !view {
                         continue;
                     }
                     let Some((generation, bytes)) = h.scan_snapshot() else { continue };
                     let bytes = zeroize::Zeroizing::new(bytes);
+                    if view {
+                        node.save_view(h, &bytes);
+                        viewed.insert(coin, generation);
+                    }
+                    let Some(wallet) = wallet.as_ref().filter(|_| seal) else { continue };
                     match wallet.seal_local(&node.scan_label(coin), &bytes).and_then(|sealed| node.store.set_meta(&node.scan_key(coin), &sealed)) {
                         Ok(()) => {
                             saved.insert(coin, generation);
