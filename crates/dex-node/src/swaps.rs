@@ -1045,7 +1045,7 @@ impl Node {
         let i = p2p.info().await.map_err(|e| DexError::internal(e.to_string()))?;
         Ok(NetInfoDto {
             peer_id: i.peer_id.to_string(),
-            listen_addrs: i.listen_addrs.iter().map(|a| format!("{a}/p2p/{}", i.peer_id)).collect(),
+            listen_addrs: i.listen_addrs.iter().map(|a| dex_net::with_peer_id(a, i.peer_id).to_string()).collect(),
             peers: i.peers.iter().map(|p| PeerDto { peer_id: p.peer_id.to_string(), address: p.address.to_string(), direction: if p.outbound { "outbound" } else { "inbound" }.into(), version: p.version.clone() }).collect(),
             reachability: i.nat.clone(),
             external_addrs: i.external_addrs.iter().map(|a| a.to_string()).collect(),

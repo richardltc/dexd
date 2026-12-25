@@ -20,7 +20,7 @@ pub mod reputation;
 
 pub use identity::load_or_create_key;
 pub use libp2p::{Multiaddr, PeerId};
-pub use node::{default_seeds, parse_address, BookRequest, Channels, GossipIn, Incoming, NetConfig, NetInfo, P2p, PeerEvent, PeerInfo, Verdict};
+pub use node::{default_seeds, parse_address, with_peer_id, BookRequest, Channels, GossipIn, Incoming, NetConfig, NetInfo, P2p, PeerEvent, PeerInfo, Verdict};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum NetError {

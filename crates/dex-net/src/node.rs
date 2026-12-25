@@ -490,6 +490,11 @@ pub fn parse_address(text: &str) -> Result<Multiaddr, String> {
     Ok(Multiaddr::empty().with(ip).with(Protocol::Tcp(sock.port())))
 }
 
+/// The address with the peer's id at the end, once: a relayed address of ours already carries it.
+pub fn with_peer_id(addr: &Multiaddr, peer: PeerId) -> Multiaddr {
+    with_peer(addr, peer)
+}
+
 pub(crate) fn peer_of(addr: &Multiaddr) -> Option<PeerId> {
     addr.iter().filter_map(|p| if let Protocol::P2p(id) = p { Some(id) } else { None }).last()
 }
@@ -675,23 +680,36 @@ fn add_known(known: &mut HashMap<PeerId, Multiaddr>, addr: Multiaddr, me: PeerId
     }
 }
 
-/// What to do with a peer's own list of addresses, received over a live connection: keep the address we have if it is
-/// still in the list or is the direct one we dialled it at (`working`), else take the best of the list.
-fn from_peer_itself(old: Option<&Multiaddr>, reported: &[Multiaddr], working: Option<&Multiaddr>) -> Option<Multiaddr> {
-    if let Some(old) = old
-        && (reported.contains(old) || (!is_relayed(old) && working == Some(old)))
-        && (!is_relayed(old) || reported.iter().all(is_relayed))
-    {
-        return None;
+/// How likely an address is to work for anyone, lowest first. We keep one address per peer, so the choice matters. An
+/// IPv6 address comes last: a computer at home has a public one even when its router lets nobody in, and many networks
+/// have no IPv6, while a relayed address works for all.
+fn rank(addr: &Multiaddr) -> u8 {
+    match addr.iter().next() {
+        _ if is_relayed(addr) => 2,
+        Some(Protocol::Ip6(_)) => 3,
+        Some(Protocol::Ip4(ip)) if ip.is_loopback() => 1,
+        _ => 0,
     }
-    let rank = |a: &&Multiaddr| if is_relayed(a) { 2 } else { u8::from(matches!(a.iter().next(), Some(Protocol::Ip4(ip)) if ip.is_loopback())) };
-    reported.iter().min_by_key(rank).filter(|a| old.is_none_or(|o| is_relayed(o) || !is_relayed(a))).cloned()
 }
 
-/// Whether an address heard from someone else may take the place of `old`: only when ours keeps failing, and never a
-/// relayed one in place of a direct one.
+/// What to do with a peer's own list of addresses, received over a live connection: the address to change to, or
+/// `None` to keep the one we have, because it is the direct one we dialled it at (`working`), is still in the list, or
+/// is of a better kind than any in the list.
+fn from_peer_itself(old: Option<&Multiaddr>, reported: &[Multiaddr], working: Option<&Multiaddr>) -> Option<Multiaddr> {
+    let best = reported.iter().min_by_key(|a| rank(a))?;
+    if let Some(old) = old {
+        let in_use = working == Some(old) && !is_relayed(old);
+        if in_use || rank(old) < rank(best) || (rank(old) == rank(best) && reported.contains(old)) {
+            return None;
+        }
+    }
+    Some(best.clone())
+}
+
+/// Whether an address heard from someone else may take the place of `old`: only when ours keeps failing, and never one
+/// of a worse kind.
 fn hearsay_replaces(old: &Multiaddr, new: &Multiaddr, fails: u32) -> bool {
-    fails >= 3 && (is_relayed(old) || !is_relayed(new))
+    fails >= 3 && rank(new) <= rank(old)
 }
 
 fn load_peers(path: &std::path::Path) -> Vec<Multiaddr> {
@@ -1672,6 +1690,20 @@ mod pex_tests {
         assert_eq!(f(Some(&d1), &[&d2], Some(&d1)), None, "we are talking to it there right now");
         assert_eq!(f(Some(&d1), &[&c1], None), None, "a relayed address never takes the place of a direct one");
         assert_eq!(f(Some(&d1), &[], None), None);
+    }
+
+    #[test]
+    fn an_ipv6_address_never_takes_the_place_of_one_that_works_for_everyone() {
+        let (p, r) = (PeerId::random(), PeerId::random());
+        let v6: Multiaddr = format!("/ip6/2606:4700::1/tcp/7651/p2p/{p}").parse().unwrap();
+        let (d, c) = (direct(p, 1), relayed(p, r));
+        assert_eq!(from_peer_itself(None, &[v6.clone(), c.clone()], None), Some(c.clone()));
+        assert_eq!(from_peer_itself(None, &[v6.clone(), d.clone()], None), Some(d.clone()));
+        assert_eq!(from_peer_itself(Some(&c), &[v6.clone()], None), None);
+        assert_eq!(from_peer_itself(None, &[v6.clone()], None), Some(v6.clone()), "better than nothing");
+        assert_eq!(from_peer_itself(Some(&v6), &[v6.clone(), c.clone()], None), Some(c.clone()));
+        assert_eq!(from_peer_itself(Some(&v6), &[v6.clone(), c.clone()], Some(&v6)), None, "it works for us right now");
+        assert!(!hearsay_replaces(&c, &v6, 100) && hearsay_replaces(&v6, &c, 3));
     }
 
     #[test]

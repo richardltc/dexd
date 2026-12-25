@@ -873,4 +873,6 @@ Follows `docs/pairing-proposal.md` and the choices of the same day. What exists 
 - **100.64.0.0/10** (providers' inner networks, Tailscale) is no longer remembered or passed on, like other private addresses. `[p2p] bootstrap` accepts private addresses, since the owner chose them.
 - **Removed:** a loop meant to give saved peers to the DHT at start. It ran on an empty list. They are dialled directly and join the DHT when they answer; giving them to it earlier would only make it dial dead addresses.
 - **A second built-in seed (user; Tamas agreed):** Tamas's server, `152.53.111.201:7651`, is on the built-in list for mainnet, so new users can join while the master node is down. The phone app uses the same list; its "can a seed be reached" check could not read these addresses and now tries each of them.
-- **Open:** listening on IPv6 by default, QUIC (weigh the size first).
+- **IPv6 is not switched on yet.** A dexd keeps one address per peer, and up to 0.2.3 it prefers any direct one, IPv6 included, to a relayed one. Home routers often let no IPv6 in, so announcing it now would make peers harder to reach for those versions. First step, done: an IPv6 address is kept only when there is nothing better (a direct IPv4 or a relayed one). Listening on IPv6 can follow once most people run a version with this. It must then also keep a relay slot unless IPv4 is reachable: AutoNAT gives one answer for both.
+- **Fixed:** `net.info` showed the peer id twice at the end of this dexd's own relayed addresses.
+- **Open:** listening on IPv6, QUIC (weigh the size first).
