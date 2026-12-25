@@ -16,6 +16,7 @@ use crate::reputation::Reputation;
 use libp2p::swarm::{ConnectionId, SwarmEvent, dial_opts::DialOpts};
 use libp2p::swarm::behaviour::toggle::Toggle;
 use libp2p::autonat::v1 as autonat;
+use libp2p::core::transport::ListenerId;
 use libp2p::{Multiaddr, PeerId, Swarm, SwarmBuilder, connection_limits, dcutr, identify, mdns, noise, ping, relay, tcp, upnp, yamux};
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -67,6 +68,10 @@ const MAX_KNOWN: usize = 1000;
 /// Most addresses shared in one peer-exchange answer.
 const PEX_SHARE: usize = 20;
 const MAINTAIN_EVERY: Duration = Duration::from_secs(3);
+/// An address that never answered for this long, while we were connected to others, is forgotten. A relayed one goes
+/// stale much sooner than a direct one.
+const FORGET_RELAYED: Duration = Duration::from_secs(24 * 3600);
+const FORGET_DIRECT: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// A message from a peer, already acknowledged to it.
 #[derive(Debug)]
@@ -300,20 +305,23 @@ impl P2p {
             }
         }
         let mut seeds = Vec::new();
+        let mut pinned = HashSet::new();
+        // these were chosen on purpose, so an address of a home network or a VPN is fine here (it is never passed on)
         for a in cfg.bootstrap.iter().cloned() {
-            if peer_of(&a).is_none() {
-                if usable(&a, allow_local) && seeds.len() < 16 {
-                    seeds.push(a);
+            match peer_of(&a) {
+                None if usable(&a, true) && seeds.len() < 16 => seeds.push(a),
+                None => {}
+                Some(p) => {
+                    add_known(&mut known, a, peer_id, true, true);
+                    pinned.insert(p);
                 }
-            } else {
-                add_known(&mut known, a, peer_id, allow_local, true);
             }
         }
         let mut swarm = swarm;
         for a in &cfg.external_addrs {
             swarm.add_external_address(a.clone());
         }
-        let disc = Discovery { declared: cfg.external_addrs.clone(), bans_path: cfg.bans_path.clone(), target: cfg.target_peers, peers_path: cfg.peers_path.clone(), allow_local, seeds };
+        let disc = Discovery { declared: cfg.external_addrs.clone(), bans_path: cfg.bans_path.clone(), target: cfg.target_peers, peers_path: cfg.peers_path.clone(), allow_local, seeds, pinned };
         tokio::spawn(run(swarm, cmd_rx, out, id_proto, known, disc, gate));
         Ok(P2p { cmd: cmd_tx, peer_id, identity, channels: std::sync::Mutex::new(Some(Channels { swap: swap_rx, book: book_rx, gossip: gossip_rx, peers: peer_rx })) })
     }
@@ -514,8 +522,11 @@ struct State {
     book_inflight: HashMap<OutboundRequestId, Reply<Vec<u8>>>,
     internal: mpsc::Sender<Internal>,
     disc: Discovery,
-    /// Failed dials: how many in a row, and when to try again.
-    backoff: HashMap<PeerId, (u32, Instant)>,
+    /// Failed dials to each peer.
+    backoff: HashMap<PeerId, Backoff>,
+    /// Since when we have been connected to anyone at all (`None`: to nobody). Failures while alone say nothing about
+    /// the other side.
+    online_since: Option<Instant>,
     /// Peers we have asked for addresses on this connection.
     pex_asked: HashSet<PeerId>,
     /// The program each connected peer says it is (`dexd/0.1.27`), for the log.
@@ -526,8 +537,10 @@ struct State {
     external: Vec<Multiaddr>,
     /// Connected peers that offer relaying.
     relay_capable: HashSet<PeerId>,
-    /// Relays we asked to carry connections to us.
-    relayed: HashSet<PeerId>,
+    /// Relays we asked to carry connections to us, and the listener that stands for each slot.
+    relayed: HashMap<PeerId, ListenerId>,
+    /// Relays that refused or dropped us: how often in a row, and when to ask again.
+    relay_backoff: HashMap<PeerId, (u32, Instant)>,
     /// Open connections that run through a relay (ours or someone else's).
     relayed_conns: HashSet<ConnectionId>,
     /// Peers we are directly connected to only because of hole punching: they are behind a NAT, so never relays.
@@ -578,6 +591,8 @@ struct Discovery {
     /// Bootstrap addresses given without a peer id (just an IP and port, as for a seed server). They are dialed
     /// until they answer; the peer id learned on connecting is then remembered like any other peer's.
     seeds: Vec<Multiaddr>,
+    /// Peers whose address came from the config or the program: never forgotten or changed on someone's word.
+    pinned: HashSet<PeerId>,
 }
 
 /// A bootstrap address without a peer id, and when to dial it next.
@@ -587,15 +602,41 @@ struct AnonSeed {
     next: Instant,
 }
 
+/// Failed dials to one peer: how many in a row, when to try again, and when the first of them was.
+#[derive(Clone, Copy)]
+struct Backoff {
+    fails: u32,
+    next: Instant,
+    since: Instant,
+}
+
+/// Whether to forget an address that has failed since `since`. Only time during which we were connected to someone
+/// counts, so a computer that was offline for a week does not lose its list.
+fn give_up(addr: &Multiaddr, since: Instant, online_since: Option<Instant>, now: Instant) -> bool {
+    let Some(online) = online_since else { return false };
+    now.saturating_duration_since(since.max(online)) >= if is_relayed(addr) { FORGET_RELAYED } else { FORGET_DIRECT }
+}
+
+/// How long to wait before asking a relay again that refused us `fails` times in a row.
+fn relay_wait(fails: u32) -> Duration {
+    Duration::from_secs((30u64 << fails.min(7)).min(3600))
+}
+
 /// Is this address worth remembering or passing on?
 fn usable(addr: &Multiaddr, allow_local: bool) -> bool {
     match addr.iter().next() {
         // addresses that only mean something inside one network are useless to others
-        Some(Protocol::Ip4(ip)) => allow_local || !(ip.is_loopback() || ip.is_unspecified() || ip.is_private() || ip.is_link_local()),
+        Some(Protocol::Ip4(ip)) => allow_local || !(ip.is_loopback() || ip.is_unspecified() || ip.is_private() || ip.is_link_local() || is_shared(ip)),
         Some(Protocol::Ip6(ip)) => allow_local || !(ip.is_loopback() || ip.is_unspecified() || (ip.segments()[0] & 0xfe00) == 0xfc00 || (ip.segments()[0] & 0xffc0) == 0xfe80),
         Some(Protocol::Dns(_) | Protocol::Dns4(_) | Protocol::Dns6(_)) => true,
         _ => false,
     }
+}
+
+/// 100.64.0.0/10: used inside providers' networks and by VPNs such as Tailscale, never on the open internet.
+fn is_shared(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 100 && (o[1] & 0xc0) == 64
 }
 
 /// True for an address that goes through a relay (`.../p2p-circuit/...`). It works only while the peer's reservation at
@@ -629,6 +670,25 @@ fn add_known(known: &mut HashMap<PeerId, Multiaddr>, addr: Multiaddr, me: PeerId
             true
         }
     }
+}
+
+/// What to do with a peer's own list of addresses, received over a live connection: keep the address we have if it is
+/// still in the list or is the direct one we dialled it at (`working`), else take the best of the list.
+fn from_peer_itself(old: Option<&Multiaddr>, reported: &[Multiaddr], working: Option<&Multiaddr>) -> Option<Multiaddr> {
+    if let Some(old) = old
+        && (reported.contains(old) || (!is_relayed(old) && working == Some(old)))
+        && (!is_relayed(old) || reported.iter().all(is_relayed))
+    {
+        return None;
+    }
+    let rank = |a: &&Multiaddr| if is_relayed(a) { 2 } else { u8::from(matches!(a.iter().next(), Some(Protocol::Ip4(ip)) if ip.is_loopback())) };
+    reported.iter().min_by_key(rank).filter(|a| old.is_none_or(|o| is_relayed(o) || !is_relayed(a))).cloned()
+}
+
+/// Whether an address heard from someone else may take the place of `old`: only when ours keeps failing, and never a
+/// relayed one in place of a direct one.
+fn hearsay_replaces(old: &Multiaddr, new: &Multiaddr, fails: u32) -> bool {
+    fails >= 3 && (is_relayed(old) || !is_relayed(new))
 }
 
 fn load_peers(path: &std::path::Path) -> Vec<Multiaddr> {
@@ -759,14 +819,15 @@ fn try_reserve(swarm: &mut Swarm<Behaviour>, st: &mut State) {
     let candidates: Vec<(PeerId, Multiaddr)> = st
         .peers
         .values()
-        .filter(|p| p.outbound && st.relay_capable.contains(&p.peer_id) && !st.relayed.contains(&p.peer_id) && !st.hole_punched.contains(&p.peer_id))
+        .filter(|p| p.outbound && st.relay_capable.contains(&p.peer_id) && !st.relayed.contains_key(&p.peer_id) && !st.hole_punched.contains(&p.peer_id))
+        .filter(|p| st.relay_backoff.get(&p.peer_id).is_none_or(|(_, next)| *next <= Instant::now()))
         .map(|p| (p.peer_id, with_peer(&p.address, p.peer_id)))
         .collect();
     for (peer, addr) in candidates.into_iter().take(2 - st.relayed.len()) {
         match swarm.listen_on(addr.with(Protocol::P2pCircuit)) {
-            Ok(_) => {
+            Ok(id) => {
                 tracing::info!("p2p: not directly reachable; asking {peer} to relay for us");
-                st.relayed.insert(peer);
+                st.relayed.insert(peer, id);
             }
             Err(e) => tracing::debug!("p2p: cannot use {peer} as relay: {e}"),
         }
@@ -810,14 +871,15 @@ fn maintain(swarm: &mut Swarm<Behaviour>, st: &mut State) {
         .known
         .keys()
         .filter(|p| **p != me && !st.peers.contains_key(p) && !st.rep.is_banned(p, st.now()))
-        .filter(|p| st.backoff.get(p).is_none_or(|(_, next)| *next <= now))
-        .map(|p| (st.backoff.get(p).map_or(0, |b| b.0), *p))
+        .filter(|p| st.backoff.get(p).is_none_or(|b| b.next <= now))
+        .map(|p| (st.backoff.get(p).map_or(0, |b| b.fails), *p))
         .collect();
     candidates.sort();
     for (fails, peer) in candidates.into_iter().take((st.disc.target - st.peers.len()).min(3)) {
         if let Some(addr) = st.known.get(&peer).cloned() {
             // not tried again until this attempt has had time to finish
-            st.backoff.insert(peer, (fails, now + Duration::from_secs(15)));
+            let since = st.backoff.get(&peer).map_or(now, |b| b.since);
+            st.backoff.insert(peer, Backoff { fails, next: now + Duration::from_secs(15), since });
             let _ = dial_counted(swarm, st, addr, "saved peers (every 3 s, 3 at a time)", false);
         }
     }
@@ -833,7 +895,8 @@ async fn run(mut swarm: Swarm<Behaviour>, mut cmd: mpsc::Receiver<Cmd>, out: Out
     let mut st = State {
         listen: vec![],
         peers: HashMap::new(),
-        known: HashMap::new(),
+        // not handed to the DHT: they are dialled directly, and join it when they answer (see `Identify`)
+        known,
         dial_waiters: HashMap::new(),
         dialing: HashMap::new(),
         anon_dials: HashMap::new(),
@@ -843,6 +906,7 @@ async fn run(mut swarm: Swarm<Behaviour>, mut cmd: mpsc::Receiver<Cmd>, out: Out
         internal: internal_tx,
         disc,
         backoff: HashMap::new(),
+        online_since: None,
         pex_asked: HashSet::new(),
         versions: HashMap::new(),
         dirty: true,
@@ -850,7 +914,8 @@ async fn run(mut swarm: Swarm<Behaviour>, mut cmd: mpsc::Receiver<Cmd>, out: Out
         nat: autonat::NatStatus::Unknown,
         external: declared,
         relay_capable: HashSet::new(),
-        relayed: HashSet::new(),
+        relayed: HashMap::new(),
+        relay_backoff: HashMap::new(),
         relayed_conns: HashSet::new(),
         hole_punched: HashSet::new(),
         relay_serving: false,
@@ -863,12 +928,6 @@ async fn run(mut swarm: Swarm<Behaviour>, mut cmd: mpsc::Receiver<Cmd>, out: Out
         saved_bans: vec![],
         anon_seeds: disc_seeds.into_iter().map(|addr| AnonSeed { addr, fails: 0, next: Instant::now() }).collect(),
     };
-    for (peer, addr) in st.known.clone() {
-        if !is_relayed(&addr) {
-            kad_add(&mut swarm, &peer, addr);
-        }
-    }
-    st.known = known;
     if let Some(path) = st.disc.bans_path.clone() {
         let saved = load_bans(&path);
         st.rep.import(&saved, st.now());
@@ -978,7 +1037,7 @@ fn on_command(swarm: &mut Swarm<Behaviour>, st: &mut State, c: Cmd) {
         Cmd::Info { reply } => {
             let mut listen = st.listen.clone();
             listen.sort();
-            let _ = reply.send(NetInfo { peer_id: *swarm.local_peer_id(), listen_addrs: listen, peers: st.peers.values().map(|p| PeerInfo { version: st.versions.get(&p.peer_id).cloned(), ..p.clone() }).collect(), known: st.known.values().cloned().collect(), nat: nat_name(&st.nat).into(), external_addrs: st.external.clone(), relays: st.relayed.iter().cloned().collect(), bans: st.rep.bans(st.now()) });
+            let _ = reply.send(NetInfo { peer_id: *swarm.local_peer_id(), listen_addrs: listen, peers: st.peers.values().map(|p| PeerInfo { version: st.versions.get(&p.peer_id).cloned(), ..p.clone() }).collect(), known: st.known.values().cloned().collect(), nat: nat_name(&st.nat).into(), external_addrs: st.external.clone(), relays: st.relayed.keys().cloned().collect(), bans: st.rep.bans(st.now()) });
         }
         Cmd::Remember { addr } => {
             let me = *swarm.local_peer_id();
@@ -1089,11 +1148,10 @@ fn on_command(swarm: &mut Swarm<Behaviour>, st: &mut State, c: Cmd) {
                 let _ = reply.send(Err(NetError::BadAddress("the relay's address must end with /p2p/<peer id>".into())));
                 return;
             };
-            let r = swarm.listen_on(addr.with(Protocol::P2pCircuit)).map(|_| ()).map_err(|e| NetError::Unreachable(e.to_string()));
-            if r.is_ok() {
-                st.relayed.insert(relay);
-            }
-            let _ = reply.send(r);
+            let r = swarm.listen_on(addr.with(Protocol::P2pCircuit)).map_err(|e| NetError::Unreachable(e.to_string()));
+            let _ = reply.send(r.map(|id| {
+                st.relayed.insert(relay, id);
+            }));
         }
         Cmd::Provide { key } => {
             if let Some(k) = swarm.behaviour_mut().kad.as_mut()
@@ -1172,8 +1230,23 @@ fn on_event(swarm: &mut Swarm<Behaviour>, st: &mut State, out: &Out, id_proto: &
     note_dial(st, &ev);
     match ev {
         SwarmEvent::NewListenAddr { address, .. } => {
-            tracing::info!("p2p: listening on {address}");
-            st.listen.push(address);
+            // a relay slot reports its address again at every renewal
+            if !st.listen.contains(&address) {
+                tracing::info!("p2p: listening on {address}");
+                st.listen.push(address);
+            }
+        }
+        SwarmEvent::ListenerClosed { listener_id, addresses, .. } => {
+            st.listen.retain(|a| !addresses.contains(a));
+            // a relay refused us or dropped our slot: let `try_reserve` ask again (or ask another), after a pause
+            if let Some(relay) = st.relayed.iter().find(|(_, id)| **id == listener_id).map(|(p, _)| *p) {
+                st.relayed.remove(&relay);
+                let now = Instant::now();
+                st.relay_backoff.retain(|_, (_, next)| now.saturating_duration_since(*next) < Duration::from_secs(3600));
+                let fails = st.relay_backoff.get(&relay).map_or(0, |b| b.0);
+                st.relay_backoff.insert(relay, (fails + 1, now + relay_wait(fails)));
+                tracing::info!("p2p: {relay} no longer relays for us; asking again in {} s", relay_wait(fails).as_secs());
+            }
         }
         SwarmEvent::ExpiredListenAddr { address, .. } => st.listen.retain(|a| *a != address),
         SwarmEvent::ConnectionEstablished { peer_id, connection_id, .. } if st.rep.is_banned(&peer_id, st.now()) => {
@@ -1214,6 +1287,7 @@ fn on_event(swarm: &mut Swarm<Behaviour>, st: &mut State, out: &Out, id_proto: &
             }
             let is_new = st.peers.insert(peer_id, PeerInfo { peer_id, address, outbound, version: None }).is_none();
             st.backoff.remove(&peer_id);
+            st.online_since.get_or_insert_with(Instant::now);
             if is_new {
                 tracing::info!("p2p: connected to {peer_id}");
                 if st.pex_asked.insert(peer_id) {
@@ -1245,6 +1319,9 @@ fn on_event(swarm: &mut Swarm<Behaviour>, st: &mut State, out: &Out, id_proto: &
                 st.relay_capable.remove(&peer_id);
                 st.relayed.remove(&peer_id);
                 st.hole_punched.remove(&peer_id);
+                if st.peers.is_empty() {
+                    st.online_since = None;
+                }
                 let _ = out.peers.try_send(PeerEvent::Disconnected(peer_id));
             }
         }
@@ -1263,9 +1340,20 @@ fn on_event(swarm: &mut Swarm<Behaviour>, st: &mut State, out: &Out, id_proto: &
         }
         SwarmEvent::OutgoingConnectionError { peer_id: Some(peer), .. } if still_dialing(st, &peer) => {}
         SwarmEvent::OutgoingConnectionError { peer_id: Some(peer), error, .. } => {
-            let fails = st.backoff.get(&peer).map_or(0, |b| b.0) + 1;
+            let now = Instant::now();
+            let (fails, since) = st.backoff.get(&peer).map_or((1, now), |b| (b.fails + 1, b.since));
             let wait = 30u64.saturating_mul(1 << fails.min(7)).min(3600);
-            st.backoff.insert(peer, (fails, Instant::now() + Duration::from_secs(wait)));
+            if !st.disc.pinned.contains(&peer) && st.known.get(&peer).is_some_and(|a| give_up(a, since, st.online_since, now)) {
+                tracing::debug!("p2p: forgetting {peer}: it has not answered for a long time");
+                st.known.remove(&peer);
+                st.backoff.remove(&peer);
+                if let Some(k) = swarm.behaviour_mut().kad.as_mut() {
+                    k.remove_peer(&peer);
+                }
+                st.dirty = true;
+            } else {
+                st.backoff.insert(peer, Backoff { fails, next: now + Duration::from_secs(wait), since });
+            }
             let e = NetError::Unreachable(error.to_string());
             for w in st.dial_waiters.remove(&peer).unwrap_or_default() {
                 let _ = w.send(Err(e.clone()));
@@ -1295,21 +1383,20 @@ fn on_event(swarm: &mut Swarm<Behaviour>, st: &mut State, out: &Out, id_proto: &
                 if info.protocols.contains(&relay::HOP_PROTOCOL_NAME) {
                     st.relay_capable.insert(peer_id);
                     try_reserve(swarm, st);
+                } else {
+                    st.relay_capable.remove(&peer_id);
                 }
                 // the address the peer says it listens on, for later reconnection and for sharing
                 let me = *swarm.local_peer_id();
-                let best = info.listen_addrs.iter().filter(|a| usable(a, st.disc.allow_local)).min_by_key(|a| {
-                    if a.iter().any(|p| matches!(p, Protocol::P2pCircuit)) {
-                        2
-                    } else {
-                        u8::from(matches!(a.iter().next(), Some(Protocol::Ip4(ip)) if ip.is_loopback()))
-                    }
-                });
                 for a in info.listen_addrs.iter().filter(|a| usable(a, st.disc.allow_local)) {
                     kad_add(swarm, &peer_id, a.clone());
                 }
-                if let Some(a) = best {
-                    st.dirty |= add_known(&mut st.known, with_peer(a, peer_id), me, st.disc.allow_local, false);
+                let reported: Vec<Multiaddr> = info.listen_addrs.iter().filter(|a| usable(a, st.disc.allow_local)).map(|a| with_peer(a, peer_id)).filter(|a| peer_of(a) == Some(peer_id)).collect();
+                let working = st.peers.get(&peer_id).filter(|p| p.outbound).map(|p| with_peer(&p.address, peer_id));
+                if !(st.disc.pinned.contains(&peer_id) && st.known.contains_key(&peer_id))
+                    && let Some(a) = from_peer_itself(st.known.get(&peer_id), &reported, working.as_ref())
+                {
+                    st.dirty |= add_known(&mut st.known, a, me, st.disc.allow_local, true);
                 }
             }
         }
@@ -1328,7 +1415,11 @@ fn on_event(swarm: &mut Swarm<Behaviour>, st: &mut State, out: &Out, id_proto: &
                     {
                         kad_add(swarm, &p, a.clone());
                     }
-                    st.dirty |= add_known(&mut st.known, a, me, st.disc.allow_local, false);
+                    let replace = peer_of(&a).is_some_and(|p| {
+                        let fails = st.backoff.get(&p).map_or(0, |b| b.fails);
+                        !st.disc.pinned.contains(&p) && !st.peers.contains_key(&p) && st.known.get(&p).is_some_and(|old| hearsay_replaces(old, &a, fails))
+                    });
+                    st.dirty |= add_known(&mut st.known, a, me, st.disc.allow_local, replace);
                 }
             }
         },
@@ -1372,8 +1463,10 @@ fn on_event(swarm: &mut Swarm<Behaviour>, st: &mut State, out: &Out, id_proto: &
             _ => {}
         },
         SwarmEvent::Behaviour(BehaviourEvent::Relay(e)) => relay_event(st, e),
-        SwarmEvent::Behaviour(BehaviourEvent::RelayClient(relay::client::Event::ReservationReqAccepted { relay_peer_id, .. })) => {
-            tracing::info!("p2p: {relay_peer_id} now relays for us");
+        SwarmEvent::Behaviour(BehaviourEvent::RelayClient(relay::client::Event::ReservationReqAccepted { relay_peer_id, renewal, .. })) => {
+            if st.relay_backoff.remove(&relay_peer_id).is_some() || !renewal {
+                tracing::info!("p2p: {relay_peer_id} now relays for us");
+            }
         }
         SwarmEvent::Behaviour(BehaviourEvent::Dcutr(e)) => match e.result {
             Ok(_) => {
@@ -1553,5 +1646,53 @@ mod pex_tests {
         assert!(has(&known[&gone_direct]), "a direct address we are not connected to may still be worth a try");
         assert!(!has(&known[&gone_relayed]), "a relayed address of an absent peer is most likely stale");
         assert!(!has(&known[&asker]), "not the asker itself");
+    }
+
+    #[test]
+    fn addresses_inside_a_vpn_or_a_providers_network_are_not_shared() {
+        let ok = |a: &str| usable(&a.parse().unwrap(), false);
+        assert!(!ok("/ip4/100.64.0.1/tcp/1") && !ok("/ip4/100.122.70.26/tcp/7651") && !ok("/ip4/100.127.255.255/tcp/1"));
+        assert!(ok("/ip4/100.63.255.255/tcp/1") && ok("/ip4/100.128.0.0/tcp/1"));
+        assert!(usable(&"/ip4/100.122.70.26/tcp/7651".parse().unwrap(), true), "the user may still choose one");
+    }
+
+    #[test]
+    fn a_peers_own_word_updates_a_stale_address_but_not_a_working_one() {
+        let (p, r1, r2) = (PeerId::random(), PeerId::random(), PeerId::random());
+        let (d1, d2, c1, c2) = (direct(p, 1), direct(p, 2), relayed(p, r1), relayed(p, r2));
+        let f = |old: Option<&Multiaddr>, list: &[&Multiaddr], working: Option<&Multiaddr>| from_peer_itself(old, &list.iter().map(|a| (*a).clone()).collect::<Vec<_>>(), working);
+        assert_eq!(f(None, &[&c1, &d1], None), Some(d1.clone()), "a direct one is best");
+        assert_eq!(f(Some(&c1), &[&c2], None), Some(c2.clone()), "it moved to another relay");
+        assert_eq!(f(Some(&c1), &[&c2, &c1], None), None, "still right: no change, whatever the order");
+        assert_eq!(f(Some(&c1), &[&c1, &d1], None), Some(d1.clone()), "it became directly reachable");
+        assert_eq!(f(Some(&d1), &[&d2], None), Some(d2.clone()), "its address changed");
+        assert_eq!(f(Some(&d1), &[&d2], Some(&d1)), None, "we are talking to it there right now");
+        assert_eq!(f(Some(&d1), &[&c1], None), None, "a relayed address never takes the place of a direct one");
+        assert_eq!(f(Some(&d1), &[], None), None);
+    }
+
+    #[test]
+    fn hearsay_only_replaces_an_address_that_keeps_failing() {
+        let (p, r1, r2) = (PeerId::random(), PeerId::random(), PeerId::random());
+        assert!(!hearsay_replaces(&relayed(p, r1), &relayed(p, r2), 2));
+        assert!(hearsay_replaces(&relayed(p, r1), &relayed(p, r2), 3));
+        assert!(!hearsay_replaces(&direct(p, 1), &relayed(p, r2), 100));
+    }
+
+    #[test]
+    fn dead_addresses_are_forgotten_only_after_a_long_time_online() {
+        let (p, r) = (PeerId::random(), PeerId::random());
+        let (t0, h) = (Instant::now(), |n: u64| Duration::from_secs(n * 3600));
+        assert!(!give_up(&relayed(p, r), t0, Some(t0), t0 + h(23)));
+        assert!(give_up(&relayed(p, r), t0, Some(t0), t0 + h(24)));
+        assert!(!give_up(&direct(p, 1), t0, Some(t0), t0 + h(100)));
+        assert!(give_up(&direct(p, 1), t0, Some(t0), t0 + h(168)));
+        assert!(!give_up(&relayed(p, r), t0, None, t0 + h(1000)), "we were the ones offline");
+        assert!(!give_up(&relayed(p, r), t0, Some(t0 + h(990)), t0 + h(1000)), "we have only just come back");
+    }
+
+    #[test]
+    fn a_relay_that_refuses_is_asked_less_and_less_often() {
+        assert_eq!([0, 1, 2, 6, 7, 1000].map(|n| relay_wait(n).as_secs()), [30, 60, 120, 1920, 3600, 3600]);
     }
 }

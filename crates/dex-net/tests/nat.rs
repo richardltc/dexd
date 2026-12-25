@@ -126,3 +126,21 @@ async fn getting_a_relay_reservation_while_holding_a_relayed_connection_does_not
     // a node that is only reachable through a relay does not offer relay service itself
     assert!(!client.info().await.unwrap().external_addrs.is_empty());
 }
+
+/// A relay that refuses (or later drops) our slot closes the listener behind it. dexd used to ignore that and went on
+/// believing the relay carried its connections, so it never asked again and nobody could reach it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_relay_slot_is_not_counted_as_held() {
+    let dir = tempfile::tempdir().unwrap();
+    // no external address: this peer does not offer to relay
+    let (not_a_relay, hidden) = (node(dir.path(), "plain"), node(dir.path(), "hidden"));
+    let a = addr(&not_a_relay).await;
+    hidden.dial(a.clone()).await.unwrap();
+    hidden.reserve_relay(a).await.unwrap();
+    let t = Instant::now();
+    while !hidden.info().await.unwrap().relays.is_empty() {
+        assert!(t.elapsed() < Duration::from_secs(20), "a slot we do not have is still counted");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(hidden.info().await.unwrap().peers.len(), 1, "the connection itself is kept");
+}

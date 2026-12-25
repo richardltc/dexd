@@ -863,3 +863,13 @@ Follows `docs/pairing-proposal.md` and the choices of the same day. What exists 
 - **Reported by the user:** on the phone, 228 RDD could not take part of an offer of 5 DIVI for 575 RDD. The Swap page never gave a smallest part, and `orders.create` without `min_amount` means the whole offer.
 - **Decision (user):** "Set my rate" has a tick box, "Let people take part of this offer", on by default. The smallest part is a tenth of the offer, or more where network fees would be over a tenth of a smaller swap (the least of 2026-12-16). Unticked, the offer must be taken whole. My Offers says which it is.
 - **Unchanged:** the RPC default (`min_amount` left out means the whole amount), and offers that already exist.
+
+## 2026-12-25: peer network: stale addresses and lost relay slots
+
+- **Asked by the user:** can dexds reach each other better without a central server? Any change must keep dexd light and efficient, so this adds no dependency and no new traffic.
+- **Lost relay slots:** when a relay refused or dropped our slot, dexd went on believing it had it and never asked again. It now asks again (or asks another relay) after 30 s, doubling to an hour at most.
+- **Stale addresses:** a peer's own word over a live connection now replaces an old address, unless the old one is direct and in use or still in its list. An address heard from others replaces ours only after ours failed three times, and a relayed one never replaces a direct one. Addresses from the config or the program are never replaced this way.
+- **Forgetting:** a relayed address that has not answered for a day, or a direct one for a week, is forgotten. Only time in which dexd was connected to someone counts, and it starts again when dexd restarts.
+- **100.64.0.0/10** (providers' inner networks, Tailscale) is no longer remembered or passed on, like other private addresses. `[p2p] bootstrap` accepts private addresses, since the owner chose them.
+- **Removed:** a loop meant to give saved peers to the DHT at start. It ran on an empty list. They are dialled directly and join the DHT when they answer; giving them to it earlier would only make it dial dead addresses.
+- **Open:** a second built-in seed (Tamas's server, if they agree), listening on IPv6 by default, QUIC (weigh the size first).
