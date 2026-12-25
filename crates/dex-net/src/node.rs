@@ -453,16 +453,19 @@ impl P2p {
 
 /// The project's master node (decided 2026-12-10: no DNS seeds at first), with its peer id (its key is
 /// `p2p.key` in its data folder, so the id stays the same across restarts and upgrades): dexd checks who answers.
-const MASTER_NODE: &[&str] = &["/ip4/172.237.100.109/tcp/7651/p2p/12D3KooWCQhL3Mb41r2ezwEgaLh9oPykn2gWzSJ6XUyqgvjSpta7"];
+const MASTER_NODE: &str = "/ip4/172.237.100.109/tcp/7651/p2p/12D3KooWCQhL3Mb41r2ezwEgaLh9oPykn2gWzSJ6XUyqgvjSpta7";
 
-/// Seed addresses that come with the program, as `ip:port` or full addresses. This is the project's master node: it
-/// is only a way in (it introduces other peers and can relay), never needed once a peer has met others. Empty until
-/// its address is known; add it here and nowhere else. Prefer the full form with `/p2p/<peer id>` once it is fixed, so
-/// that dexd also checks who answers.
+/// A public dexd run by another person, who agreed to be listed (2026-12-25): new users can join while the master node
+/// is down. It serves mainnet only.
+const SECOND_NODE: &str = "/ip4/152.53.111.201/tcp/7651/p2p/12D3KooWMmtCqcTTqc1ZLs9ssHk41kSubL9TUuoFXf8zGp7NvV6N";
+
+/// Seed addresses that come with the program, as full addresses, so that dexd also checks who answers. They are
+/// only a way in (they introduce other peers and can relay), never needed once a peer has met others. Any one of them
+/// is enough. Add new ones here and nowhere else, run by different people where possible.
 pub fn default_seeds(network: Network) -> &'static [&'static str] {
     match network {
-        Network::Mainnet => MASTER_NODE,
-        Network::Testnet => MASTER_NODE,
+        Network::Mainnet => &[MASTER_NODE, SECOND_NODE],
+        Network::Testnet => &[MASTER_NODE],
         Network::Regtest => &[],
     }
 }

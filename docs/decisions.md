@@ -872,4 +872,5 @@ Follows `docs/pairing-proposal.md` and the choices of the same day. What exists 
 - **Forgetting:** a relayed address that has not answered for a day, or a direct one for a week, is forgotten. Only time in which dexd was connected to someone counts, and it starts again when dexd restarts.
 - **100.64.0.0/10** (providers' inner networks, Tailscale) is no longer remembered or passed on, like other private addresses. `[p2p] bootstrap` accepts private addresses, since the owner chose them.
 - **Removed:** a loop meant to give saved peers to the DHT at start. It ran on an empty list. They are dialled directly and join the DHT when they answer; giving them to it earlier would only make it dial dead addresses.
-- **Open:** a second built-in seed (Tamas's server, if they agree), listening on IPv6 by default, QUIC (weigh the size first).
+- **A second built-in seed (user; Tamas agreed):** Tamas's server, `152.53.111.201:7651`, is on the built-in list for mainnet, so new users can join while the master node is down. The phone app uses the same list; its "can a seed be reached" check could not read these addresses and now tries each of them.
+- **Open:** listening on IPv6 by default, QUIC (weigh the size first).

@@ -64,14 +64,22 @@ const SETTLE: Duration = Duration::from_secs(15);
 
 /// Tells a blocked network from a fault of our own: can a seed node be reached at all?
 fn diagnose(network: Network) -> String {
-    for seed in dex_net::default_seeds(network) {
-        let Ok(addr) = seed.parse::<std::net::SocketAddr>() else { continue };
-        return match std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
-            Ok(_) => format!("The seed node at {addr} can be reached, but no dexd connection was made."),
-            Err(e) => format!("This network cannot reach the seed node at {addr}: {e}."),
-        };
+    let mut problem = "There is no seed node to try.".to_string();
+    for addr in dex_net::default_seeds(network).iter().filter_map(|s| socket_of(s)) {
+        match std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
+            Ok(_) => return format!("The seed node at {addr} can be reached, but no dexd connection was made."),
+            Err(e) => problem = format!("This network cannot reach the seed node at {addr}: {e}."),
+        }
     }
-    "There is no seed node to try.".into()
+    problem
+}
+
+/// The IP and port in `/ip4/203.0.113.5/tcp/7651/p2p/...`.
+fn socket_of(seed: &str) -> Option<SocketAddr> {
+    let mut parts = seed.split('/').skip(2);
+    let ip = parts.next()?.parse().ok()?;
+    let port = parts.nth(1)?.parse().ok()?;
+    Some(SocketAddr::new(ip, port))
 }
 
 /// For tests on a machine of their own: which nodes to use instead of the ones found on the network.
@@ -318,5 +326,14 @@ mod tests {
         assert_ne!(ids[0], ids[1]);
         let host = |a: &str| a.split('/').nth(2).unwrap().to_string();
         assert_ne!(host(WATCHERS[0]), host(WATCHERS[1]), "two servers, so one failing leaves the other");
+    }
+
+    #[test]
+    fn every_built_in_seed_can_be_tried() {
+        for s in dex_net::default_seeds(Network::Mainnet) {
+            assert_eq!(socket_of(s).unwrap().port(), 7651, "{s}");
+        }
+        assert_eq!(socket_of("/ip4/203.0.113.5/tcp/99/p2p/x"), Some("203.0.113.5:99".parse().unwrap()));
+        assert_eq!(socket_of("/ip4/203.0.113.5"), None);
     }
 }
