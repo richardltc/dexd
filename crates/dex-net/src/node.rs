@@ -11,6 +11,7 @@ use libp2p::multiaddr::Protocol;
 use libp2p::request_response::{self, OutboundRequestId, ProtocolSupport, ResponseChannel};
 use crate::dialgate::{Gate, GateBehaviour};
 use crate::dialstats::DialStats;
+use crate::publiconly::PublicOnly;
 use crate::relayload::{self, RelayLoad};
 use crate::reputation::Reputation;
 use libp2p::swarm::{ConnectionId, SwarmEvent, dial_opts::DialOpts};
@@ -145,7 +146,7 @@ pub struct NetInfo {
 /// so the struct lives in a module that allows it.
 #[allow(unreachable_code)]
 mod behaviour {
-    use super::{GateBehaviour, MemoryStore, SwapCodec, autonat, connection_limits, dcutr, gossipsub, identify, kad, mdns, ping, relay, request_response, upnp};
+    use super::{GateBehaviour, MemoryStore, PublicOnly, SwapCodec, autonat, connection_limits, dcutr, gossipsub, identify, kad, mdns, ping, relay, request_response, upnp};
     use libp2p::swarm::NetworkBehaviour;
 
     #[derive(NetworkBehaviour)]
@@ -156,7 +157,7 @@ mod behaviour {
         pub book: request_response::Behaviour<SwapCodec>,
         pub pex: request_response::Behaviour<SwapCodec>,
         pub mdns: super::Toggle<mdns::tokio::Behaviour>,
-        pub kad: super::Toggle<kad::Behaviour<MemoryStore>>,
+        pub kad: super::Toggle<PublicOnly<kad::Behaviour<MemoryStore>>>,
         pub autonat: autonat::Behaviour,
         pub relay: super::Toggle<relay::Behaviour>,
         pub relay_client: relay::client::Behaviour,
@@ -268,7 +269,7 @@ impl P2p {
                 let mut k = kad::Behaviour::with_config(me, MemoryStore::new(me), kc);
                 // answer lookups from everyone; once NAT detection exists, peers that cannot be reached will stay clients
                 k.set_mode(Some(kad::Mode::Server));
-                Some(k)
+                Some(PublicOnly::new(k, if only_global { |a| usable(a, false) } else { |a| usable(a, true) }))
             }
             .into(),
             autonat: autonat::Behaviour::new(key.public().to_peer_id(), autonat::Config { only_global_ips: only_global, ..Default::default() }),
@@ -631,7 +632,7 @@ fn relay_wait(fails: u32) -> Duration {
 }
 
 /// Is this address worth remembering or passing on?
-fn usable(addr: &Multiaddr, allow_local: bool) -> bool {
+pub(crate) fn usable(addr: &Multiaddr, allow_local: bool) -> bool {
     match addr.iter().next() {
         // addresses that only mean something inside one network are useless to others
         Some(Protocol::Ip4(ip)) => allow_local || !(ip.is_loopback() || ip.is_unspecified() || ip.is_private() || ip.is_link_local() || is_shared(ip)),

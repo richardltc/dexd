@@ -13,6 +13,7 @@ mod identity;
 mod dialgate;
 mod dialstats;
 mod node;
+mod publiconly;
 mod relayload;
 pub mod book;
 pub mod order;
