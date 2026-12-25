@@ -227,16 +227,7 @@ impl SyncHandle {
 
     /// Saves the headers now instead of at the next 20-second look, for a program about to stop following.
     pub fn save(&self) {
-        let Some(path) = self.shared.cfg.cache_path.clone() else { return };
-        let (base, headers) = {
-            let c = lock(&self.shared.chain);
-            (c.base_hash(), c.best_headers())
-        };
-        if !headers.is_empty()
-            && let Err(e) = crate::cache::save(&path, &base, &headers)
-        {
-            tracing::warn!("{}: cannot save headers: {e}", self.params.coin.ticker());
-        }
+        self.shared.save_headers();
     }
 
     pub fn coin(&self) -> dex_types::CoinId {
@@ -473,6 +464,8 @@ struct Shared {
     clock_skew: std::sync::atomic::AtomicU32,
     cfg: SyncConfig,
     chain: Mutex<HeaderChain>,
+    /// The block up to which the headers are in the cache file, once this run has written it.
+    saved_to: Mutex<Option<(u32, Hash32)>>,
     peers: Mutex<HashMap<SocketAddr, PeerView>>,
     /// Groups with a connection or a connection attempt in progress.
     busy_groups: Mutex<HashSet<u64>>,
@@ -545,6 +538,7 @@ pub fn spawn(params: &'static ChainParams, cfg: SyncConfig) -> SyncHandle {
         params,
         cfg,
         chain: Mutex::new(chain),
+        saved_to: Mutex::default(),
         peers: Mutex::new(HashMap::new()),
         busy_groups: Mutex::new(HashSet::new()),
         scan: Mutex::new(ScanState::default()),
@@ -759,25 +753,46 @@ async fn mempool_session(s: &Arc<Shared>, peer: &mut Peer, asked: &Mutex<Asked>,
 
 /// Saves the header chain whenever its tip has moved (checked every 20 seconds).
 async fn save_task(shared: Arc<Shared>) {
-    let Some(path) = shared.cfg.cache_path.clone() else { return };
-    let mut saved_tip = lock(&shared.chain).tip_hash();
+    if shared.cfg.cache_path.is_none() {
+        return;
+    }
+    let mut tip = lock(&shared.chain).tip_hash();
     loop {
         tokio::time::sleep(Duration::from_secs(20)).await;
-        let (tip, base, headers) = {
-            let c = lock(&shared.chain);
-            if c.tip_hash() == saved_tip {
-                continue;
-            }
-            (c.tip_hash(), c.base_hash(), c.best_headers())
-        };
-        match crate::cache::save(&path, &base, &headers) {
-            Ok(()) => saved_tip = tip,
-            Err(e) => tracing::warn!("{}: cannot save headers: {e}", shared.params.coin.ticker()),
+        let now = lock(&shared.chain).tip_hash();
+        if now != tip && shared.save_headers() {
+            tip = now;
         }
     }
 }
 
 impl Shared {
+    /// Brings the saved headers up to date. New headers are added to the end of the file; the whole file is written only
+    /// the first time and when the best chain moved to another branch. (Writing all of it for every block cost 5 GB of
+    /// disk writes a day.) Returns whether the file is up to date.
+    fn save_headers(&self) -> bool {
+        let Some(path) = &self.cfg.cache_path else { return false };
+        // held throughout, so two savers cannot mix their writes
+        let mut saved = lock(&self.saved_to);
+        let (tip, bytes, whole) = {
+            let c = lock(&self.chain);
+            let tip = (c.tip_height(), c.tip_hash());
+            match *saved {
+                Some(s) if s == tip => return true,
+                Some((h, hash)) if c.hash_at(h) == Some(hash) => (tip, crate::cache::part(c.headers_above(h)), false),
+                _ if tip.0 == c.base_height() => return true, // nothing to save yet
+                _ => (tip, crate::cache::whole(&c.base_hash(), c.headers_above(c.base_height())), true),
+            }
+        };
+        let done = if whole { crate::cache::write(path, &bytes) } else { crate::cache::append(path, &bytes) };
+        // after a failure we do not know what the file holds: write all of it next time
+        *saved = done.is_ok().then_some(tip);
+        if let Err(e) = &done {
+            tracing::warn!("{}: cannot save headers: {e}", self.params.coin.ticker());
+        }
+        done.is_ok()
+    }
+
     /// This computer's clock plus any skew a test added.
     fn now(&self) -> u32 {
         now_secs().saturating_add(self.clock_skew.load(std::sync::atomic::Ordering::SeqCst))
@@ -1531,6 +1546,7 @@ mod tests {
             params,
             cfg: SyncConfig { target_peers: 8, quorum: 3, connect: vec![], cache_path: None, start_height: None, mempool: true },
             chain: Mutex::new(chain),
+            saved_to: Mutex::default(),
             peers: Mutex::new(HashMap::new()),
             busy_groups: Mutex::new(HashSet::new()),
             scan: Mutex::new(ScanState::default()),
@@ -1646,6 +1662,55 @@ mod tests {
         (0..len).map(|i| { let x = hdr(&prev, salt + i); prev = x.hash(); x }).collect()
     }
 
+    #[test]
+    fn saved_headers_are_added_to_and_rewritten_only_when_the_branch_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h.bin");
+        let (mut s, hs) = shared_with_chain(10);
+        s.cfg.cache_path = Some(path.clone());
+        let same = |s: &Shared| {
+            let c = lock(&s.chain);
+            std::fs::read(&path).unwrap() == crate::cache::whole(&c.base_hash(), c.headers_above(c.base_height()))
+        };
+        assert!(s.save_headers() && same(&s), "the first save writes it all");
+
+        // new blocks are added to the end: a mark put at the start of the file (its magic) stays as it is
+        let mark = |b: u8| {
+            let mut f = std::fs::read(&path).unwrap();
+            f[0] = b;
+            std::fs::write(&path, f).unwrap();
+        };
+        mark(b'?');
+        let a = hdr(&hs[9].hash(), 50);
+        let b = hdr(&a.hash(), 51);
+        lock(&s.chain).add_headers(&[a, b], 2_000_000_000).unwrap();
+        assert!(s.save_headers());
+        assert_eq!(std::fs::read(&path).unwrap()[0], b'?', "not written again");
+        mark(b'D');
+        assert!(same(&s), "the same bytes as a whole file");
+        assert!(s.save_headers() && same(&s), "nothing new: nothing added");
+
+        // another, longer branch from block 8: the end of the file is wrong now, so all of it is written
+        let mut prev = hs[7].hash();
+        let fork: Vec<_> = (0..8).map(|i| { let h = hdr(&prev, 100 + i); prev = h.hash(); h }).collect();
+        lock(&s.chain).add_headers(&fork, 2_000_000_000).unwrap();
+        assert_eq!(lock(&s.chain).tip_hash(), prev, "the fork is the best chain");
+        assert!(s.save_headers() && same(&s));
+
+        // the file went away: that save fails, the next one writes it all
+        std::fs::remove_file(&path).unwrap();
+        lock(&s.chain).add_headers(&[hdr(&prev, 200)], 2_000_000_000).unwrap();
+        assert!(!s.save_headers());
+        assert!(s.save_headers() && same(&s));
+
+        // and what is there loads as the same chain, even when the last header was cut off half way
+        let tip = lock(&s.chain).tip_height();
+        assert_eq!(chain_from(s.params, 100, [9; 32], Some(&path)).tip_height(), tip);
+        let f = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &f[..f.len() - 30]).unwrap();
+        assert_eq!(chain_from(s.params, 100, [9; 32], Some(&path)).tip_height(), tip - 1);
+    }
+
     fn reorgs(rx: &mut tokio::sync::broadcast::Receiver<ChainEvent>) -> usize {
         std::iter::from_fn(|| rx.try_recv().ok()).filter(|e| matches!(e, ChainEvent::Reorg { .. })).count()
     }
@@ -1658,7 +1723,8 @@ mod tests {
             peer(&s, g, g as u64, Some(h(150)));
         }
         assert_eq!(s.refresh().1.verified_height, 150);
-        let saved = lock(&s.chain).best_headers();
+        let all = |c: &HeaderChain| c.headers_above(c.base_height()).map(<[u8]>::to_vec).collect::<Vec<_>>();
+        let saved = all(&lock(&s.chain));
         let mut rx = s.events.subscribe();
         // without proof of work, headers cost nothing: 2,000 of them forking right at the checkpoint
         peer(&s, 9, 9, None);
@@ -1667,7 +1733,7 @@ mod tests {
         assert!(r.is_err(), "the peer is dropped: its deep fork has no backing while ours has a quorum");
         let chain = lock(&s.chain);
         assert_eq!((chain.tip_height(), chain.tip_hash()), (150, h(150)), "the real chain stays best");
-        assert_eq!(chain.best_headers(), saved, "nothing the scan read is undone, and the header cache saves the real chain");
+        assert_eq!(all(&chain), saved, "nothing the scan read is undone, and the header cache saves the real chain");
         drop(chain);
         assert_eq!(reorgs(&mut rx), 0);
         lock(&s.peers).remove(&addr(9));
@@ -1804,6 +1870,7 @@ mod tests {
             params,
             cfg: SyncConfig { target_peers: 8, quorum: 3, connect: vec![], cache_path: None, start_height: None, mempool: true },
             chain: Mutex::new(HeaderChain::from_genesis(params)),
+            saved_to: Mutex::default(),
             peers: Mutex::new(HashMap::new()),
             busy_groups: Mutex::new(HashSet::new()),
             scan: Mutex::new(ScanState::default()),
@@ -1826,6 +1893,7 @@ mod tests {
             params,
             cfg: SyncConfig { target_peers: 8, quorum: 3, connect: vec![], cache_path: None, start_height: None, mempool: true },
             chain: Mutex::new(HeaderChain::new(params, 100, [9; 32])),
+            saved_to: Mutex::default(),
             peers: Mutex::new(HashMap::new()),
             busy_groups: Mutex::new(HashSet::new()),
             scan: Mutex::new(ScanState::default()),
@@ -1896,6 +1964,7 @@ mod tests {
             clock_skew: Default::default(),
             cfg: SyncConfig { target_peers: 8, quorum: 3, connect: vec![], cache_path: None, start_height: None, mempool: true },
             chain: Mutex::new(HeaderChain::new(dex_chain::params(dex_types::CoinId::Ltc, dex_types::Network::Regtest).unwrap(), 100, [9; 32])),
+            saved_to: Mutex::default(),
             peers: Mutex::new(HashMap::new()),
             busy_groups: Mutex::new(HashSet::new()),
             status: Mutex::new(SyncStatus { state: "starting", peers: 0, tip_height: 0, verified_height: 0, peer_height: 0, progress: 0.0, swaps_paused: false, scanned_height: None, scan_from: 0, scan_active: false, warnings: vec![] }),

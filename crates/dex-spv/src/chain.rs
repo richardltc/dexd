@@ -133,9 +133,10 @@ impl HeaderChain {
         BlockHeader::parse(&mut crate::wire::Cursor::new(&node.raw), self.params).ok()
     }
 
-    /// The headers of the best chain after the checkpoint, as received.
-    pub fn best_headers(&self) -> Vec<Vec<u8>> {
-        self.best.iter().skip(1).map(|h| self.nodes[h].raw.clone()).collect()
+    /// The headers of the best chain above `height` (the checkpoint or later), as received.
+    pub fn headers_above(&self, height: u32) -> impl Iterator<Item = &[u8]> {
+        let skip = height.saturating_sub(self.base_height) as usize + 1;
+        self.best.iter().skip(skip).map(|h| self.nodes[h].raw.as_slice())
     }
 
     /// The checkpoint the chain starts from.

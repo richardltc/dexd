@@ -267,7 +267,7 @@ impl P2p {
                 let mut kc = kad::Config::new(libp2p::StreamProtocol::try_from_owned(kad_proto.clone()).expect("protocol names start with a slash"));
                 kc.set_query_timeout(Duration::from_secs(10));
                 let mut k = kad::Behaviour::with_config(me, MemoryStore::new(me), kc);
-                // answer lookups from everyone; once NAT detection exists, peers that cannot be reached will stay clients
+                // until we know whether others can reach us, answer lookups (see `sync_dht_mode`)
                 k.set_mode(Some(kad::Mode::Server));
                 Some(PublicOnly::new(k, if only_global { |a| usable(a, false) } else { |a| usable(a, true) }))
             }
@@ -834,6 +834,23 @@ fn sync_relay_status(swarm: &mut Swarm<Behaviour>, st: &mut State) {
     }
 }
 
+/// Whether to take part in the DHT as one of the peers that hold records and answer lookups. A dexd that nobody can
+/// reach directly only asks: otherwise everyone's DHT keeps it in its table and goes on dialling it (through a relay, or
+/// at a dead address once it is off), and lookups wait for it. Its own offers are still announced and found as before.
+fn dht_mode(nat: &autonat::NatStatus, external: &[Multiaddr]) -> kad::Mode {
+    if *nat == autonat::NatStatus::Private && external.iter().all(is_relayed) { kad::Mode::Client } else { kad::Mode::Server }
+}
+
+fn sync_dht_mode(swarm: &mut Swarm<Behaviour>, st: &State) {
+    let mode = dht_mode(&st.nat, &st.external);
+    if let Some(k) = swarm.behaviour_mut().kad.as_mut()
+        && k.mode() != mode
+    {
+        tracing::debug!("p2p: DHT {mode}");
+        k.set_mode(Some(mode));
+    }
+}
+
 fn try_reserve(swarm: &mut Swarm<Behaviour>, st: &mut State) {
     if st.nat != autonat::NatStatus::Private || st.relayed.len() >= 2 {
         return;
@@ -1151,6 +1168,7 @@ fn on_command(swarm: &mut Swarm<Behaviour>, st: &mut State, c: Cmd) {
                 st.external.push(addr);
             }
             sync_relay_status(swarm, st);
+            sync_dht_mode(swarm, st);
         }
         Cmd::Protect { peers } => st.protected = peers,
         Cmd::Penalize { peer, points } => penalize(swarm, st, peer, points, "reported by dexd"),
@@ -1465,6 +1483,7 @@ fn on_event(swarm: &mut Swarm<Behaviour>, st: &mut State, out: &Out, id_proto: &
         SwarmEvent::Behaviour(BehaviourEvent::Autonat(autonat::Event::StatusChanged { old, new })) => {
             tracing::info!("p2p: reachability {} -> {}", nat_name(&old), nat_name(&new));
             st.nat = new;
+            sync_dht_mode(swarm, st);
             try_reserve(swarm, st);
         }
         SwarmEvent::ExternalAddrConfirmed { address } => {
@@ -1473,10 +1492,12 @@ fn on_event(swarm: &mut Swarm<Behaviour>, st: &mut State, out: &Out, id_proto: &
                 st.external.push(address);
             }
             sync_relay_status(swarm, st);
+            sync_dht_mode(swarm, st);
         }
         SwarmEvent::ExternalAddrExpired { address } => {
             st.external.retain(|a| *a != address);
             sync_relay_status(swarm, st);
+            sync_dht_mode(swarm, st);
         }
         SwarmEvent::Behaviour(BehaviourEvent::Upnp(e)) => match e {
             upnp::Event::NewExternalAddr { external_addr, .. } => tracing::info!("p2p: router opened the port: {external_addr}"),
@@ -1725,6 +1746,18 @@ mod pex_tests {
         assert!(give_up(&direct(p, 1), t0, Some(t0), t0 + h(168)));
         assert!(!give_up(&relayed(p, r), t0, None, t0 + h(1000)), "we were the ones offline");
         assert!(!give_up(&relayed(p, r), t0, Some(t0 + h(990)), t0 + h(1000)), "we have only just come back");
+    }
+
+    #[test]
+    fn only_a_peer_that_nobody_can_reach_leaves_the_dht_to_others() {
+        use autonat::NatStatus::{Private, Public, Unknown};
+        let p = PeerId::random();
+        let (d, c) = (direct(p, 1), relayed(p, PeerId::random()));
+        assert_eq!(dht_mode(&Unknown, &[]), kad::Mode::Server, "a network of one's own has nobody to ask");
+        assert_eq!(dht_mode(&Private, &[]), kad::Mode::Client);
+        assert_eq!(dht_mode(&Private, &[c.clone()]), kad::Mode::Client, "a relayed address is not being reachable");
+        assert_eq!(dht_mode(&Private, &[c, d.clone()]), kad::Mode::Server, "the owner says it is reachable");
+        assert_eq!(dht_mode(&Public(d), &[]), kad::Mode::Server);
     }
 
     #[test]

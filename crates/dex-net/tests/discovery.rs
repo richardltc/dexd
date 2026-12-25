@@ -178,3 +178,29 @@ async fn a_seed_that_starts_later_is_found() {
     let _seed = P2p::start(sc).unwrap();
     until("b to find the seed once it is up", 60, async || connected(&b).await == 1).await;
 }
+
+/// Peers that nobody can reach stop holding records and answering lookups (they would only be dialled in vain), but
+/// what they offer is still announced, and they still find what others offer.
+#[tokio::test(flavor = "multi_thread")]
+async fn peers_that_cannot_be_reached_still_announce_and_find() {
+    let dir = tempfile::tempdir().unwrap();
+    let hidden = |name: &str| {
+        let mut c = cfg(dir.path(), name);
+        (c.target_peers, c.listen) = (0, vec![]);
+        P2p::start(c).unwrap()
+    };
+    let mut c = cfg(dir.path(), "seed");
+    c.target_peers = 0;
+    let seed = P2p::start(c).unwrap();
+    let (maker, taker, at) = (hidden("maker"), hidden("taker"), addr(&seed).await);
+    maker.dial(at.clone()).await.unwrap();
+    taker.dial(at).await.unwrap();
+    for p in [&maker, &taker] {
+        until("the peer to learn that it cannot be reached", 60, async || p.info().await.unwrap().nat == "private").await;
+    }
+    maker.provide("dex/regtest/pair/LTC-RDD").await;
+    until("the taker to find the maker", 30, async || {
+        taker.find_providers("dex/regtest/pair/LTC-RDD").await.map(|v| v.contains(&maker.peer_id())).unwrap_or(false)
+    })
+    .await;
+}
