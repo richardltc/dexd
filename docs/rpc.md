@@ -38,6 +38,8 @@ curl -s -H "Authorization: Bearer $(cat ~/.dexd/rpc.cookie)" \
 | `wallet.create` | `password`, `word_count?` (12 or 24, default 24) | `{words, warning, next_step}`. The only time the words are shown. Leaves the wallet unlocked. |
 | `wallet.restore` | `password`, `words`, `since`? | `WalletStatus` (backup counts as confirmed). `since` is the day the wallet was first used (`YYYY-MM-DD`, `YYYY-MM`, or `all`); see `wallet.rescan` |
 | `wallet.unlock` | `password`, `timeout_secs?` | `WalletStatus` |
+| `wallet.auto_unlock_on` | `password` | Has dexd unlock the wallet by itself whenever it starts, so offers come back with nobody there. Off by default; `wallet.status` says `auto_unlock`. A second encrypted copy of the wallet (`wallet.auto`) is kept, and its random key goes in the system's password store: GNOME Keyring or KWallet through `secret-tool`, the macOS login keychain, or on Windows a file only that Windows user can decrypt. 1010 `AutoUnlockUnavailable` if that does not work. Whoever can use the computer account can then use the coins. Not for paired devices. |
+| `wallet.auto_unlock_off` | | Ends that, and removes the copy and the key. |
 | `wallet.lock` | – | `WalletStatus` |
 | `wallet.backup_challenge` | – | `{positions, instructions}`: three 1-based word positions, smallest first |
 | `wallet.confirm_backup` | `words` (array, in the order of `positions`) | `WalletStatus`. One attempt per challenge. |
@@ -48,7 +50,9 @@ curl -s -H "Authorization: Bearer $(cat ~/.dexd/rpc.cookie)" \
 
 | Method | Params | Result |
 |---|---|---|
-| `node.info` | – | `{version, network, data_dir, rpc_listen, uptime_secs}` (`network` is `mainnet`, `testnet` or `regtest`) |
+| `node.restart` | | Restarts dexd with the same arguments; an unlocked wallet stays unlocked. 1702 while a swap is running. Not for paired devices. |
+| `node.start_at_login` | `on` | Has dexd start when the user logs in (Linux, macOS, Windows), or ends that. `node.info` says `starts_at_login`. Not for paired devices. |
+| `node.info` | – | `{version, network, data_dir, rpc_listen, uptime_secs, starts_at_login}` (`network` is `mainnet`, `testnet` or `regtest`) |
 | `node.methods` | – | list of every method name |
 | `node.stop` | – | shuts dexd down cleanly. If it has not finished 10 seconds after the request (a connection that will not close, a task that will not end), dexd logs what it was waiting for and ends anyway; swap state is saved before every step, so nothing is lost. The same applies to SIGTERM and Ctrl+C. |
 
@@ -186,7 +190,7 @@ Finding and installing a newer dexd. dexd looks at GitHub (`github.com/richardlt
 | `update.status` | | `{enabled, current, latest, available, page, can_install, checked_at, error, installed, note}`. `enabled`: dexd looks by itself. `latest`: the newest release seen. `available`: `latest` is newer than `current`. `page`: the release notes. `can_install`: `update.install` can install it here (it needs a release key built in and a program for this system). `error`: why the last look failed. `installed`: set after an install, the version waiting for a restart. `note`: plain English for the person. Needs only the view role. |
 | `update.check` | | Looks now and returns the same. 1700 `UpdateFailed` if GitHub cannot be reached. Master token only. |
 | `update.install` | | Downloads and installs the newest release, then returns `update.status` (`installed` is set). Master token only. |
-| `update.restart` | | Stops dexd and starts the installed version in its place, with the same arguments. On Linux and macOS the process id stays the same (a service manager sees no restart). Returns plain English. 1701 `UpdateUnavailable` if no update is installed, 1702 `UpdateBlocked` while a swap is running (nothing is stopped then). Afterwards the wallet is locked and dexd has a new RPC token, so open pages and `rpc.cookie` readers must reconnect (`dex-cli ui`); dexd opens the page itself when it was started from a terminal on a desktop. Master token only. |
+| `update.restart` | | Stops dexd and starts the installed version in its place, with the same arguments. On Linux and macOS the process id stays the same (a service manager sees no restart). Returns plain English. 1701 `UpdateUnavailable` if no update is installed, 1702 `UpdateBlocked` while a swap is running (nothing is stopped then). An unlocked wallet stays unlocked: it is handed to the new process through a pipe, never through a file. dexd has a new RPC token afterwards, so open pages and `rpc.cookie` readers must reconnect (`dex-cli ui`); dexd opens the page itself when it was started from a terminal on a desktop. Master token only. |
 
 What `update.install` checks, before it replaces anything: the release's `SHA256SUMS` file carries a valid ed25519 signature (`SHA256SUMS.sig`) from a release key built into dexd; each program matches its signed checksum; the version is strictly newer than the running one (an old signed release cannot be replayed); and the new program starts and says it is that version. The download is only from GitHub's own hosts over https. The old program is kept as `dexd.previous` (and `dex-cli.previous`), and `dex-cli` beside dexd is replaced too. It never restarts dexd by itself (a running swap is never touched; call `update.restart`, or restart dexd by hand, and unlock the wallet again, to use the new version) and it is refused while a swap is running (1702 `UpdateBlocked`). 1701 `UpdateUnavailable` when there is nothing to install. 1700 when a check failed: nothing was changed. A dexd built without a release key still reports that an update exists, but cannot install it.
 

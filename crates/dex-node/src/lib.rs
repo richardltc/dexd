@@ -62,6 +62,7 @@ mod update;
 mod view;
 mod watcher;
 mod lock_first;
+mod stay_open;
 pub use watcher::{WatchSettings, WatchStatus};
 pub use update::UpdateStatus;
 pub use takeover::Known;
@@ -124,6 +125,16 @@ pub struct Node {
     update: std::sync::Mutex<update::State>,
     update_on: std::sync::atomic::AtomicBool,
     update_busy: std::sync::atomic::AtomicBool,
+    /// Where the key for unlocking at the start is kept (see `stay_open.rs`).
+    vault: Box<dyn stay_open::Vault>,
+    /// Starts dexd at login or stops that, and says whether it does; set by the program, which knows how it was started.
+    login_start: std::sync::OnceLock<LoginStart>,
+}
+
+/// `get`: whether dexd starts at login (`None`: cannot be arranged here). `set`: switch it.
+pub struct LoginStart {
+    pub get: Box<dyn Fn() -> Option<bool> + Send + Sync>,
+    pub set: Box<dyn Fn(bool) -> Result<(), DexError> + Send + Sync>,
 }
 
 #[derive(Default)]
@@ -174,6 +185,8 @@ impl Node {
             update: std::sync::Mutex::new(update::State::default()),
             update_on: std::sync::atomic::AtomicBool::new(false),
             update_busy: std::sync::atomic::AtomicBool::new(false),
+            vault: Box::new(stay_open::SystemVault),
+            login_start: std::sync::OnceLock::new(),
             clock_override: std::sync::Mutex::new(None),
         })
     }
@@ -391,7 +404,7 @@ impl Node {
         } else {
             "The wallet is ready."
         };
-        Ok(WalletStatus { exists, unlocked, backup_confirmed, unlocked_until: slot.unlocked_until, next_step: next_step.into() })
+        Ok(WalletStatus { exists, unlocked, backup_confirmed, unlocked_until: slot.unlocked_until, auto_unlock: self.auto_unlock_is_on(), next_step: next_step.into() })
     }
 
     /// Saves a new wallet file and unlocks it. Argon2 is slow on purpose, so it runs off the async threads.
@@ -1273,6 +1286,7 @@ impl Node {
             clock_offset_secs: clock.offset_secs,
             clock_peers: clock.peers,
             clock_warning: clock.warning,
+            starts_at_login: self.login_start.get().and_then(|l| (l.get)()),
         }
     }
 
@@ -1297,6 +1311,16 @@ impl Node {
     #[doc(hidden)]
     pub fn inject_clock_offset(&self, secs: Option<i64>) {
         *self.clock_override.lock().unwrap_or_else(|e| e.into_inner()) = secs;
+    }
+
+    pub fn configure_login_start(&self, l: LoginStart) {
+        let _ = self.login_start.set(l);
+    }
+
+    pub fn start_at_login(&self, on: bool) -> Result<String, DexError> {
+        let l = self.login_start.get().ok_or_else(|| DexError::internal("this program cannot start at login"))?;
+        (l.set)(on)?;
+        Ok(if on { "dexd will start when you log in to this computer." } else { "dexd will no longer start when you log in." }.into())
     }
 
     pub fn network(&self) -> Network {
@@ -1325,6 +1349,8 @@ pub struct WalletStatus {
     pub backup_confirmed: bool,
     /// Unix time at which the wallet locks itself, if a timeout was set.
     pub unlocked_until: Option<u64>,
+    /// dexd unlocks this wallet by itself when it starts (`wallet.auto_unlock_on`).
+    pub auto_unlock: bool,
     /// What the user should do next, in plain English.
     pub next_step: String,
 }
@@ -1358,6 +1384,8 @@ pub struct NodeInfo {
     pub clock_peers: usize,
     /// Plain English, when this computer's clock is off by a minute or more.
     pub clock_warning: Option<String>,
+    /// Whether dexd starts when the user logs in (`node.start_at_login`); `null` where dexd cannot arrange it.
+    pub starts_at_login: Option<bool>,
 }
 
 /// How far one coin's chain has been followed (`coins.list`).

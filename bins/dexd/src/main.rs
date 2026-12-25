@@ -5,13 +5,14 @@
 mod crash;
 mod config;
 mod browser;
+mod desktop;
 
 use std::ffi::OsString;
 use std::fs::File;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
@@ -19,6 +20,7 @@ use clap::Parser;
 use dex_rpc::{Node, NodeSettings, WatchSettings};
 use dex_store::Store;
 use dex_wallet::{KdfParams, Keystore, fsutil};
+use zeroize::Zeroizing;
 
 /// Peer-to-peer decentralized exchange daemon.
 #[derive(Parser, Debug)]
@@ -42,7 +44,12 @@ struct Args {
     /// Log level: error, warn, info, debug or trace (overrides dexd.toml).
     #[arg(long, value_name = "LEVEL")]
     log_level: Option<String>,
+    /// Used by dexd when it restarts itself: the unlocked wallet comes in on standard input.
+    #[arg(long = HANDED, hide = true)]
+    handed: bool,
 }
+
+const HANDED: &str = "wallet-handed-over";
 
 pub const WALLET_FILE: &str = "wallet.dexw";
 pub const COOKIE_FILE: &str = "rpc.cookie";
@@ -64,19 +71,43 @@ struct Launch {
 
 static LAUNCH: OnceLock<Launch> = OnceLock::new();
 
+/// The unlocked wallet, for the dexd that takes over from this one (`Node::wallet_handoff`). Only set while restarting.
+static HANDOFF: Mutex<Option<Zeroizing<String>>> = Mutex::new(None);
+
+/// A pipe that holds `secret` and nothing else: it is in memory only, and gone once read.
+fn pipe_with(secret: &str) -> std::io::Result<std::io::PipeReader> {
+    use std::io::Write;
+    let (r, mut w) = std::io::pipe()?;
+    w.write_all(secret.as_bytes())?; // far smaller than what a pipe holds, so this cannot block
+    Ok(r)
+}
+
+impl Launch {
+    /// The program's path. Linux adds " (deleted)" to it once an update has replaced the file.
+    fn program(&self) -> Option<PathBuf> {
+        self.exe.as_ref().map(|p| match p.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+            Some(clean) => PathBuf::from(clean),
+            None => p.clone(),
+        })
+    }
+}
+
 /// Starts dexd again as the installed version, with the arguments it had. On Unix it replaces this process (same
 /// process id, so a service manager sees no restart); the data folder lock closes on exec. Elsewhere it starts a new
 /// process and ends this one. Only returns if it could not start dexd.
 fn restart(launch: &Launch) -> ExitCode {
-    let Some(exe) = launch.exe.as_ref().map(|p| match p.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
-        Some(clean) => PathBuf::from(clean),
-        None => p.clone(),
-    }) else {
+    let Some(exe) = launch.program() else {
         eprintln!("dexd: stopped, but cannot tell where it was started from. Start it again by hand.");
         return ExitCode::FAILURE;
     };
     let mut cmd = std::process::Command::new(&exe);
     cmd.args(&launch.args);
+    if let Some(secret) = HANDOFF.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        // without the pipe dexd still restarts, with the wallet locked
+        if let Ok(r) = pipe_with(&secret) {
+            cmd.arg(format!("--{HANDED}")).stdin(r);
+        }
+    }
     #[cfg(unix)]
     let err = {
         use std::os::unix::process::CommandExt;
@@ -92,7 +123,7 @@ fn restart(launch: &Launch) -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    let _ = LAUNCH.set(Launch { exe: std::env::current_exe().ok(), args: std::env::args_os().skip(1).collect() });
+    let _ = LAUNCH.set(Launch { exe: std::env::current_exe().ok(), args: std::env::args_os().skip(1).filter(|a| a.to_str() != Some(&format!("--{HANDED}"))).collect() });
     let args = Args::parse();
     match run(args) {
         Ok(false) => ExitCode::SUCCESS,
@@ -106,6 +137,12 @@ fn main() -> ExitCode {
 
 /// Runs dexd until it is stopped. `true` means the stop was `update.restart`: the caller starts dexd again.
 fn run(args: Args) -> Result<bool, String> {
+    let handed = args.handed.then(|| {
+        use std::io::Read;
+        let mut text = Zeroizing::new(String::with_capacity(1024));
+        let _ = std::io::stdin().take(1024).read_to_string(&mut text);
+        text
+    });
     let base = args.datadir.or_else(dex_types::default_datadir).ok_or("cannot find a home folder; pass --datadir")?;
     fsutil::create_private_dir(&base).map_err(|e| format!("cannot create data folder {}: {e}", base.display()))?;
 
@@ -220,8 +257,25 @@ fn run(args: Args) -> Result<bool, String> {
         node.start_swaps().await;
         node.start_orders().await;
         node.start_trades().await;
+        node.configure_login_start(dex_rpc::LoginStart {
+            get: Box::new(desktop::starts_at_login),
+            set: Box::new(|on| {
+                let l = LAUNCH.get().expect("set at start");
+                let args = l.args.iter().map(|a| a.to_str().map(str::to_string)).collect::<Option<Vec<_>>>();
+                let exe = args.is_some().then(|| l.program()).flatten();
+                desktop::start_at_login(on, exe.as_deref(), &args.unwrap_or_default())
+            }),
+        });
+        let restarted = handed.is_some();
+        if let Some(text) = handed
+            && let Err(e) = node.wallet_resume(&text).await
+        {
+            tracing::warn!("the wallet is locked after the restart: {}", e.message);
+        }
+        node.start_auto_unlock();
+        remind_to_unlock(node.clone());
         if open_browser {
-            browser::open_ui(bound, &token);
+            browser::open_ui(bound, &token, restarted);
         }
         if !has_wallet {
             tracing::info!("no wallet yet: create or restore one on the web page (`dex-cli ui` opens it), or with `dex-cli wallet.create` or `dex-cli wallet.restore`");
@@ -233,6 +287,9 @@ fn run(args: Args) -> Result<bool, String> {
             _ = stop.changed() => {}
         }
         let restart_wanted = node.restart_requested();
+        if restart_wanted {
+            *HANDOFF.lock().unwrap_or_else(|e| e.into_inner()) = node.wallet_handoff().await;
+        }
         start_watchdog(restart_wanted);
         STAGE.store(STOP_RPC, Ordering::SeqCst);
         if let Some(r) = remote {
@@ -249,6 +306,21 @@ fn run(args: Args) -> Result<bool, String> {
     drop(runtime);
     drop(lock);
     Ok(restart_wanted)
+}
+
+/// Says once, some time after the start, that offers are waiting for the wallet to be unlocked.
+fn remind_to_unlock(node: Arc<Node>) {
+    // if it unlocks by itself, give that time first
+    let wait = Duration::from_secs(if node.auto_unlock_is_on() { 300 } else { 30 });
+    tokio::spawn(async move {
+        tokio::time::sleep(wait).await;
+        let n = node.offers_waiting_for_unlock().await;
+        if n > 0 {
+            let text = format!("{} hidden from other people until you unlock your wallet.", if n == 1 { "Your offer is".into() } else { format!("Your {n} offers are") });
+            tracing::warn!("{text} Open the page with `dex-cli ui`.");
+            desktop::notify("dexd: your wallet is locked", &text);
+        }
+    });
 }
 
 /// After a stop was asked for: if dexd is still running `STOP_GRACE` later, say what it was waiting for and end the

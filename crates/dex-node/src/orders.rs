@@ -686,6 +686,11 @@ impl Node {
         });
     }
 
+    /// How many offers of ours stay until we cancel them.
+    pub(crate) fn own_lasting_offers(&self) -> usize {
+        lock(&self.orders.own).values().filter(|o| o.renew).count()
+    }
+
     /// Signs "until cancelled" orders again when they are close to running out (or already have). Only when the wallet is
     /// unlocked and still holds what all the orders promise: an offer nobody can be paid from is not put back.
     async fn renew_due(self: &Arc<Self>, now: u64) {

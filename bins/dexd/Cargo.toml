@@ -25,4 +25,5 @@ toml.workspace = true
 clap.workspace = true
 getrandom.workspace = true
 hex.workspace = true
+zeroize.workspace = true
 

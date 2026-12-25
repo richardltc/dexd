@@ -28,6 +28,10 @@ getrandom.workspace = true
 
 serde_json.workspace = true
 
+# already in the build through other crates; only for CryptProtectData (see stay_open.rs)
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+
 [dev-dependencies]
 dex-testnodes.workspace = true
 tracing-subscriber.workspace = true

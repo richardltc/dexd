@@ -21,7 +21,7 @@ use std::sync::Arc;
 use jsonrpsee::RpcModule;
 use jsonrpsee::server::{Server, ServerHandle};
 
-pub use dex_node::{Node, NodeSettings, WatchSettings};
+pub use dex_node::{LoginStart, Node, NodeSettings, WatchSettings};
 
 use api::{UpdateRpcServer, PricesRpcServer, TradesRpcServer, DevicesRpcServer, PairRpcServer, EventsRpcServer, BookRpcServer, OrdersRpcServer, NetRpcServer, SwapsRpcServer, SwapRpcServer, CoinsRpcServer, NodeRpcServer, WalletRpcServer, WatchRpcServer};
 

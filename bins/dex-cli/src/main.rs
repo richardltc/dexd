@@ -104,7 +104,7 @@ fn run(args: Args) -> Result<(), String> {
 /// Asks for passwords and recovery words without echoing them, so they never land in shell history.
 fn prompt_for_secrets(method: &str, params: &mut Map<String, Value>) -> Result<(), String> {
     let ask = |prompt: &str| rpassword::prompt_password(prompt).map_err(|e| format!("cannot read from terminal: {e}"));
-    let needs_password = matches!(method, "wallet.create" | "wallet.restore" | "wallet.unlock");
+    let needs_password = matches!(method, "wallet.create" | "wallet.restore" | "wallet.unlock" | "wallet.auto_unlock_on");
     if method == "wallet.restore" && !params.contains_key("words") {
         params.insert("words".into(), Value::String(ask("Recovery words (hidden, separated by spaces): ")?));
     }

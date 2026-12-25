@@ -159,12 +159,8 @@ impl Node {
         let Some(version) = self.update.lock().unwrap_or_else(|e| e.into_inner()).installed.clone() else {
             return Err(DexError::new(ErrorCode::UpdateUnavailable, "no update is installed, so there is nothing to restart into (install one with update.install)"));
         };
-        if self.swaps_unfinished() > 0 {
-            return Err(DexError::new(ErrorCode::UpdateBlocked, "a swap is still running: dexd does not restart while one is"));
-        }
-        self.restart.store(true, SeqCst);
-        self.stop();
-        Ok(format!("dexd is restarting as {version}. Unlock your wallet again when it is back."))
+        self.restart_now()?;
+        Ok(format!("dexd is restarting as {version}. If your wallet is unlocked now, it stays unlocked."))
     }
 
     /// Looks now (whether or not the background look is on) and returns the result.

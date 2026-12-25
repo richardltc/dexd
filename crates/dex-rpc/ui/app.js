@@ -479,10 +479,10 @@ function updateBanner() {
         const msg = await guarded(error, restart, () => rpc("update.restart"));
         if (msg) {
           restart.remove();
-          box.replaceChildren(h("strong", {}, "dexd is restarting. "), "It makes a new access token each time it starts, so this page will stop working. If dexd was started from a terminal on this computer a new page opens by itself; otherwise run ", h("code", {}, "dex-cli ui"), ". Unlock your wallet again there.");
+          box.replaceChildren(h("strong", {}, "dexd is restarting. "), "It makes a new access token each time it starts, so this page will stop working. If dexd was started from a terminal on this computer a new page opens by itself; otherwise run ", h("code", {}, "dex-cli ui"), ". If your wallet was unlocked, it still is.");
         } else restart.textContent = "Restart dexd now";
       });
-      box.replaceChildren(h("strong", {}, `dexd ${u.installed} is installed. `), "Restart dexd to start using it (you will need to unlock your wallet again). Your swaps carry on until then. ", isDevice ? h("span", { class: "muted" }, "Restart it from the computer dexd runs on.") : restart, error);
+      box.replaceChildren(h("strong", {}, `dexd ${u.installed} is installed. `), "Restart dexd to start using it. If your wallet is unlocked it stays unlocked, so your offers stay open. ", isDevice ? h("span", { class: "muted" }, "Restart it from the computer dexd runs on.") : restart, error);
       return;
     }
     const install = h("button", { type: "button" }, `Install ${u.latest}`);
@@ -727,6 +727,10 @@ function viewUnlock() {
   });
   page("Unlock", h("h1", {}, "Unlock your wallet"), h("p", { class: "lead" }, "dexd needs the password to sign swaps and payments. The keys stay in memory only while the wallet is unlocked. Running swaps keep going while it is locked if their claim and refund were signed ahead."), form);
   form.querySelector("#pw").focus();
+  rpc("orders.list").then((all) => {
+    const n = all.filter((o) => o.own && o.until_cancelled).length;
+    if (n > 0) form.before(h("div", { class: "alert warn", role: "status" }, h("strong", {}, n === 1 ? "Your offer is hidden. " : `Your ${n} offers are hidden. `), `Nobody can take ${n === 1 ? "it" : "them"} until you unlock your wallet. `, isDevice ? null : "In Settings you can have dexd unlock it by itself when it starts."));
+  }).catch(() => {});
 }
 
 function backupBanner() {
@@ -1302,9 +1306,60 @@ function pricesCard() {
     status, error);
 }
 
+/** Keeping offers open across a restart: unlock at the start, and start at login. Both are off until chosen. */
+function stayOpenCard() {
+  const card = h("div", { class: "card" });
+  const error = h("div");
+  const body = h("div");
+  card.append(h("h2", {}, "Keep my offers open"), h("p", { class: "muted" }, "People can only take your offers while dexd runs and your wallet is unlocked. These help after a restart or a power cut."), body, error);
+  async function draw() {
+    const [w, info] = await Promise.all([rpc("wallet.status"), rpc("node.info")]);
+    const auto = h("input", { type: "checkbox", id: "autounlock" });
+    auto.checked = w.auto_unlock;
+    const ask = h("form", { hidden: true, autocomplete: "off" },
+      h("div", { class: "alert warn" }, "Anyone who can use this computer while you are logged in could then spend your coins, without your password. Use it only on a computer that is yours alone."),
+      field("autopw", "Wallet password", { type: "password", required: true, autocomplete: "current-password" }),
+      h("div", { class: "actions" }, h("button", { type: "submit" }, "Unlock it by itself from now on")));
+    auto.addEventListener("change", async () => {
+      error.replaceChildren();
+      if (auto.checked && !w.auto_unlock) {
+        ask.hidden = false;
+        ask.querySelector("#autopw").focus();
+        return;
+      }
+      ask.hidden = true;
+      if (w.auto_unlock) {
+        const msg = await guarded(error, auto, () => rpc("wallet.auto_unlock_off"));
+        if (msg) say(msg);
+        await draw();
+      }
+    });
+    ask.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const pw = ask.querySelector("#autopw");
+      const msg = await guarded(error, ask.querySelector("button"), () => rpc("wallet.auto_unlock_on", { password: pw.value }));
+      pw.value = "";
+      if (msg) { say(msg); await draw(); }
+    });
+    const login = h("input", { type: "checkbox", id: "atlogin" });
+    login.checked = Boolean(info.starts_at_login);
+    login.addEventListener("change", async () => {
+      const msg = await guarded(error, login, () => rpc("node.start_at_login", { on: login.checked }));
+      if (msg) say(msg);
+      await draw();
+    });
+    body.replaceChildren(
+      w.exists ? h("label", { class: "check", for: "autounlock" }, auto, " Unlock my wallet when dexd starts") : "",
+      ask,
+      info.starts_at_login === null ? "" : h("label", { class: "check", for: "atlogin" }, login, " Start dexd when I log in to this computer"));
+  }
+  draw().catch((e) => error.replaceChildren(errorBox(e)));
+  return card;
+}
+
 async function viewSettings() {
   const slot = h("div");
-  page("Settings", h("h1", {}, "Settings"), h("p", { class: "lead" }, "How dexd is running. Most things are changed in dexd.toml; prices can be switched here."), slot, updatesCard(), pricesCard(), isDevice ? null : devicesCard());
+  page("Settings", h("h1", {}, "Settings"), h("p", { class: "lead" }, "How dexd is running. Most things are changed in dexd.toml; prices can be switched here."), slot, isDevice ? null : stayOpenCard(), updatesCard(), pricesCard(), isDevice ? null : devicesCard());
   let lastDraw = Date.now();
   async function draw() {
     lastDraw = Date.now();

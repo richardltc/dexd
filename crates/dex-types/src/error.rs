@@ -18,6 +18,7 @@ pub enum ErrorCode {
     BackupMismatch = 1007,
     NoBackupChallenge = 1008,
     WalletFileCorrupt = 1009,
+    AutoUnlockUnavailable = 1010,
     Storage = 1100,
     CoinNotSupported = 1200,
     InvalidAddress = 1201,
@@ -91,6 +92,7 @@ impl ErrorCode {
             ErrorCode::UpdateFailed => "The update could not be checked or installed, and nothing was changed. The message says why (no internet, the download did not match its signature, or dexd's folder is not writable). Try again later, or download the release by hand from its page.",
             ErrorCode::UpdateUnavailable => "There is nothing to install: no newer release is known (ask with update.check), it is already installed (restart dexd to use it), or this build cannot install updates by itself (the message says which).",
             ErrorCode::UpdateBlocked => "A swap is still running. dexd never updates while one is, so that it cannot be interrupted. Wait until swaps.list shows every swap as finished, then try again.",
+            ErrorCode::AutoUnlockUnavailable => "dexd only does this when it can keep the key in the system's password store (Windows and macOS have one; on Linux it is GNOME Keyring or KWallet, with the program secret-tool). The message says what is missing. Your wallet works as before: unlock it by hand after a start.",
             ErrorCode::Internal => "This is a bug in dexd. Please report it, with the log.",
         }
     }

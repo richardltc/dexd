@@ -82,6 +82,14 @@ impl WalletRpcServer for Arc<RpcApi> {
         self.node.wallet_lock().await.map_err(rpc_err)
     }
 
+    async fn auto_unlock_on(&self, password: String) -> RpcResult<String> {
+        self.node.auto_unlock_on(password).await.map_err(rpc_err)
+    }
+
+    async fn auto_unlock_off(&self) -> RpcResult<String> {
+        self.node.auto_unlock_off().await.map_err(rpc_err)
+    }
+
     async fn backup_challenge(&self) -> RpcResult<BackupChallenge> {
         self.node.backup_challenge().await.map_err(rpc_err)
     }
@@ -128,6 +136,15 @@ impl NodeRpcServer for Arc<RpcApi> {
     async fn stop(&self) -> RpcResult<String> {
         self.node.stop();
         Ok("dexd is shutting down.".into())
+    }
+
+    async fn restart(&self) -> RpcResult<String> {
+        self.node.restart_now().map_err(rpc_err)?;
+        Ok("dexd is restarting. If your wallet is unlocked now, it stays unlocked.".into())
+    }
+
+    async fn start_at_login(&self, on: bool) -> RpcResult<String> {
+        self.node.start_at_login(on).map_err(rpc_err)
     }
 }
 

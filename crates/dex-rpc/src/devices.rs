@@ -83,7 +83,7 @@ pub fn classified(method: &str) -> Option<Need> {
         "orders.create" | "orders.cancel" | "swap.start" | "swaps.take" | "swaps.accept" | "swaps.reject" | "swaps.propose" | "swaps.receive" | "swaps.abort" => trade,
         "wallet.send" | "wallet.unlock" | "wallet.lock" | "wallet.rescan" | "swaps.refund_now" | "net.connect" | "net.ban" | "net.unban" | "trades.announce" | "prices.enable" => full,
         // never from a device: they create or reveal secrets, stop dexd, or decide who may connect
-        "update.check" | "update.install" | "update.restart" | "wallet.create" | "wallet.restore" | "wallet.backup_challenge" | "wallet.confirm_backup" | "node.stop" | "pair.start" | "pair.pending" | "pair.approve" | "pair.reject" | "devices.list" | "devices.revoke" => Need::Local,
+        "update.check" | "update.install" | "update.restart" | "wallet.create" | "wallet.restore" | "wallet.backup_challenge" | "wallet.confirm_backup" | "wallet.auto_unlock_on" | "wallet.auto_unlock_off" | "node.stop" | "node.restart" | "node.start_at_login" | "pair.start" | "pair.pending" | "pair.approve" | "pair.reject" | "devices.list" | "devices.revoke" => Need::Local,
         _ => return None,
     })
 }

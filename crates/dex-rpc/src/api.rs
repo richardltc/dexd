@@ -36,6 +36,16 @@ pub trait WalletRpc {
     #[method(name = "lock")]
     async fn lock(&self) -> RpcResult<WalletStatus>;
 
+    /// Lets dexd unlock the wallet by itself whenever it starts, so offers come back without anybody there. Off by
+    /// default. The key goes in the system's password store (1010 if there is none). Whoever can use this computer
+    /// account can then use the coins, so it asks for the `password`. `wallet.status` says whether it is on.
+    #[method(name = "auto_unlock_on")]
+    async fn auto_unlock_on(&self, password: String) -> RpcResult<String>;
+
+    /// Ends `wallet.auto_unlock_on` and removes the key.
+    #[method(name = "auto_unlock_off")]
+    async fn auto_unlock_off(&self) -> RpcResult<String>;
+
     /// Picks three word positions for the user to repeat back, to prove they wrote the words down.
     #[method(name = "backup_challenge")]
     async fn backup_challenge(&self) -> RpcResult<BackupChallenge>;
@@ -72,6 +82,16 @@ pub trait NodeRpc {
     /// Shuts dexd down cleanly.
     #[method(name = "stop")]
     async fn stop(&self) -> RpcResult<String>;
+
+    /// Restarts dexd with the same arguments. An unlocked wallet stays unlocked. Refused while a swap is running (1702).
+    /// dexd makes a new RPC token, so open pages must be opened again (`dex-cli ui`).
+    #[method(name = "restart")]
+    async fn restart(&self) -> RpcResult<String>;
+
+    /// Has dexd start when the user logs in to this computer, or ends that.
+    /// `node.info` says whether it does.
+    #[method(name = "start_at_login")]
+    async fn start_at_login(&self, on: bool) -> RpcResult<String>;
 }
 
 
@@ -227,7 +247,7 @@ pub trait UpdateRpc {
 
     /// Stops dexd and starts the installed version in its place, with the same arguments (the process id stays the
     /// same, so a service manager sees no restart). Only after `update.install` (1701 if nothing is installed), and
-    /// refused while a swap is running (1702). The wallet is locked afterwards, and dexd makes a new RPC token, so
+    /// refused while a swap is running (1702). An unlocked wallet stays unlocked. dexd makes a new RPC token, so
     /// open pages must be opened again (`dex-cli ui`). If dexd was started from a terminal on a desktop it opens the
     /// page by itself. Returns plain English.
     #[method(name = "restart")]

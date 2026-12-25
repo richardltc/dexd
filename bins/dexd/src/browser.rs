@@ -6,8 +6,9 @@ use std::net::SocketAddr;
 /// Opens `http://<rpc>/ui/#token=...` (the token in the fragment, which browsers never send over the network).
 /// Does nothing unless dexd was started from a terminal on a desktop and listens only on this computer, so a service
 /// or a server never tries it. The address is printed too, in case no browser starts.
-pub fn open_ui(bound: SocketAddr, token: &str) {
-    if !bound.ip().is_loopback() || !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() || !has_desktop() {
+/// `restarted`: dexd restarted itself, so its input is what the last one handed over, not the terminal.
+pub fn open_ui(bound: SocketAddr, token: &str, restarted: bool) {
+    if !bound.ip().is_loopback() || !(restarted || std::io::stdin().is_terminal()) || !std::io::stderr().is_terminal() || !has_desktop() {
         return;
     }
     let url = format!("http://{bound}/ui/#token={token}");
