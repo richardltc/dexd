@@ -2133,6 +2133,10 @@
             "type": "string",
             "description": "`unknown`, `public` or `private`: can other dexd instances connect to this one directly?"
           },
+          "reach": {
+            "$ref": "#/components/schemas/ReachDto",
+            "description": "The same in plain words, with what the user can do about it."
+          },
           "external_addrs": {
             "type": "array",
             "items": {
@@ -2164,6 +2168,7 @@
           "listen_addrs",
           "peers",
           "reachability",
+          "reach",
           "external_addrs",
           "relays",
           "known_peers",
@@ -2646,6 +2651,43 @@
           "order_id",
           "maker",
           "summary"
+        ]
+      },
+      "ReachDto": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "state": {
+            "type": "string",
+            "description": "`direct`, `relay` (others reach this dexd through another one), `none` (only this dexd can start connections) or `checking`."
+          },
+          "summary": {
+            "type": "string",
+            "description": "One or two plain sentences."
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why it is not direct, as far as dexd can tell; `null` when it is, or while checking."
+          },
+          "steps": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "What the user can do to be reached directly, in order. Empty when there is nothing to do."
+          }
+        },
+        "required": [
+          "state",
+          "summary",
+          "steps"
         ]
       },
       "ReceiveResult": {

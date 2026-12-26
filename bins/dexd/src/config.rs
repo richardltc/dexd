@@ -54,7 +54,7 @@ target_peers = 8
 # first, so dexd can always reach the peer it is swapping with.
 max_inbound = 128
 max_connections = 160
-# Ask your home router to open the listening port (UPnP). If dexd still cannot be reached from outside, other peers
+# Ask your home router to open the listening port (UPnP, NAT-PMP or PCP). If dexd still cannot be reached from outside, other peers
 # connect to it through a relay, and try to open a direct connection from there.
 upnp = true
 # Relay connections for other peers that cannot be reached directly. Only does anything if this dexd is reachable.

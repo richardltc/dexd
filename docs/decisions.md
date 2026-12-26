@@ -881,7 +881,7 @@ Follows `docs/pairing-proposal.md` and the choices of the same day. What exists 
 ## 2026-12-25: less work for the disk, and a DHT of peers that can be reached (after 0.2.4)
 
 - **Saved headers:** dexd copied all of a coin's headers and wrote the whole file again whenever a block came (RDD and DIVI: every minute). Measured on a running node: 25 MB written in 8 minutes, about 5 GB a day. New headers are now added to the end of the file; the whole file is written once per run and when the best chain changes branch. The format is the same. A header cut off by a crash is dropped when the file is read, as before, and every saved header is still checked at start.
-- **Memory:** a node was seen to grow from 40 MB to 113 MB in 2.3 hours, idle and locked, and to 412 MB in 10 hours. Copying the headers is the suspected cause; being measured, not yet shown.
+- **Memory:** a node was seen to grow from 40 MB to 113 MB in 2.3 hours, idle and locked, and to 412 MB in 10 hours. Copying and rewriting the headers at every block was the main cause: side by side on the live network for 85 minutes, the old code went from 28 MB to 57 MB and was still growing, the new one from 25 MB to 22 MB. In 92 minutes the old one wrote 449 MB to disk, the new one 6 MB. A run of a day is still to be done.
 - **DHT:** every dexd held records and answered lookups, also those behind a home router, so all others kept them in their tables and went on dialling them. A dexd that finds it cannot be reached directly now only asks (Kademlia client mode). Its offers are announced and found as before (tested). It serves again when it becomes reachable, or if `[p2p] external` says it is. Until AutoNAT has an answer it serves, so a private network of a few dexds works as before. The cost: fewer peers hold the records, so public dexds matter more.
 
 ## 2026-12-25: offers stay open across a restart
@@ -892,3 +892,10 @@ Follows `docs/pairing-proposal.md` and the choices of the same day. What exists 
 - **Starting at login:** an autostart entry, a LaunchAgent or a file in the Startup folder, with the arguments dexd was started with.
 - **Reminder:** 30 seconds after a start with a locked wallet and offers waiting, one notification; the unlock page says how many are hidden.
 - **Not possible:** offers while the computer is off. They leave other people's lists within ten minutes, so nobody tries to take what cannot be paid.
+
+## 2026-12-25: more people reached directly
+
+- **NAT-PMP and PCP next to UPnP** (user: improve direct connections; stay small). Many routers have UPnP off, and its search is often blocked by the computer's own firewall. Written in dexd (`portmap.rs`): a few UDP packets every ten minutes and no new dependency. The same `[p2p] upnp` setting covers all three.
+- **A router's word is only a hint:** an address opened this way is told to others only after another peer has connected to it (AutoNAT), so a wrong one is never spread.
+- **dexd says why it is not reachable and what to do** (`net.info` `reach`, Settings page): router off, refusing, behind a second router, or a shared address at the provider. The project's own test network turned out to be the second-router case, which was logged as "no UPnP router found".
+- **Not done:** asking a second router automatically (it means guessing its address), and IPv6.

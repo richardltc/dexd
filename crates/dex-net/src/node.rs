@@ -16,6 +16,7 @@ use crate::relayload::{self, RelayLoad};
 use crate::reputation::Reputation;
 use libp2p::swarm::{ConnectionId, SwarmEvent, dial_opts::DialOpts};
 use libp2p::swarm::behaviour::toggle::Toggle;
+use crate::portmap::{self, Router, RouterInfo};
 use libp2p::autonat::v1 as autonat;
 use libp2p::core::transport::ListenerId;
 use libp2p::{Multiaddr, PeerId, Swarm, SwarmBuilder, connection_limits, dcutr, identify, mdns, noise, ping, relay, tcp, upnp, yamux};
@@ -40,7 +41,7 @@ pub struct NetConfig {
     pub target_peers: usize,
     /// Tell the DHT about the peers we meet (which makes it connect to them). Tests that need an exact topology turn it off.
     pub dht: bool,
-    /// Open the listening port on the home router automatically (UPnP).
+    /// Open the listening port on the home router automatically (UPnP, NAT-PMP and PCP).
     pub upnp: bool,
     /// Let other peers use this one to reach peers behind NAT (only useful when this one is reachable).
     pub relay_server: bool,
@@ -138,6 +139,8 @@ pub struct NetInfo {
     pub external_addrs: Vec<Multiaddr>,
     /// Peers that relay for us.
     pub relays: Vec<PeerId>,
+    /// What the home router answered when asked to open our port.
+    pub router: RouterInfo,
     /// Banned peers and the seconds left.
     pub bans: Vec<(PeerId, u64)>,
 }
@@ -322,7 +325,12 @@ impl P2p {
         for a in &cfg.external_addrs {
             swarm.add_external_address(a.clone());
         }
-        let disc = Discovery { declared: cfg.external_addrs.clone(), bans_path: cfg.bans_path.clone(), target: cfg.target_peers, peers_path: cfg.peers_path.clone(), allow_local, seeds, pinned };
+        // the port to have opened: the first one that listens beyond this computer
+        let map_port = cfg.listen.iter().find_map(|a| match (a.iter().next(), a.iter().nth(1)) {
+            (Some(Protocol::Ip4(ip)), Some(Protocol::Tcp(p))) if !ip.is_loopback() && p != 0 => Some(p),
+            _ => None,
+        });
+        let disc = Discovery { map_port: map_port.filter(|_| cfg.upnp), declared: cfg.external_addrs.clone(), bans_path: cfg.bans_path.clone(), target: cfg.target_peers, peers_path: cfg.peers_path.clone(), allow_local, seeds, pinned };
         tokio::spawn(run(swarm, cmd_rx, out, id_proto, known, disc, gate));
         Ok(P2p { cmd: cmd_tx, peer_id, identity, channels: std::sync::Mutex::new(Some(Channels { swap: swap_rx, book: book_rx, gossip: gossip_rx, peers: peer_rx })) })
     }
@@ -544,6 +552,9 @@ struct State {
     finding: HashMap<kad::QueryId, (HashSet<PeerId>, Reply<Vec<PeerId>>)>,
     nat: autonat::NatStatus,
     external: Vec<Multiaddr>,
+    /// What the router said to UPnP, and to NAT-PMP or PCP.
+    upnp: Router,
+    mapped: RouterInfo,
     /// Connected peers that offer relaying.
     relay_capable: HashSet<PeerId>,
     /// Relays we asked to carry connections to us, and the listener that stands for each slot.
@@ -590,6 +601,8 @@ impl State {
 }
 
 struct Discovery {
+    /// The port to ask the router to open.
+    map_port: Option<u16>,
     /// Addresses the user declared reachable (config or `add_external_address`).
     declared: Vec<Multiaddr>,
     bans_path: Option<PathBuf>,
@@ -931,6 +944,7 @@ async fn run(mut swarm: Swarm<Behaviour>, mut cmd: mpsc::Receiver<Cmd>, out: Out
     let (internal_tx, mut internal_rx) = mpsc::channel(256);
     let disc_seeds = std::mem::take(&mut disc.seeds);
     let declared = disc.declared.clone();
+    let asked = if disc.map_port.is_some() { Router::Asking } else { Router::Off };
     let mut st = State {
         listen: vec![],
         peers: HashMap::new(),
@@ -952,6 +966,8 @@ async fn run(mut swarm: Swarm<Behaviour>, mut cmd: mpsc::Receiver<Cmd>, out: Out
         finding: HashMap::new(),
         nat: autonat::NatStatus::Unknown,
         external: declared,
+        upnp: asked,
+        mapped: RouterInfo::new(asked),
         relay_capable: HashSet::new(),
         relayed: HashMap::new(),
         relay_backoff: HashMap::new(),
@@ -979,6 +995,10 @@ async fn run(mut swarm: Swarm<Behaviour>, mut cmd: mpsc::Receiver<Cmd>, out: Out
             tracing::info!("p2p: {} ban(s) restored from the last run", st.rep.bans(st.now()).len());
         }
     }
+    let (router_tx, mut router_rx) = mpsc::unbounded_channel();
+    if let Some(port) = st.disc.map_port {
+        tokio::spawn(portmap::run(port, router_tx));
+    }
     let mut tick = tokio::time::interval(MAINTAIN_EVERY);
     loop {
         tokio::select! {
@@ -987,11 +1007,51 @@ async fn run(mut swarm: Swarm<Behaviour>, mut cmd: mpsc::Receiver<Cmd>, out: Out
                 Some(c) => on_command(&mut swarm, &mut st, c),
             },
             i = internal_rx.recv() => if let Some(i) = i { on_internal(&mut swarm, &mut st, i) },
+            Some(r) = router_rx.recv() => on_router(&mut swarm, &mut st, r),
             _ = tick.tick() => maintain(&mut swarm, &mut st),
             ev = swarm.select_next_some() => on_event(&mut swarm, &mut st, &out, &id_proto, ev),
         }
     }
     save_bans_if_changed(&mut st);
+}
+
+/// What to say of the two ways the router was asked.
+fn router_info(upnp: Router, mapped: RouterInfo) -> RouterInfo {
+    let state = match (upnp, mapped.state) {
+        (Router::Opened(a), _) | (_, Router::Opened(a)) => Router::Opened(a),
+        // the more telling answer; UPnP may never hear one (see `portmap`)
+        (u, Router::NoAnswer) => u,
+        (_, m) => m,
+    };
+    RouterInfo { state, ..mapped }
+}
+
+fn tcp_addr(a: std::net::SocketAddrV4) -> Multiaddr {
+    Multiaddr::from(*a.ip()).with(Protocol::Tcp(a.port()))
+}
+
+/// News about our port on the router (NAT-PMP or PCP).
+fn on_router(swarm: &mut Swarm<Behaviour>, st: &mut State, new: RouterInfo) {
+    tracing::info!("p2p: the router ({}) says: {:?}", new.gateway.map_or("none found".into(), |g| g.to_string()), new.state);
+    drop_mapped(swarm, st);
+    st.mapped = new;
+    if let Router::Opened(a) = new.state {
+        // others are told about the address once a peer has reached us there
+        swarm.behaviour_mut().autonat.probe_address(tcp_addr(a));
+    }
+}
+
+/// The address the router gave us does not work, or no longer: stop telling others about it.
+fn drop_mapped(swarm: &mut Swarm<Behaviour>, st: &mut State) {
+    if let Router::Opened(a) = st.mapped.state {
+        let a = tcp_addr(a);
+        if !st.disc.declared.contains(&a) && st.upnp != st.mapped.state && st.external.contains(&a) {
+            swarm.remove_external_address(&a);
+            st.external.retain(|x| *x != a);
+            sync_relay_status(swarm, st);
+            sync_dht_mode(swarm, st);
+        }
+    }
 }
 
 fn on_internal(swarm: &mut Swarm<Behaviour>, st: &mut State, i: Internal) {
@@ -1076,7 +1136,7 @@ fn on_command(swarm: &mut Swarm<Behaviour>, st: &mut State, c: Cmd) {
         Cmd::Info { reply } => {
             let mut listen = st.listen.clone();
             listen.sort();
-            let _ = reply.send(NetInfo { peer_id: *swarm.local_peer_id(), listen_addrs: listen, peers: st.peers.values().map(|p| PeerInfo { version: st.versions.get(&p.peer_id).cloned(), ..p.clone() }).collect(), known: st.known.values().cloned().collect(), nat: nat_name(&st.nat).into(), external_addrs: st.external.clone(), relays: st.relayed.keys().cloned().collect(), bans: st.rep.bans(st.now()) });
+            let _ = reply.send(NetInfo { peer_id: *swarm.local_peer_id(), listen_addrs: listen, peers: st.peers.values().map(|p| PeerInfo { version: st.versions.get(&p.peer_id).cloned(), ..p.clone() }).collect(), known: st.known.values().cloned().collect(), nat: nat_name(&st.nat).into(), external_addrs: st.external.clone(), relays: st.relayed.keys().cloned().collect(), router: router_info(st.upnp, st.mapped), bans: st.rep.bans(st.now()) });
         }
         Cmd::Remember { addr } => {
             let me = *swarm.local_peer_id();
@@ -1483,6 +1543,9 @@ fn on_event(swarm: &mut Swarm<Behaviour>, st: &mut State, out: &Out, id_proto: &
         SwarmEvent::Behaviour(BehaviourEvent::Autonat(autonat::Event::StatusChanged { old, new })) => {
             tracing::info!("p2p: reachability {} -> {}", nat_name(&old), nat_name(&new));
             st.nat = new;
+            if st.nat == autonat::NatStatus::Private {
+                drop_mapped(swarm, st);
+            }
             sync_dht_mode(swarm, st);
             try_reserve(swarm, st);
         }
@@ -1500,10 +1563,22 @@ fn on_event(swarm: &mut Swarm<Behaviour>, st: &mut State, out: &Out, id_proto: &
             sync_dht_mode(swarm, st);
         }
         SwarmEvent::Behaviour(BehaviourEvent::Upnp(e)) => match e {
-            upnp::Event::NewExternalAddr { external_addr, .. } => tracing::info!("p2p: router opened the port: {external_addr}"),
-            upnp::Event::GatewayNotFound => tracing::info!("p2p: no UPnP router found (forward the port by hand to be reachable)"),
-            upnp::Event::NonRoutableGateway => tracing::info!("p2p: the router has no public address (UPnP not useful)"),
-            _ => {}
+            upnp::Event::NewExternalAddr { external_addr, .. } => {
+                tracing::info!("p2p: router opened the port: {external_addr}");
+                st.upnp = match (external_addr.iter().next(), external_addr.iter().nth(1)) {
+                    (Some(Protocol::Ip4(ip)), Some(Protocol::Tcp(p))) => Router::Opened(std::net::SocketAddrV4::new(ip, p)),
+                    _ => Router::NoAnswer,
+                };
+            }
+            upnp::Event::GatewayNotFound => {
+                tracing::debug!("p2p: no UPnP router found");
+                st.upnp = Router::NoAnswer;
+            }
+            upnp::Event::NonRoutableGateway => {
+                tracing::info!("p2p: the router has no public address (UPnP not useful)");
+                st.upnp = Router::NotPublic(None);
+            }
+            upnp::Event::ExpiredExternalAddr { .. } => st.upnp = Router::NoAnswer,
         },
         SwarmEvent::Behaviour(BehaviourEvent::Relay(e)) => relay_event(st, e),
         SwarmEvent::Behaviour(BehaviourEvent::RelayClient(relay::client::Event::ReservationReqAccepted { relay_peer_id, renewal, .. })) => {

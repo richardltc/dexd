@@ -13,6 +13,7 @@ mod identity;
 mod dialgate;
 mod dialstats;
 mod node;
+mod portmap;
 mod publiconly;
 mod relayload;
 pub mod book;
@@ -21,6 +22,7 @@ pub mod reputation;
 
 pub use identity::load_or_create_key;
 pub use libp2p::{Multiaddr, PeerId};
+pub use portmap::{Router, RouterInfo};
 pub use node::{default_seeds, parse_address, with_peer_id, BookRequest, Channels, GossipIn, Incoming, NetConfig, NetInfo, P2p, PeerEvent, PeerInfo, Verdict};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

@@ -1357,6 +1357,16 @@ function stayOpenCard() {
   return card;
 }
 
+/** Why others cannot connect directly and what to do. The page is redrawn every few seconds, so it remembers being open. */
+let reachOpen = false;
+function reachHelp(reach) {
+  if (!reach.reason) return null;
+  const box = h("details", {}, h("summary", {}, "How to be reached directly"), h("p", {}, reach.reason), reach.steps.length ? h("ol", {}, reach.steps.map((s) => h("li", {}, s))) : null);
+  box.open = reachOpen;
+  box.addEventListener("toggle", () => { reachOpen = box.open; });
+  return box;
+}
+
 async function viewSettings() {
   const slot = h("div");
   page("Settings", h("h1", {}, "Settings"), h("p", { class: "lead" }, "How dexd is running. Most things are changed in dexd.toml; prices can be switched here."), slot, isDevice ? null : stayOpenCard(), updatesCard(), pricesCard(), isDevice ? null : devicesCard());
@@ -1387,9 +1397,9 @@ async function viewSettings() {
       net ? h("div", { class: "card" }, h("h2", {}, "Peer network"), h("dl", { class: "kv" },
         h("dt", {}, "Connected to"), h("dd", {}, `${net.peers.length} other dexd ${net.peers.length === 1 ? "instance" : "instances"}`),
         h("dt", {}, "Known peers"), h("dd", {}, String(net.known_peers)),
-        h("dt", {}, "Reachable from outside"), h("dd", {}, net.reachability),
+        h("dt", {}, "Direct connections"), h("dd", {}, h("span", { class: net.reach.state === "direct" ? "tag ok" : "tag" }, { direct: "yes", relay: "through a relay", none: "no", checking: "checking" }[net.reach.state] ?? net.reach.state)),
         h("dt", {}, "Your peer id"), h("dd", {}, h("code", {}, net.peer_id)),
-      )) : null,
+      ), h("p", { class: "muted" }, net.reach.summary), reachHelp(net.reach)) : null,
     );
   }
   try {

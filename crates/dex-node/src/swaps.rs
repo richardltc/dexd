@@ -2,6 +2,7 @@
 //! clients and the store. Until the peer network exists (M5), messages to the other side wait in an outbox that
 //! `swaps.outbox` drains, and incoming ones arrive through `swaps.receive`.
 
+use crate::reach::ReachDto;
 use crate::{Node, locked, unix_now};
 use async_trait::async_trait;
 use bitcoin::ScriptBuf;
@@ -963,6 +964,8 @@ pub struct NetInfoDto {
     pub peers: Vec<PeerDto>,
     /// `unknown`, `public` or `private`: can other dexd instances connect to this one directly?
     pub reachability: String,
+    /// The same in plain words, with what the user can do about it.
+    pub reach: ReachDto,
     /// Addresses confirmed reachable from outside (set by hand, mapped by the router, or confirmed by other peers).
     pub external_addrs: Vec<String>,
     /// Peers that relay connections to this dexd because it cannot be reached directly.
@@ -1048,6 +1051,7 @@ impl Node {
             listen_addrs: i.listen_addrs.iter().map(|a| dex_net::with_peer_id(a, i.peer_id).to_string()).collect(),
             peers: i.peers.iter().map(|p| PeerDto { peer_id: p.peer_id.to_string(), address: p.address.to_string(), direction: if p.outbound { "outbound" } else { "inbound" }.into(), version: p.version.clone() }).collect(),
             reachability: i.nat.clone(),
+            reach: crate::reach::describe(&i),
             external_addrs: i.external_addrs.iter().map(|a| a.to_string()).collect(),
             relays: i.relays.iter().map(|r| r.to_string()).collect(),
             known_peers: i.known.len(),

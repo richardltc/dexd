@@ -62,6 +62,7 @@ mod update;
 mod view;
 mod watcher;
 mod lock_first;
+mod reach;
 mod stay_open;
 pub use watcher::{WatchSettings, WatchStatus};
 pub use update::UpdateStatus;

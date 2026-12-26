@@ -229,7 +229,7 @@ A value is `units * usd_e18 / 10^decimals`; BTC values are the dollar value divi
 
 Peer settings in `dexd.toml` `[p2p]`: `bootstrap` (addresses to connect to first), `mdns` (find peers on the local network, default true), `target_peers` (connections to keep, default 8), `max_inbound` (most connections others may open to you, default 128) and `max_connections` (most connections of any kind, default 160; keep it above `max_inbound` so dexd can always reach a swap partner). Remembered peers are kept in `peers.txt` and bans in `bans.txt` in the data folder.
 
-`net.info` also returns `reachability` (`unknown`, `public`, `private`), `external_addrs`, `relays` (peers carrying connections to this dexd when it is not directly reachable) and `known_peers`. `[p2p]` options: `upnp` (default true), `relay` (default true) and `external` (addresses you know are reachable).
+`net.info` also returns `reachability` (`unknown`, `public`, `private`), `reach` (the same in plain words: `{state, summary, reason, steps}`, where `state` is `direct`, `relay`, `none` or `checking`, `reason` says why others cannot connect directly and `steps` what the user can do), `external_addrs`, `relays` (peers carrying connections to this dexd when it is not directly reachable) and `known_peers`. `[p2p]` options: `upnp` (default true: ask the router to open the port, with UPnP, NAT-PMP or PCP), `relay` (default true) and `external` (addresses you know are reachable).
 
 `net.ban peer_id [seconds]` and `net.unban peer_id` ban and unban a peer by hand. Peers that send invalid data are banned automatically (for an hour, doubling with each repeat, at most a day); `net.info` lists current bans in `bans`. Bans are saved in `bans.txt`, so restarting dexd does not lift them.
 
