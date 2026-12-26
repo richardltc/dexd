@@ -37,7 +37,7 @@ curl -s -H "Authorization: Bearer $(cat ~/.dexd/rpc.cookie)" \
 | `wallet.status` | – | `WalletStatus` |
 | `wallet.create` | `password`, `word_count?` (12 or 24, default 24) | `{words, warning, next_step}`. The only time the words are shown. Leaves the wallet unlocked. |
 | `wallet.restore` | `password`, `words`, `since`? | `WalletStatus` (backup counts as confirmed). `since` is the day the wallet was first used (`YYYY-MM-DD`, `YYYY-MM`, or `all`); see `wallet.rescan` |
-| `wallet.unlock` | `password`, `timeout_secs?` | `WalletStatus` |
+| `wallet.unlock` | `password`, `timeout_secs?` | `WalletStatus`. While locked, the status also says `offers_hidden` (how many "until cancelled" offers others cannot take) and `missed_takes` (how often someone tried since; no coins moved) |
 | `wallet.auto_unlock_on` | `password` | Has dexd unlock the wallet by itself whenever it starts, so offers come back with nobody there. Off by default; `wallet.status` says `auto_unlock`. A second encrypted copy of the wallet (`wallet.auto`) is kept, and its random key goes in the system's password store: GNOME Keyring or KWallet through `secret-tool`, the macOS login keychain, or on Windows a file only that Windows user can decrypt. 1010 `AutoUnlockUnavailable` if that does not work. Whoever can use the computer account can then use the coins. Not for paired devices. |
 | `wallet.auto_unlock_off` | | Ends that, and removes the copy and the key. |
 | `wallet.lock` | – | `WalletStatus` |

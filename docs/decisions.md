@@ -899,3 +899,10 @@ Follows `docs/pairing-proposal.md` and the choices of the same day. What exists 
 - **A router's word is only a hint:** an address opened this way is told to others only after another peer has connected to it (AutoNAT), so a wrong one is never spread.
 - **dexd says why it is not reachable and what to do** (`net.info` `reach`, Settings page): router off, refusing, behind a second router, or a shared address at the provider. The project's own test network turned out to be the second-router case, which was logged as "no UPnP router found".
 - **Not done:** asking a second router automatically (it means guessing its address), and IPv6.
+
+## 2026-12-26: knowing that a locked wallet hides your offers, and no phone backups
+
+- **Asked by the user:** how would I know that someone wants to swap while my wallet is locked? They would not: the offers are out of sight, and nobody can ask. So dexd now says it: a question before locking by hand, a desktop notification when the offers have left other people's lists (then once a day), the number in the page's header, and a notification when someone tries to take an offer in the minutes it is still visible (at most every ten minutes, because others decide how often they ask). No coins move in such an attempt.
+- **Later:** the same on the owner's phone, which needs the two paired.
+- **The phone app's data is no longer copied** to a cloud backup or to a new phone. An old copy of a running swap could come back, or run on two phones. The recovery words are the backup. Blocking screenshots of the words was put off by the user.
+- **New DHT announcements are repeated after 10 and 40 seconds.** They have no answer, and libp2p sometimes loses one without noticing. Found because a test failed on an overloaded computer; without it an offer could be harder to find for ten minutes.

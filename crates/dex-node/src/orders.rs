@@ -686,6 +686,11 @@ impl Node {
         });
     }
 
+    /// Whether others can still see one of the offers that stay until we cancel them.
+    pub(crate) fn own_offer_is_live(&self, now: u64) -> bool {
+        lock(&self.orders.own).values().any(|o| o.renew && o.order.body.expires_at > now)
+    }
+
     /// How many offers of ours stay until we cancel them.
     pub(crate) fn own_lasting_offers(&self) -> usize {
         lock(&self.orders.own).values().filter(|o| o.renew).count()
@@ -1083,6 +1088,9 @@ impl Node {
                 if let Some(o) = lock(&self.orders.own).get_mut(&p.order_id) {
                     o.remaining = o.remaining.saturating_add(taken);
                 }
+                if e.code == ErrorCode::WalletLocked {
+                    self.missed_take();
+                }
             }
         }
     }
@@ -1105,6 +1113,12 @@ impl Node {
         if let Some(o) = lock(&self.orders.own).get_mut(&order_id) {
             o.remaining = o.remaining.saturating_add(taken);
         }
+    }
+
+    /// Whether this is an offer of ours, also by the id it had until just now.
+    pub(crate) fn is_own_order(&self, id: OrderId) -> bool {
+        let id = self.current_order_id(id);
+        lock(&self.orders.own).contains_key(&id)
     }
 
     /// The id an order has now: itself, or what it was signed again as in the last two minutes.
@@ -1544,6 +1558,35 @@ mod tests {
         assert!(kept.renew, "the one that stays until cancelled is kept (hidden, waiting for the wallet)");
         let info = info_of(&kept.order, true, Some(kept.remaining)).unwrap();
         assert!(!info.live, "it is not visible to others while it has run out");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_take_while_the_wallet_is_locked_is_told_to_the_owner_but_never_floods() {
+        let (node, _dir) = node();
+        let said = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let s = said.clone();
+        node.start_reminders(Box::new(move |title, _| s.lock().unwrap().push(title.to_string())));
+        let o = order(&node, 100, 1, 600);
+        put_own(&node, &o, true);
+        let p = |order_id| Proposal {
+            swap_id: [1; 32],
+            order_id,
+            coin_a: CoinId::Ltc,
+            coin_b: CoinId::Rdd,
+            amount_a: 5,
+            amount_b: 25,
+            taker_recipient_pk_a: dex_swap::types::Key33([2; 33]),
+            taker_refund_pk_b: dex_swap::types::Key33([2; 33]),
+        };
+        node.try_auto_accept(&p([9; 32])).await;
+        assert_eq!(node.missed_takes(), 0, "it is for no offer of ours");
+        for _ in 0..3 {
+            node.try_auto_accept(&p(o.id())).await;
+        }
+        assert_eq!((node.missed_takes(), said.lock().unwrap().len()), (3, 1));
+        assert_eq!(remaining(&node), vec![10], "the whole amount is still on offer");
+        let st = node.wallet_status().await.unwrap();
+        assert_eq!((st.offers_hidden, st.missed_takes), (1, 3));
     }
 
     #[tokio::test(flavor = "multi_thread")]

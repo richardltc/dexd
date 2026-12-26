@@ -130,7 +130,13 @@ pub struct Node {
     vault: Box<dyn stay_open::Vault>,
     /// Starts dexd at login or stops that, and says whether it does; set by the program, which knows how it was started.
     login_start: std::sync::OnceLock<LoginStart>,
+    /// Shows the user something outside the page (title, text); set by the program (see `start_reminders`).
+    notify: std::sync::OnceLock<Notify>,
+    /// How often someone tried to take an offer of ours since the wallet was locked, and when that was last said.
+    missed: std::sync::Mutex<(u32, Option<Instant>)>,
 }
+
+pub type Notify = Box<dyn Fn(&str, &str) + Send + Sync>;
 
 /// `get`: whether dexd starts at login (`None`: cannot be arranged here). `set`: switch it.
 pub struct LoginStart {
@@ -188,6 +194,8 @@ impl Node {
             update_busy: std::sync::atomic::AtomicBool::new(false),
             vault: Box::new(stay_open::SystemVault),
             login_start: std::sync::OnceLock::new(),
+            notify: std::sync::OnceLock::new(),
+            missed: Default::default(),
             clock_override: std::sync::Mutex::new(None),
         })
     }
@@ -405,7 +413,7 @@ impl Node {
         } else {
             "The wallet is ready."
         };
-        Ok(WalletStatus { exists, unlocked, backup_confirmed, unlocked_until: slot.unlocked_until, auto_unlock: self.auto_unlock_is_on(), next_step: next_step.into() })
+        Ok(WalletStatus { exists, unlocked, backup_confirmed, unlocked_until: slot.unlocked_until, auto_unlock: self.auto_unlock_is_on(), offers_hidden: if unlocked { 0 } else { self.own_lasting_offers() }, missed_takes: if unlocked { 0 } else { self.missed_takes() }, next_step: next_step.into() })
     }
 
     /// Saves a new wallet file and unlocks it. Argon2 is slow on purpose, so it runs off the async threads.
@@ -430,6 +438,7 @@ impl Node {
         slot.wallet = Some(wallet);
         slot.challenge = None;
         slot.unlocked_until = timeout_secs.map(|t| unix_now() + t);
+        self.missed_takes_seen();
         // coins beyond the first addresses are found once the chains are read
         self.start_floors();
         self.start_gap_extension(None);
@@ -1352,6 +1361,11 @@ pub struct WalletStatus {
     pub unlocked_until: Option<u64>,
     /// dexd unlocks this wallet by itself when it starts (`wallet.auto_unlock_on`).
     pub auto_unlock: bool,
+    /// While locked: how many "until cancelled" offers of yours others cannot take. They leave other people's lists
+    /// within ten minutes of locking, and come back when you unlock.
+    pub offers_hidden: usize,
+    /// While locked: how often someone tried to take an offer of yours since. No coins moved.
+    pub missed_takes: u32,
     /// What the user should do next, in plain English.
     pub next_step: String,
 }

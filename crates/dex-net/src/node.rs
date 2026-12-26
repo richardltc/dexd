@@ -549,6 +549,7 @@ struct State {
     /// The program each connected peer says it is (`dexd/0.1.27`), for the log.
     versions: HashMap<PeerId, String>,
     dirty: bool,
+    provided: Provided,
     finding: HashMap<kad::QueryId, (HashSet<PeerId>, Reply<Vec<PeerId>>)>,
     nat: autonat::NatStatus,
     external: Vec<Multiaddr>,
@@ -886,6 +887,42 @@ fn try_reserve(swarm: &mut Swarm<Behaviour>, st: &mut State) {
     }
 }
 
+fn provide(swarm: &mut Swarm<Behaviour>, key: &[u8]) {
+    if let Some(k) = swarm.behaviour_mut().kad.as_mut()
+        && let Err(e) = k.start_providing(kad::RecordKey::new(&key))
+    {
+        tracing::debug!("provide: {e}");
+    }
+}
+
+/// When a new announcement in the DHT is sent again. The message has no answer, and libp2p now and then loses one without
+/// noticing (seen on a busy computer); dexd's own next one is ten minutes later.
+const PROVIDE_AGAIN: [Duration; 2] = [Duration::from_secs(10), Duration::from_secs(40)];
+/// A key not announced for this long counts as new.
+const PROVIDE_NEW: Duration = Duration::from_secs(1800);
+
+/// What we announce in the DHT: when it was last asked for, since when it is new, and how often it was sent again.
+#[derive(Default)]
+struct Provided(HashMap<Vec<u8>, (Instant, Instant, usize)>);
+
+impl Provided {
+    fn asked(&mut self, key: Vec<u8>, now: Instant) {
+        self.0.retain(|_, (last, ..)| now.duration_since(*last) < PROVIDE_NEW);
+        self.0.entry(key).or_insert((now, now, 0)).0 = now;
+    }
+
+    fn due(&mut self, now: Instant) -> Vec<Vec<u8>> {
+        let mut out = vec![];
+        for (key, (_, first, sent)) in &mut self.0 {
+            if PROVIDE_AGAIN.get(*sent).is_some_and(|d| now.duration_since(*first) >= *d) {
+                *sent += 1;
+                out.push(key.clone());
+            }
+        }
+        out
+    }
+}
+
 /// Dials remembered peers until enough are connected, backing off from the ones that fail.
 fn maintain(swarm: &mut Swarm<Behaviour>, st: &mut State) {
     for p in st.rep.expire(st.now()) {
@@ -894,6 +931,9 @@ fn maintain(swarm: &mut Swarm<Behaviour>, st: &mut State) {
     }
     sync_relay_status(swarm, st);
     try_reserve(swarm, st);
+    for key in st.provided.due(Instant::now()) {
+        provide(swarm, &key);
+    }
     save_bans_if_changed(st);
     if st.dirty {
         if let Some(p) = &st.disc.peers_path {
@@ -963,6 +1003,7 @@ async fn run(mut swarm: Swarm<Behaviour>, mut cmd: mpsc::Receiver<Cmd>, out: Out
         pex_asked: HashSet::new(),
         versions: HashMap::new(),
         dirty: true,
+        provided: Provided::default(),
         finding: HashMap::new(),
         nat: autonat::NatStatus::Unknown,
         external: declared,
@@ -1254,11 +1295,8 @@ fn on_command(swarm: &mut Swarm<Behaviour>, st: &mut State, c: Cmd) {
             }));
         }
         Cmd::Provide { key } => {
-            if let Some(k) = swarm.behaviour_mut().kad.as_mut()
-                && let Err(e) = k.start_providing(kad::RecordKey::new(&key))
-            {
-                tracing::debug!("provide: {e}");
-            }
+            provide(swarm, &key);
+            st.provided.asked(key, Instant::now());
         }
         Cmd::FindProviders { key, reply } => {
             match swarm.behaviour_mut().kad.as_mut() {
@@ -1821,6 +1859,21 @@ mod pex_tests {
         assert!(give_up(&direct(p, 1), t0, Some(t0), t0 + h(168)));
         assert!(!give_up(&relayed(p, r), t0, None, t0 + h(1000)), "we were the ones offline");
         assert!(!give_up(&relayed(p, r), t0, Some(t0 + h(990)), t0 + h(1000)), "we have only just come back");
+    }
+
+    #[test]
+    fn a_new_announcement_is_sent_again_twice_and_a_repeated_one_is_not() {
+        let (mut p, t) = (Provided::default(), Instant::now());
+        let at = |s: u64| t + Duration::from_secs(s);
+        p.asked(b"a".to_vec(), t);
+        assert!(p.due(at(5)).is_empty());
+        assert_eq!(p.due(at(11)), vec![b"a".to_vec()]);
+        assert!(p.due(at(14)).is_empty());
+        assert_eq!(p.due(at(41)).len(), 1);
+        p.asked(b"a".to_vec(), at(600));
+        assert!(p.due(at(700)).is_empty(), "the usual announcement every ten minutes");
+        p.asked(b"a".to_vec(), at(3000));
+        assert_eq!(p.due(at(3011)).len(), 1, "offered again after a break");
     }
 
     #[test]

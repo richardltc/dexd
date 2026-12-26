@@ -3287,6 +3287,14 @@
             "type": "boolean",
             "description": "dexd unlocks this wallet by itself when it starts (`wallet.auto_unlock_on`)."
           },
+          "offers_hidden": {
+            "type": "integer",
+            "description": "While locked: how many \"until cancelled\" offers of yours others cannot take. They leave other people's lists within ten minutes of locking, and come back when you unlock."
+          },
+          "missed_takes": {
+            "type": "integer",
+            "description": "While locked: how often someone tried to take an offer of yours since. No coins moved."
+          },
           "next_step": {
             "type": "string",
             "description": "What the user should do next, in plain English."
@@ -3297,6 +3305,8 @@
           "unlocked",
           "backup_confirmed",
           "auto_unlock",
+          "offers_hidden",
+          "missed_takes",
           "next_step"
         ]
       },

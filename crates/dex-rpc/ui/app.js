@@ -426,6 +426,26 @@ addEventListener("keydown", (e) => {
   if (e.key === "Escape" && document.getElementById("menubtn").getAttribute("aria-expanded") === "true") { setMenu(false); document.getElementById("menubtn").focus(); }
 });
 
+/** Asks before locking, because that takes the user's offers away from others. True: lock. */
+function sureToLock(n) {
+  return new Promise((done) => {
+    const yes = h("button", { type: "button", class: "secondary" }, "Lock anyway");
+    const no = h("button", { type: "button" }, "Keep it unlocked");
+    const dlg = h("dialog", { class: "modal", "aria-labelledby": "lock-title" },
+      h("h2", { id: "lock-title" }, n === 1 ? "Your offer will be hidden" : `Your ${n} offers will be hidden`),
+      h("p", {}, `While your wallet is locked nobody can swap with you. ${n === 1 ? "Your offer leaves" : "Your offers leave"} other people's lists within ten minutes, and ${n === 1 ? "comes" : "come"} back when you unlock.`),
+      h("div", { class: "actions" }, no, yes));
+    let lock = false;
+    yes.addEventListener("click", () => { lock = true; dlg.close(); });
+    no.addEventListener("click", () => dlg.close());
+    dlg.addEventListener("click", (e) => { if (e.target === dlg) dlg.close(); });
+    dlg.addEventListener("close", () => { dlg.remove(); done(lock); });
+    document.body.append(dlg);
+    dlg.showModal();
+    no.focus();
+  });
+}
+
 function drawHeader() {
   const nav = document.getElementById("nav");
   const state = document.getElementById("lockstate");
@@ -447,6 +467,8 @@ function drawHeader() {
   if (ready) {
     const lockButton = h("button", { class: "secondary", type: "button" }, "Lock wallet");
     lockButton.addEventListener("click", async () => {
+      const n = await rpc("orders.list").then((all) => all.filter((o) => o.own && o.until_cancelled).length).catch(() => 0);
+      if (n > 0 && !(await sureToLock(n))) return;
       try {
         await rpc("wallet.lock");
         await refresh();
@@ -458,7 +480,8 @@ function drawHeader() {
     });
     state.append(h("span", { class: "tag ok" }, "Wallet unlocked"), lockButton);
   } else {
-    state.append(h("span", { class: "tag warn" }, "Wallet locked"));
+    const n = S.wallet?.offers_hidden ?? 0;
+    state.append(h("span", { class: "tag warn" }, n ? `Wallet locked: ${n === 1 ? "1 offer" : `${n} offers`} hidden` : "Wallet locked"));
   }
 }
 
@@ -727,10 +750,10 @@ function viewUnlock() {
   });
   page("Unlock", h("h1", {}, "Unlock your wallet"), h("p", { class: "lead" }, "dexd needs the password to sign swaps and payments. The keys stay in memory only while the wallet is unlocked. Running swaps keep going while it is locked if their claim and refund were signed ahead."), form);
   form.querySelector("#pw").focus();
-  rpc("orders.list").then((all) => {
-    const n = all.filter((o) => o.own && o.until_cancelled).length;
-    if (n > 0) form.before(h("div", { class: "alert warn", role: "status" }, h("strong", {}, n === 1 ? "Your offer is hidden. " : `Your ${n} offers are hidden. `), `Nobody can take ${n === 1 ? "it" : "them"} until you unlock your wallet. `, isDevice ? null : "In Settings you can have dexd unlock it by itself when it starts."));
-  }).catch(() => {});
+  const n = S.wallet?.offers_hidden ?? 0;
+  const missed = S.wallet?.missed_takes ?? 0;
+  if (missed > 0) form.before(h("div", { class: "alert warn", role: "status" }, h("strong", {}, "Someone tried to swap with you. "), `${missed === 1 ? "An offer of yours was" : `Your offers were`} asked for ${missed === 1 ? "once" : `${missed} times`} while your wallet was locked. No coins moved.`));
+  if (n > 0) form.before(h("div", { class: "alert warn", role: "status" }, h("strong", {}, n === 1 ? "Your offer is hidden. " : `Your ${n} offers are hidden. `), `Nobody can take ${n === 1 ? "it" : "them"} until you unlock your wallet. `, isDevice ? null : "In Settings you can have dexd unlock it by itself when it starts."));
 }
 
 function backupBanner() {

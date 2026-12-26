@@ -23,6 +23,10 @@ const KEY_FILE: &str = "wallet.auto.key";
 /// When to try at the start: the password store may only open once the desktop is up.
 const TRIES: [u64; 5] = [0, 5, 20, 60, 180];
 
+/// How often to say again that offers are hidden, and at most how often that someone tried to take one.
+const REMIND_EVERY: Duration = Duration::from_secs(24 * 3600);
+const MISSED_EVERY: Duration = Duration::from_secs(600);
+
 /// Where the key is kept: the system's own store, which is locked while the user is logged out.
 pub(crate) trait Vault: Send + Sync {
     fn put(&self, folder: &str, secret: &str) -> Result<(), String>;
@@ -309,10 +313,77 @@ impl Node {
         Ok(())
     }
 
-    /// How many of our "until cancelled" offers cannot be seen by others because the wallet is locked.
-    pub async fn offers_waiting_for_unlock(&self) -> usize {
-        if self.wallet.lock().await.wallet.is_some() { 0 } else { self.own_lasting_offers() }
+    /// How many of our "until cancelled" offers nobody can see any more, because the wallet is locked. They stay visible
+    /// for some minutes after it is locked, until their signature runs out.
+    async fn offers_out_of_sight(&self) -> usize {
+        if self.wallet.lock().await.wallet.is_some() || self.own_offer_is_live(unix_now()) { 0 } else { self.own_lasting_offers() }
     }
+
+    /// Tells the user with `notify` when their offers are hidden because the wallet is locked, and when someone tried to
+    /// take one. Call once, after the start.
+    pub fn start_reminders(self: &Arc<Self>, notify: crate::Notify) {
+        if self.notify.set(notify).is_err() {
+            return;
+        }
+        // time to unlock by hand, or for dexd to do it
+        let grace = Duration::from_secs(if self.auto_unlock_is_on() { 300 } else { 30 });
+        let node = Arc::downgrade(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(grace).await;
+            let mut said = None;
+            while let Some(n) = node.upgrade() {
+                let hidden = n.offers_out_of_sight().await;
+                if remind(&mut said, hidden, Instant::now()) {
+                    let text = format!("{} hidden from other people until you unlock your wallet.", if hidden == 1 { "Your offer is".into() } else { format!("Your {hidden} offers are") });
+                    tracing::warn!("{text} Open the page with `dex-cli ui`.");
+                    n.tell("dexd: your wallet is locked", &text);
+                }
+                drop(n);
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+    }
+
+    fn tell(&self, title: &str, text: &str) {
+        if let Some(f) = self.notify.get() {
+            f(title, text);
+        }
+    }
+
+    /// Someone asked for a swap that fits one of our offers, and the locked wallet made it impossible.
+    pub(crate) fn missed_take(&self) {
+        let mut m = self.missed.lock().unwrap_or_else(|e| e.into_inner());
+        m.0 = m.0.saturating_add(1);
+        // others decide how often they ask, so this must not become a way to flood the user
+        if m.1.is_none_or(|t| t.elapsed() >= MISSED_EVERY) {
+            m.1 = Some(Instant::now());
+            drop(m);
+            tracing::warn!("someone tried to take an offer of yours, but the wallet is locked");
+            self.tell("dexd: someone wants to swap with you", "They tried to take your offer, but your wallet is locked. No coins moved. Unlock it so the next one works.");
+        }
+    }
+
+    pub(crate) fn missed_takes(&self) -> u32 {
+        self.missed.lock().unwrap_or_else(|e| e.into_inner()).0
+    }
+
+    /// The wallet is unlocked again: count from zero.
+    pub(crate) fn missed_takes_seen(&self) {
+        self.missed.lock().unwrap_or_else(|e| e.into_inner()).0 = 0;
+    }
+}
+
+/// Whether to say now that `hidden` offers are out of sight: at once when it begins, then once a day.
+fn remind(said: &mut Option<Instant>, hidden: usize, now: Instant) -> bool {
+    if hidden == 0 {
+        *said = None;
+        return false;
+    }
+    let due = said.is_none_or(|t| now.duration_since(t) >= REMIND_EVERY);
+    if due {
+        *said = Some(now);
+    }
+    due
 }
 
 #[cfg(test)]
@@ -444,6 +515,18 @@ mod tests {
         assert!((990..=1001).contains(&until.saturating_sub(unix_now())));
         n.wallet_resume(&handed).await.unwrap();
         assert_eq!(*n.wallet_handoff().await.unwrap(), *handed);
+    }
+
+    #[test]
+    fn hidden_offers_are_mentioned_at_once_and_then_daily() {
+        let (t, mut said) = (Instant::now(), None);
+        let after = |h: u64| t + Duration::from_secs(h * 3600);
+        assert!(!remind(&mut said, 0, t));
+        assert!(remind(&mut said, 21, t));
+        assert!(!remind(&mut said, 21, after(23)));
+        assert!(remind(&mut said, 21, after(24)));
+        assert!(!remind(&mut said, 0, after(25)), "unlocked");
+        assert!(remind(&mut said, 21, after(26)), "locked again");
     }
 
     /// The real store of this computer: `cargo test -p dex-node real_store -- --ignored`

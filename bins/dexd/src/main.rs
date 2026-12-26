@@ -273,7 +273,7 @@ fn run(args: Args) -> Result<bool, String> {
             tracing::warn!("the wallet is locked after the restart: {}", e.message);
         }
         node.start_auto_unlock();
-        remind_to_unlock(node.clone());
+        node.start_reminders(Box::new(desktop::notify));
         if open_browser {
             browser::open_ui(bound, &token, restarted);
         }
@@ -306,21 +306,6 @@ fn run(args: Args) -> Result<bool, String> {
     drop(runtime);
     drop(lock);
     Ok(restart_wanted)
-}
-
-/// Says once, some time after the start, that offers are waiting for the wallet to be unlocked.
-fn remind_to_unlock(node: Arc<Node>) {
-    // if it unlocks by itself, give that time first
-    let wait = Duration::from_secs(if node.auto_unlock_is_on() { 300 } else { 30 });
-    tokio::spawn(async move {
-        tokio::time::sleep(wait).await;
-        let n = node.offers_waiting_for_unlock().await;
-        if n > 0 {
-            let text = format!("{} hidden from other people until you unlock your wallet.", if n == 1 { "Your offer is".into() } else { format!("Your {n} offers are") });
-            tracing::warn!("{text} Open the page with `dex-cli ui`.");
-            desktop::notify("dexd: your wallet is locked", &text);
-        }
-    });
 }
 
 /// After a stop was asked for: if dexd is still running `STOP_GRACE` later, say what it was waiting for and end the

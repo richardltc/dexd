@@ -238,9 +238,13 @@ impl Node {
             None => vec![NO, Refusal::NoMatch as u8],
             Some(ask) => {
                 let short = hex::encode(&ask.swap_id[..4]);
+                let ours = self.is_own_order(ask.order_id);
                 match self.answer_ask(r.peer, ask).await {
                     Ok(()) => vec![YES],
                     Err((why, text)) => {
+                        if why == Refusal::NotNow && ours && self.wallet.lock().await.wallet.is_none() {
+                            self.missed_take();
+                        }
                         tracing::info!("swap {short}: {} asked to lock first; refused: {text}", r.peer);
                         vec![NO, why as u8]
                     }

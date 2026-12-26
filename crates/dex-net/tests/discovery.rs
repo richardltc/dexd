@@ -199,7 +199,8 @@ async fn peers_that_cannot_be_reached_still_announce_and_find() {
         until("the peer to learn that it cannot be reached", 60, async || p.info().await.unwrap().nat == "private").await;
     }
     maker.provide("dex/regtest/pair/LTC-RDD").await;
-    until("the taker to find the maker", 30, async || {
+    // the announcement can get lost (see `PROVIDE_AGAIN`), so this covers its repeats
+    until("the taker to find the maker", 60, async || {
         taker.find_providers("dex/regtest/pair/LTC-RDD").await.map(|v| v.contains(&maker.peer_id())).unwrap_or(false)
     })
     .await;
