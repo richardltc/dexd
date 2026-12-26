@@ -168,12 +168,24 @@ class _OfferSheetState extends State<_OfferSheet> {
 
 /// "Your offers" on Home.
 class MyOffersCard extends StatelessWidget {
-  const MyOffersCard({super.key, required this.offers, required this.locked, required this.icon, required this.onCancel});
+  const MyOffersCard({super.key, required this.offers, required this.locked, required this.balances, required this.icon, required this.onCancel});
 
   final List<MyOffer> offers;
   final bool locked;
+
+  /// What can be spent of each coin; only the coins that have been read to the end.
+  final Map<String, BigInt> balances;
   final Widget Function(String coin, double size) icon;
   final void Function(MyOffer) onCancel;
+
+  /// Why an offer is not up. The core keeps up as many as the coins cover (`Node::covered`).
+  String _hidden(String coin) {
+    if (locked) return 'Hidden until you unlock your wallet';
+    final have = balances[coin];
+    final need = offers.where((o) => o.send == coin).fold(BigInt.zero, (sum, o) => sum + o.sendUnits);
+    if (have == null || have >= need) return 'Hidden for now. It comes back by itself.';
+    return 'Hidden: your offers need ${formatUnits(need)} $coin and you have ${formatUnits(have)}. Add $coin or cancel an offer.';
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -201,11 +213,7 @@ class MyOffersCard extends StatelessWidget {
                         Text('Send ${formatUnits(o.sendUnits)} ${o.send}, get ${formatUnits(o.getUnits)} ${o.get}', style: tt.bodyMedium?.copyWith(fontWeight: FontWeight.w700)),
                         Text(rateWords(o.getUnits, o.sendUnits, o.send, o.get), style: grey),
                         Text(
-                          o.live
-                              ? 'Other people can take it now'
-                              : locked
-                                  ? 'Hidden until you unlock your wallet'
-                                  : 'Hidden for now. It comes back by itself.',
+                          o.live ? 'Other people can take it now' : _hidden(o.send),
                           style: grey?.copyWith(color: o.live ? null : sc.error),
                         ),
                       ],

@@ -120,7 +120,7 @@ class HomeTab extends StatelessWidget {
             _available(tt, grey),
             if (mine.isNotEmpty) ...[
               _title(tt, 'Your offers'),
-              MyOffersCard(offers: mine, locked: locked, icon: icon, onCancel: onCancel),
+              MyOffersCard(offers: mine, locked: locked, balances: {for (final b in balances.entries) if (!busy.contains(b.key)) b.key: b.value}, icon: icon, onCancel: onCancel),
             ],
             if (done.isNotEmpty) ...[
               _title(tt, 'Finished swaps'),

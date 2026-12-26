@@ -45,6 +45,7 @@ void main() {
     bool read = true,
     List<MarketOrder>? on,
     List<MyOffer> mine = const [],
+    Set<String> busy = const {},
     double textScale = 1,
     Brightness brightness = Brightness.light,
   }) async {
@@ -73,7 +74,7 @@ void main() {
               pending: const {},
               lastBalances: {'RDD': (u(18250.5), 0)},
               notes: const {},
-              busy: const {},
+              busy: busy,
               offers: on ?? offers,
               looking: false,
               peers: 5,
@@ -188,6 +189,14 @@ void main() {
     expect(asked, ['cancel buy']);
     await show(tester, mine: mine, locked: true);
     expect(find.text('Hidden until you unlock your wallet'), findsOneWidget);
+    // more promised than there is: said so, but not while the coin is still being read
+    final short = [...mine, MyOffer.fromJson({...j('buy', true), 'order_id': 'big', 'base_amount_units': 16000000000})];
+    const why = 'Hidden: your offers need 18700 RDD and you have 18250.5. Add RDD or cancel an offer.';
+    await show(tester, mine: short);
+    expect(find.text(why), findsOneWidget);
+    await show(tester, mine: short, busy: {'RDD'});
+    expect(find.text(why), findsNothing);
+    expect(find.text('Hidden for now. It comes back by itself.'), findsOneWidget);
     await show(tester);
     expect(find.text('Your offers'), findsNothing);
   });
