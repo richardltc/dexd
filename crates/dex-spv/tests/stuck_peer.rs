@@ -99,7 +99,7 @@ async fn a_peer_that_never_greets_is_given_up_on() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_peer_that_never_sends_the_headers_is_given_up_on_and_its_news_is_capped() {
+async fn a_peer_that_never_sends_the_headers_is_given_up_on_though_it_floods_us_with_news() {
     let p = params(CoinId::Ltc, Network::Regtest).unwrap();
     let addr = stalling_peer(true, 3_000).await;
     let mut peer = Peer::connect(addr, p, STEP).await.unwrap();
@@ -107,7 +107,6 @@ async fn a_peer_that_never_sends_the_headers_is_given_up_on_and_its_news_is_capp
     let r = tokio::time::timeout(Duration::from_secs(20), peer.get_headers(&[p.genesis_hash])).await.expect("get_headers hung");
     assert!(matches!(r, Err(SpvError::Timeout(_))), "expected a time-out, got {r:?}");
     assert!(t.elapsed() < Duration::from_secs(5), "took {:?}", t.elapsed());
-    assert_eq!(peer.inbox.len(), 1_000, "3,000 announcements arrived; only the newest 1,000 are kept");
 }
 
 #[tokio::test(flavor = "multi_thread")]

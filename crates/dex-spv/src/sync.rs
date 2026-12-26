@@ -653,6 +653,10 @@ async fn mempool_worker(s: Arc<Shared>, in_use: Arc<Mutex<HashSet<u64>>>, slot: 
     }
 }
 
+/// How many announced transactions a connection remembers. Peers announce each one once; this only saves asking twice within
+/// some minutes, and one that is forgotten is just read again. (100,000 of them took 8 MB for every connection.)
+const MAX_ASKED: usize = 5_000;
+
 /// Announced transactions already asked for, the oldest forgotten first.
 #[derive(Default)]
 struct Asked {
@@ -666,7 +670,7 @@ impl Asked {
             return false;
         }
         self.order.push_back(id);
-        if self.order.len() > 100_000
+        if self.order.len() > MAX_ASKED
             && let Some(old) = self.order.pop_front()
         {
             self.ids.remove(&old);
@@ -1484,6 +1488,19 @@ mod tests {
 
     fn scan_status(scanned: Option<u32>, verified: u32, active: bool) -> SyncStatus {
         SyncStatus { state: "synced", peers: 8, tip_height: verified, verified_height: verified, peer_height: verified, progress: 1.0, swaps_paused: false, scanned_height: scanned, scan_from: 1_000, scan_active: active, warnings: vec![] }
+    }
+
+    #[test]
+    fn announced_transactions_are_asked_for_once_and_the_memory_of_it_stays_small() {
+        let id = |n: u32| { let mut h = [0; 32]; h[..4].copy_from_slice(&n.to_le_bytes()); h };
+        let mut a = Asked::default();
+        for n in 0..50_000 {
+            assert!(a.note(id(n)) && !a.note(id(n)));
+        }
+        assert_eq!((a.ids.len(), a.order.len()), (MAX_ASKED, MAX_ASKED));
+        assert!(!a.note(id(49_000)), "still remembered");
+        assert!(a.note(id(1)), "long forgotten: asked for again");
+        assert!(a.ids.capacity().max(a.order.capacity()) <= 4 * MAX_ASKED);
     }
 
     #[test]

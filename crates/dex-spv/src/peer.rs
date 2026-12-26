@@ -48,8 +48,6 @@ pub struct Peer {
     params: &'static ChainParams,
     pub info: PeerInfo,
     wait: Duration,
-    /// The `getheaders`/`inv`/... messages that arrived while we waited for something else.
-    pub inbox: Vec<Message>,
     /// How far this connection has got with asking for blocks without their transactions.
     filter: Filter,
 }
@@ -69,8 +67,6 @@ const DEADLINE_FACTOR: u32 = 4;
 /// The handshake's per-message limit counts at most this much towards its overall deadline (the mempool watcher waits
 /// 10 minutes for each message, but must not wait 40 for a greeting).
 const HANDSHAKE_STEP_MAX: Duration = Duration::from_secs(20);
-/// Most announcements kept for later while waiting for something else; the oldest go first.
-const MAX_INBOX: usize = 1000;
 
 impl Peer {
     /// Connects and completes the version handshake. Every step has a timeout.
@@ -87,7 +83,6 @@ impl Peer {
             params,
             info: PeerInfo { addr, version: 0, services: 0, user_agent: String::new(), start_height: 0, time_offset: 0 },
             wait,
-            inbox: Vec::new(),
             filter: Filter::NotSent,
         };
         let mut nonce = [0u8; 8];
@@ -156,19 +151,9 @@ impl Peer {
         }
     }
 
-    /// The next message that matters, waiting at most the connection's time limit.
-    /// Keeps a message for `receive` later, dropping the oldest once `MAX_INBOX` are waiting.
-    fn keep(&mut self, m: Message) {
-        if self.inbox.len() >= MAX_INBOX {
-            self.inbox.remove(0);
-        }
-        self.inbox.push(m);
-    }
-
+    /// The next message that matters, waiting at most the connection's time limit. What arrives while waiting for the answer to
+    /// a request is dropped, not kept: new blocks are found by asking, and a peer could fill the memory with it.
     pub async fn receive(&mut self) -> Result<Message, SpvError> {
-        if !self.inbox.is_empty() {
-            return Ok(self.inbox.remove(0));
-        }
         self.next("a message").await
     }
 
@@ -202,7 +187,6 @@ impl Peer {
                     let hashes = (0..n).map(|_| c.hash()).collect::<Result<_, _>>()?;
                     return Ok(FilterHashes { previous_header, hashes });
                 }
-                "inv" => self.keep(m),
                 _ => {}
             }
         }
@@ -232,7 +216,6 @@ impl Peer {
                         left -= 1;
                     }
                 }
-                "inv" => self.keep(m),
                 _ => {}
             }
         }
@@ -254,9 +237,6 @@ impl Peer {
             let m = self.next("headers").await?;
             if m.command == "headers" {
                 return parse_headers(&m.payload, self.params);
-            }
-            if m.command == "inv" {
-                self.keep(m); // block announcements; handled by the caller later
             }
         }
     }
@@ -355,7 +335,6 @@ impl Peer {
                     found.insert(h, header);
                 }
                 "notfound" => return Err(SpvError::Invalid("the peer does not have a block it announced".into())),
-                "inv" => self.keep(m),
                 _ => {}
             }
         }
@@ -393,7 +372,6 @@ impl Peer {
                     return Ok(block);
                 }
                 "notfound" => return Err(SpvError::Invalid("the peer does not have that block".into())),
-                "inv" => self.keep(m),
                 _ => {}
             }
         }
@@ -426,7 +404,6 @@ impl Peer {
                     got.insert(hash, block);
                 }
                 "notfound" => return Err(SpvError::Invalid("the peer does not have that block".into())),
-                "inv" => self.keep(m),
                 _ => {}
             }
         }
