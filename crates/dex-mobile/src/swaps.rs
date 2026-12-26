@@ -37,6 +37,8 @@ struct Params {
     backup_confirmed: bool,
     address: String,
     dry_run: bool,
+    /// For an offer: someone may take a part of it.
+    parts: bool,
     /// For a rescan: `YYYY-MM-DD`.
     from: Option<String>,
     /// Per coin, how many receive addresses have been given out, and when the wallet was first used.
@@ -74,7 +76,7 @@ async fn state(node: &Arc<Node>) -> Result<Value, DexError> {
         let read = if shown { node.wallet_scan_percent(id) } else { None };
         coins.push(json!({ "coin": c.coin, "state": c.state, "height": c.verified_height, "time": time(c.verified_height), "reading_percent": read, "peers_disagree": c.swaps_paused }));
     }
-    Ok(json!({ "unlocked": unlocked, "balances": balances, "coins": coins, "transactions": transactions, "swaps": node.swaps_list()? }))
+    Ok(json!({ "unlocked": unlocked, "balances": balances, "coins": coins, "transactions": transactions, "swaps": node.swaps_list()?, "offers": node.orders_list() }))
 }
 
 /// The app has locked its wallet while a swap still needed the keys: locked here as soon as it no longer does.
@@ -145,6 +147,10 @@ async fn answer(node: Arc<Node>, method: String, p: Params) -> Result<Value, Dex
         // never the other way round: a phone that locked second could lose its coins by being off
         "swap.quote" => value(node.swap_quote_as(p.give, p.get, true).await?),
         "swap.start" => value(node.swap_start_as(p.quote_id, true).await?),
+        // our own offers. Whoever takes one, this phone locks first, once two watchers hold its refund (`WatchSettings::always`)
+        "offers.plan" => value(node.offer_plan(&p.give, &p.get, p.parts)?),
+        "offers.make" => value(node.offer_make(&p.give, &p.get, p.parts).await?),
+        "offers.cancel" => value(node.orders_cancel(p.order_id).await?),
         "swaps.take" => value(node.swaps_take_as(p.order_id, p.amount, true).await?),
         "swaps.list" => value(node.swaps_list()?),
         "swaps.get" => value(node.swaps_get(p.swap_id)?),

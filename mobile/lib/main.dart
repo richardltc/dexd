@@ -5,7 +5,9 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'src/home.dart';
 import 'src/models.dart';
+import 'src/offers.dart';
 import 'src/rate.dart';
 import 'src/rust_bridge.dart';
 import 'src/swaps.dart';
@@ -86,7 +88,10 @@ class _HomeShell extends StatefulWidget {
 }
 
 class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
-  int _tab = 0;
+  static const _homeTab = 0, _swapTab = 1, _walletTab = 2, _settingsTab = 3;
+  int _tab = _homeTab;
+  /// The coins chosen on Home for the Swap tab to open with.
+  (String, String)? _swapStart;
   Map<String, ChainTip> _tips = const {};
   /// Offers heard straight from other dexd users, and how many of them this phone is connected to.
   List<MarketOrder> _offers = const [];
@@ -101,6 +106,8 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
   bool _askingPeers = false;
   /// Swaps this phone has run, newest first, as its own engine reports them.
   final _swaps = ValueNotifier<List<Swap>>(const []);
+  /// Offers made on this phone.
+  List<MyOffer> _mine = const [];
   String _lastHeard = '';
   String _lastWallet = '';
   String? _walletPath;
@@ -180,7 +187,8 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       _pausedAt = null;
       if (pausedAt != null && _walletWords != null && _autoLockMinutes > 0) {
         if (DateTime.now().difference(pausedAt) >= Duration(minutes: _autoLockMinutes)) {
-          _lockWallet();
+          // an offer that is up needs the keys, or nobody could take it: only the screens are locked then
+          _lockWallet(keepOffers: _mine.any((o) => o.live));
         }
       }
     }
@@ -371,8 +379,10 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       if (!mounted || _walletWords != words) return;
       _swaps.value = [for (final s in (state['swaps'] as List).cast<Map<String, dynamic>>()) Swap.fromJson(s)];
       if (_swaps.value.any((s) => !s.finished && !s.waitsForRefund)) unawaited(_keepSwapping());
+      final mine = [for (final o in (state['offers'] as List? ?? const []).cast<Map<String, dynamic>>()) MyOffer.fromJson(o)];
+      if (mine.any((o) => o.live)) unawaited(_keepSwapping());
       final view = WalletView.fromState(state);
-      final said = jsonEncode([state['unlocked'], state['balances'], state['coins'], state['transactions'], words != null]);
+      final said = jsonEncode([state['unlocked'], state['balances'], state['coins'], state['transactions'], state['offers'], words != null]);
       if (said == _lastWallet) return; // nothing new: leave the screen alone
       _lastWallet = said;
       setState(() {
@@ -381,6 +391,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
         _busy = view.busy;
         // locked or not: seeing what the wallet holds needs no password
         _notes = view.notes;
+        _mine = mine;
         _confirmedBalances = view.balances;
         _pendingBalances = view.returning;
         _txHistory = withIncoming(view.history, _incoming.values.expand((rows) => rows));
@@ -395,7 +406,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
     }
   }
 
-  /// Android's own service keeps a swap going while the screen is off. It ends by itself when there is nothing to do.
+  /// Android's own service keeps a swap going, and an offer up, while the screen is off. It ends by itself when there is nothing to do.
   Future<void> _keepSwapping() async {
     try {
       await _appChannel.invokeMethod<bool>('swapServiceStart', {'network': appNetwork, 'test_net': appTestNet});
@@ -406,30 +417,56 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _startSwap(String give, String get) async {
+  /// What starting a swap or putting up an offer needs: an unlocked wallet whose words were written down.
+  Future<bool> _readyToSwap() async {
     if (_walletWords == null) {
       _say(_walletExists ? 'Unlock your wallet first.' : 'Create a wallet first.');
-      setState(() => _tab = 1);
-      return;
+      setState(() => _tab = _walletTab);
+      return false;
     }
     if (!_backupConfirmed) {
       _say('Confirm your recovery words first. Without them, a lost phone means lost coins.');
-      setState(() => _tab = 1);
-      return;
+      setState(() => _tab = _walletTab);
+      return false;
     }
     try {
       await _useWallet(_walletWords!);
     } on SwapError catch (e) {
       _say('$e');
-      return;
+      return false;
     }
-    if (!mounted) return;
+    return mounted;
+  }
+
+  Future<void> _startSwap(String give, String get) async {
+    if (!await _readyToSwap() || !mounted) return;
     final started = await reviewSwap(context, give: give, get: get);
     if (started == null || started.isEmpty || !mounted) return;
     _swaps.value = [...started, ..._swaps.value];
     unawaited(_keepSwapping());
-    setState(() => _tab = 2);
+    setState(() => _tab = _homeTab);
     openSwap(context, started.first.id, _swaps, formatUnits);
+  }
+
+  Future<bool> _makeOffer(String give, String get, bool parts) async {
+    if (!await _readyToSwap() || !mounted) return false;
+    if (!await reviewOffer(context, give: give, get: get, parts: parts) || !mounted) return false;
+    unawaited(_keepSwapping());
+    setState(() => _tab = _homeTab);
+    _say('Your offer is up. Other people can take it now.');
+    unawaited(_askWallet());
+    return true;
+  }
+
+  Future<void> _cancelOffer(MyOffer o) async {
+    try {
+      await callSwaps('offers.cancel', {'order_id': o.id});
+      _say('Offer cancelled.');
+    } on SwapError catch (e) {
+      // taken or signed again a moment ago: what is shown next is right
+      _say('$e');
+    }
+    await _askWallet();
   }
 
   Future<void> _getTestCoins(String coin) async {
@@ -970,9 +1007,29 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
     }
   }
 
-  void _lockWallet() {
+  /// Locking hides the offers: asked first, as nobody would notice.
+  Future<void> _sureToLock() async {
+    final n = _mine.where((o) => o.live).length;
+    if (n > 0) {
+      final sure = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text(n == 1 ? 'Your offer will be hidden' : 'Your $n offers will be hidden'),
+          content: Text('Nobody can take ${n == 1 ? 'it' : 'them'} until you unlock your wallet again.'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Stay unlocked')),
+            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Lock')),
+          ],
+        ),
+      );
+      if (sure != true || !mounted) return;
+    }
+    _lockWallet();
+  }
+
+  void _lockWallet({bool keepOffers = false}) {
     unawaited(_saveLastBalances()); // with the latest times
-    unawaited(_lockEngine());
+    if (!keepOffers) unawaited(_lockEngine());
     setState(() {
       _walletWords = null;
       _showWords = false;
@@ -981,55 +1038,99 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
     });
   }
 
+  /// The Wallet tab with this coin's receive address open, or where a wallet is made or unlocked first.
+  void _receive(String coin) {
+    setState(() => _tab = _walletTab);
+    if (_walletWords == null) {
+      _say(_walletExists ? 'Unlock your wallet first.' : 'Create a wallet first.');
+      return;
+    }
+    if (_addresses[coin] == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _wallet()._showReceiveSheet(context, coin, _supportedCoins.firstWhere((c) => c.$1 == coin).$2);
+    });
+  }
+
+  _WalletTab _wallet() => _WalletTab(
+    problem: _walletProblem,
+    tips: _tips,
+    walletExists: _walletExists,
+    backupConfirmed: _backupConfirmed,
+    showWords: _showWords,
+    onToggleWords: () => setState(() => _showWords = !_showWords),
+    biometricsAvailable: _biometricsAvailable,
+    biometricsEnabled: _biometricsEnabled,
+    autoLockMinutes: _autoLockMinutes,
+    walletWords: _walletWords,
+    addresses: _addresses,
+    addressIndexes: _addressIndexes,
+    confirmedBalances: _confirmedBalances,
+    pendingBalances: _pendingBalances,
+    lastBalances: _lastBalances,
+    notes: _notes,
+    busy: _busy,
+    txHistory: _txHistory,
+    onRefresh: _askPeers,
+    onLookForOlderCoins: _lookForOlderCoins,
+    onNewAddress: _newReceiveAddress,
+    onPay: _pay,
+    onListen: _listen,
+    onAutoLockChanged: _setAutoLockMinutes,
+    onCreateWallet: _createWallet,
+    onRestoreWallet: _restoreWallet,
+    onConfirmBackup: _confirmBackup,
+    onUnlockWallet: _unlockWallet,
+    onUnlockWithBiometrics: _unlockWithBiometrics,
+    onToggleBiometrics: _setBiometricsEnabled,
+    onLockWallet: () => unawaited(_sureToLock()),
+  );
+
   @override
   Widget build(BuildContext context) {
+    final looking = _dexPeers == 0 || (_lookingForOffers != null && _offers.isEmpty);
     final pages = <Widget>[
+      HomeTab(
+        coins: _supportedCoins,
+        walletExists: _walletExists,
+        locked: _walletExists && _walletWords == null,
+        backupConfirmed: _backupConfirmed,
+        balances: _confirmedBalances,
+        pending: _pendingBalances,
+        lastBalances: _lastBalances,
+        notes: _notes,
+        busy: _busy,
+        offers: _offers,
+        looking: looking,
+        peers: _dexPeers,
+        problem: _peersProblem,
+        swaps: _swaps,
+        mine: _mine,
+        onCancel: (o) => unawaited(_cancelOffer(o)),
+        network: _NetworkCard(peers: _dexPeers, offers: _offers),
+        icon: (coin, size) => _CoinIcon(ticker: coin, size: size),
+        asOf: _asOf,
+        onSwap: (send, get) => setState(() {
+          _swapStart = (send, get);
+          _tab = _swapTab;
+        }),
+        onReceive: _receive,
+        onWallet: () => setState(() => _tab = _walletTab),
+      ),
       _SwapTab(
+        start: _swapStart,
         networkConnected: _dexPeers > 0,
-        looking: _dexPeers == 0 || (_lookingForOffers != null && _offers.isEmpty),
+        looking: looking,
         offers: _offers,
         balances: _confirmedBalances,
         checking: _busy,
         locked: _walletExists && _walletWords == null,
         lastBalances: _lastBalances,
-        onOpenWallet: () => setState(() => _tab = 1),
+        onOpenWallet: () => setState(() => _tab = _walletTab),
         onSwap: _startSwap,
+        onOffer: _makeOffer,
         onTestCoins: _getTestCoins,
       ),
-      _WalletTab(
-        problem: _walletProblem,
-        tips: _tips,
-        walletExists: _walletExists,
-        backupConfirmed: _backupConfirmed,
-        showWords: _showWords,
-        onToggleWords: () => setState(() => _showWords = !_showWords),
-        biometricsAvailable: _biometricsAvailable,
-        biometricsEnabled: _biometricsEnabled,
-        autoLockMinutes: _autoLockMinutes,
-        walletWords: _walletWords,
-        addresses: _addresses,
-        addressIndexes: _addressIndexes,
-        confirmedBalances: _confirmedBalances,
-        pendingBalances: _pendingBalances,
-        lastBalances: _lastBalances,
-        notes: _notes,
-        busy: _busy,
-        txHistory: _txHistory,
-        onRefresh: _askPeers,
-        onLookForOlderCoins: _lookForOlderCoins,
-        onNewAddress: _newReceiveAddress,
-        onPay: _pay,
-        onListen: _listen,
-        onAutoLockChanged: _setAutoLockMinutes,
-        onCreateWallet: _createWallet,
-        onRestoreWallet: _restoreWallet,
-        onConfirmBackup: _confirmBackup,
-        onUnlockWallet: _unlockWallet,
-        onUnlockWithBiometrics: _unlockWithBiometrics,
-        onToggleBiometrics: _setBiometricsEnabled,
-        onLockWallet: _lockWallet,
-      ),
-      _ActivityTab(peers: _dexPeers, problem: _peersProblem, offers: _offers, swaps: _swaps),
+      _wallet(),
       const _SettingsTab(),
     ];
     final connected = _dexPeers > 0;
@@ -1051,7 +1152,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
             padding: const EdgeInsets.only(right: 12),
             child: InkWell(
               borderRadius: BorderRadius.circular(999),
-              onTap: () => setState(() => _tab = 3),
+              onTap: () => setState(() => _tab = _settingsTab),
               child: Container(
                 padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                 decoration: BoxDecoration(
@@ -1083,9 +1184,15 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
         selectedIndex: _tab,
         onDestinationSelected: (index) => setState(() {
           _tab = index;
+          _swapStart = null;
           _showWords = false;
         }),
         destinations: const [
+          NavigationDestination(
+            icon: Icon(Icons.home_outlined),
+            selectedIcon: Icon(Icons.home),
+            label: 'Home',
+          ),
           NavigationDestination(
             icon: Icon(Icons.swap_horiz_outlined),
             selectedIcon: Icon(Icons.swap_horiz),
@@ -1095,11 +1202,6 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
             icon: Icon(Icons.account_balance_wallet_outlined),
             selectedIcon: Icon(Icons.account_balance_wallet),
             label: 'Wallet',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.receipt_long_outlined),
-            selectedIcon: Icon(Icons.receipt_long),
-            label: 'Activity',
           ),
           NavigationDestination(
             icon: Icon(Icons.settings_outlined),
@@ -1127,6 +1229,7 @@ String _asOf(int seconds) {
 
 class _SwapTab extends StatefulWidget {
   const _SwapTab({
+    required this.start,
     required this.networkConnected,
     required this.looking,
     required this.offers,
@@ -1136,9 +1239,12 @@ class _SwapTab extends StatefulWidget {
     required this.lastBalances,
     required this.onOpenWallet,
     required this.onSwap,
+    required this.onOffer,
     required this.onTestCoins,
   });
 
+  /// What to send and get at first, if chosen elsewhere.
+  final (String, String)? start;
   final bool networkConnected;
 
   /// No offer has been heard yet, and it is too soon to say that there are none.
@@ -1150,6 +1256,8 @@ class _SwapTab extends StatefulWidget {
   final Map<String, (BigInt, int)> lastBalances;
   final VoidCallback onOpenWallet;
   final Future<void> Function(String give, String get) onSwap;
+  /// Puts up an offer: "10 DIVI" for "1000 RDD", and whether parts of it may be taken. Says whether it is up.
+  final Future<bool> Function(String give, String get, bool parts) onOffer;
   final Future<void> Function(String coin) onTestCoins;
 
   @override
@@ -1162,10 +1270,15 @@ class _SwapTabState extends State<_SwapTab> {
   String _toCoin = 'RDD';
   final _fromAmount = TextEditingController();
   final _toAmount = TextEditingController();
+  bool _parts = true;
 
   @override
   void initState() {
     super.initState();
+    if (widget.start case (final send, final get)) {
+      _fromCoin = send;
+      _toCoin = get;
+    }
     // the suggestion follows what is typed
     _fromAmount.addListener(_limitSend);
     _fromAmount.addListener(_retype);
@@ -1511,78 +1624,16 @@ class _SwapTabState extends State<_SwapTab> {
       );
       return;
     }
-    showModalBottomSheet<void>(
-      context: context,
-      showDragHandle: true,
-      builder: (ctx) {
-        final tt = Theme.of(ctx).textTheme;
-        final sc = Theme.of(ctx).colorScheme;
-        return Padding(
-          padding: const EdgeInsets.fromLTRB(20, 4, 20, 24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Text('Review offer', style: tt.titleLarge),
-              const SizedBox(height: 12),
-              Card(
-                child: Padding(
-                  padding: const EdgeInsets.all(14),
-                  child: Column(
-                    children: [
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          Text('You send', style: tt.bodyMedium?.copyWith(color: sc.onSurfaceVariant)),
-                          Text('$sendText $_fromCoin', style: tt.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
-                        ],
-                      ),
-                      const Divider(height: 20),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          Text('You get', style: tt.bodyMedium?.copyWith(color: sc.onSurfaceVariant)),
-                          Text(
-                            '$getText $_toCoin',
-                            style: tt.titleMedium?.copyWith(fontWeight: FontWeight.w700),
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              const SizedBox(height: 10),
-              Row(
-                children: [
-                  const Icon(Icons.shield_outlined, size: 18),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      'Publishing offers is not available in this app yet',
-                      style: tt.bodySmall?.copyWith(color: sc.onSurfaceVariant),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 16),
-              FilledButton(
-                onPressed: () {
-                  Navigator.pop(ctx);
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(
-                      content: const Text('Publishing offers is not available in this app yet.'),
-                    ),
-                  );
-                },
-                style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(48)),
-                child: const Text('Publish offer'),
-              ),
-            ],
-          ),
-        );
-      },
-    );
+    if (parseAmount(sendText) == null || parseAmount(getText) == null) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Enter both amounts, each greater than zero.')));
+      return;
+    }
+    FocusScope.of(context).unfocus();
+    unawaited(widget.onOffer('$sendText $_fromCoin', '$getText $_toCoin', _parts).then((up) {
+      if (!up || !mounted) return;
+      _fromAmount.clear();
+      _toAmount.clear();
+    }));
   }
 
   @override
@@ -1797,15 +1848,21 @@ class _SwapTabState extends State<_SwapTab> {
           ),
         ),
         const SizedBox(height: 16),
+        if (_mode == _SwapMode.offer) ...[
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: Text('Let people take part of it', style: textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w600)),
+            subtitle: Text(_parts ? 'More people can take it. What is left stays on offer.' : 'Someone has to take all of it in one swap.', style: smallStyle),
+            value: _parts,
+            onChanged: (on) => setState(() => _parts = on),
+          ),
+          const SizedBox(height: 8),
+        ],
         FilledButton(
           onPressed: nobody ? null : _onPrimaryAction,
           style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(48)),
           child: Text(_mode == _SwapMode.offer ? 'Create offer' : nobody ? 'No offers to take' : 'Review swap'),
         ),
-        if (_mode == _SwapMode.offer) ...[
-          const SizedBox(height: 8),
-          Text('This app cannot publish offers yet. To put yours up, use dexd on a computer.', style: smallStyle),
-        ],
         const SizedBox(height: 16),
         _mode == _SwapMode.now ? _options(textTheme, smallStyle) : _others(textTheme, smallStyle),
       ],
@@ -2976,79 +3033,6 @@ class _AwaitPaymentState extends State<_AwaitPayment> {
           ),
         ],
       ),
-    );
-  }
-}
-
-class _ActivityTab extends StatelessWidget {
-  const _ActivityTab({required this.peers, required this.problem, required this.offers, required this.swaps});
-
-  final int peers;
-  final String? problem;
-  final List<MarketOrder> offers;
-  final ValueNotifier<List<Swap>> swaps;
-
-  @override
-  Widget build(BuildContext context) {
-    final textTheme = Theme.of(context).textTheme;
-    return ListView(
-      padding: const EdgeInsets.all(16),
-      children: [
-        Text('Activity', style: textTheme.headlineSmall),
-        const SizedBox(height: 4),
-        Text(
-          'Track the network, in-progress swaps, and open offers.',
-          style: textTheme.bodyMedium?.copyWith(
-            color: Theme.of(context).colorScheme.onSurfaceVariant,
-          ),
-        ),
-        const SizedBox(height: 16),
-        _NetworkCard(peers: peers, offers: offers),
-        if (peers == 0 && problem != null)
-          Card(
-            margin: const EdgeInsets.only(bottom: 16),
-            child: ListTile(leading: const Icon(Icons.wifi_off_rounded), title: const Text('No dexd connection'), subtitle: Text(problem!)),
-          ),
-        ValueListenableBuilder<List<Swap>>(
-          valueListenable: swaps,
-          builder: (context, list, _) => list.isEmpty
-              ? const Card(
-                  child: ListTile(
-                    leading: Icon(Icons.shield_outlined),
-                    title: Text('No active swaps'),
-                    subtitle: Text('Start one from the Swap tab.'),
-                  ),
-                )
-              : Column(
-                  children: [
-                    for (final s in list.take(20))
-                      SwapCard(swap: s, swaps: swaps, icon: (coin) => _CoinIcon(ticker: coin, size: 28), amount: formatUnits),
-                  ],
-                ),
-        ),
-        const SizedBox(height: 8),
-        if (offers.isEmpty)
-          const Card(
-            child: ListTile(
-              leading: Icon(Icons.schedule_outlined),
-              title: Text('No open offers'),
-              subtitle: Text('Offers from other dexd users appear here.'),
-            ),
-          )
-        else
-          for (final o in offers)
-            Card(
-              margin: const EdgeInsets.only(bottom: 8),
-              child: ListTile(
-                leading: _CoinIcon(ticker: o.giveCoin, size: 28),
-                title: Text(
-                  '${formatUnits(o.giveUnits)} ${o.giveCoin} → ${formatUnits(o.getUnits)} ${o.getCoin}',
-                  style: const TextStyle(fontWeight: FontWeight.w600),
-                ),
-                subtitle: Text(o.pair),
-              ),
-            ),
-      ],
     );
   }
 }

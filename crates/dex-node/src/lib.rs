@@ -69,7 +69,7 @@ pub use update::UpdateStatus;
 pub use takeover::Known;
 pub use trades::{TradeDto, TradesView};
 pub use live::{ChangeNotice, ChangeTracker, TOPICS};
-pub use orders::{BookPair, BookPush, BookView, FeeEstimate, LiveOffer, OrderInfo, OrdersHub, Quote, QuoteFill, StartResult};
+pub use orders::{BookPair, BookPush, BookView, FeeEstimate, LiveOffer, OfferPlan, OrderInfo, OrdersHub, Quote, QuoteFill, StartResult};
 pub use swaps::{NetInfoDto, PeerDto, OutMessage, ProposalInfo, ReceiveResult, SwapEvent, SwapEvents, SwapHub, SwapInfo, SwapPush};
 
 /// Fixed settings the node is started with.

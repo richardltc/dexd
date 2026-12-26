@@ -185,7 +185,7 @@ pub struct StartResult {
 }
 
 /// "1.5 LTC" or "LTC": the coin and, if given, the amount.
-fn parse_side(text: &str, what: &str) -> Result<(CoinId, Option<Amount>), DexError> {
+pub(super) fn parse_side(text: &str, what: &str) -> Result<(CoinId, Option<Amount>), DexError> {
     let parts: Vec<&str> = text.split_whitespace().collect();
     let coin_of = |t: &str| t.parse::<CoinId>().map_err(|_| DexError::new(ErrorCode::CoinNotSupported, format!("'{t}' is not a coin dexd knows")));
     match parts.as_slice() {

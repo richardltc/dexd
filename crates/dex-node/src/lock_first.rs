@@ -40,7 +40,7 @@ enum Refusal {
 /// How long the taker waits for the owner's proposal once it has said yes.
 const PROPOSAL_WAIT: Duration = Duration::from_secs(30);
 /// The owner answers within this, so the taker (which waits 30 s) is never left guessing.
-const ANSWER_WITHIN: Duration = Duration::from_secs(15);
+pub(crate) const ANSWER_WITHIN: Duration = Duration::from_secs(15);
 
 /// The most that may be at stake with real coins while this is new (user, 2026-12-23): about 50 dollars of each coin at that
 /// day's prices, rounded down. Fixed amounts, so that no price service has to be asked or believed.
@@ -65,7 +65,7 @@ fn share(a: (CoinId, u64), b: (CoinId, u64)) -> u128 {
 }
 
 /// May a swap of these two amounts begin while swaps worth `running` (in millionths) are unfinished?
-fn check_size(network: Network, running: u128, gives: (CoinId, u64), gets: (CoinId, u64)) -> Result<(), DexError> {
+pub(crate) fn check_size(network: Network, running: u128, gives: (CoinId, u64), gets: (CoinId, u64)) -> Result<(), DexError> {
     if network != Network::Mainnet || running.saturating_add(share(gives, gets)) <= 1_000_000 {
         return Ok(());
     }

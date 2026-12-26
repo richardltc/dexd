@@ -54,6 +54,12 @@ pub trait SwapGuard: Send + Sync {
     /// `WatchJob` to leave with them (`None` when none could be signed). Returns whether the coins may be locked. Must
     /// answer at once: the asking goes on in the background.
     async fn cover(&self, swap_id: &[u8; 32], job: Option<&[u8]>) -> bool;
+
+    /// Must every swap of ours be watched, also one that began with our own offer and in which we lock first? True on a
+    /// phone, which can be lost for good while its coins are locked.
+    fn always(&self) -> bool {
+        false
+    }
 }
 
 pub struct Env {
@@ -554,9 +560,9 @@ impl Swap {
     }
 
     /// Does this swap want other dexds to watch it? Whoever locks second always does. Whoever locks first does when it
-    /// took the offer that way: it may be a phone, which can be lost for good.
+    /// took the offer that way, or when it says so (`SwapGuard::always`): it may be a phone, which can be lost for good.
     fn watched(&self) -> bool {
-        self.env.guard.is_some() && (self.rec.state.role == Role::Taker || self.rec.taker_first)
+        self.env.guard.as_ref().is_some_and(|g| self.rec.state.role == Role::Taker || self.rec.taker_first || g.always())
     }
 
     /// Signs what other dexds need to finish this swap for us if ours is off: our refund of the funding at `own`, and our

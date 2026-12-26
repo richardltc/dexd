@@ -4,7 +4,7 @@
 ([10-swap-watchers.md](10-swap-watchers.md)); then the reversed order for phones described here.
 
 The phone runs dexd's own swap engine (`dex-swap` through `dex-node`) and talks to the other side as any dexd does.
-Stage one is **taking an offer** ("Swap now"). Publishing offers comes later.
+Stage one is **taking an offer** ("Swap now"). Publishing offers was added on 2026-12-26 (see "Offers made on the phone").
 
 **Requirement (user, 2026-12-23): it must not be possible for anyone to lose coins.**
 
@@ -132,11 +132,27 @@ phone's lock **and** the phone is lost before it is next switched on, the refund
   gives a date, and until its block is known the wallet is "still being read", never empty. The block is worked out from the
   usual time between blocks and then checked against the block's own time, so a chain that ran fast cannot hide a coin.
 
+## Offers made on the phone (2026-12-26)
+
+Whoever takes an ordinary offer locks second, and the offer's maker locks first and holds the secret. So the phone is on its
+safe side here without any new order of steps. What had to be added:
+
+- **Its refund is held by two watchers before its coins leave**, as when it takes an offer. The engine asked this only of
+  whoever locks second, or of a taker who locks first; `SwapGuard::always` (`WatchSettings::always`, set by the phone's core
+  only) asks it of every swap. Without two watchers the taker is told no and nothing is locked.
+- **The same size limit** as for taking (about 50 dollars), at publishing and again when someone takes it.
+- **The phone never locks second:** it does not let takers lock first. So one phone cannot take another phone's offer yet.
+- **It must be on, online and unlocked** for an offer to be up. With the app in the background the core goes on while an offer
+  is up, held awake by the same Android service as a swap, with a notification saying so. This uses battery. If Android ends
+  the app, the offer leaves other people's lists within ten minutes and a notification says so.
+- **The automatic lock** then locks only the screens, because the keys are needed when someone takes the offer. Locking by
+  hand asks first, and hides the offers.
+
 ## Decided (user, 2026-12-23)
 
 1. When a phone takes an offer, the phone locks first.
 2. Its refund is kept off the phone before it locks: with a watcher, or in a file the user saves.
-3. No publishing of offers from the phone for now.
+3. No publishing of offers from the phone for now. **Changed 2026-12-26 (user): the phone makes and manages offers too.**
 4. Whoever locks second has at least two watchers, and about 48 h between the refund times.
 5. A size limit on phone swaps at first: about 50 dollars.
 6. For the first real swaps both watchers run on the user's main server. **What that leaves open:** if that server fails and

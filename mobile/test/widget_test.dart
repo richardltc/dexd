@@ -7,7 +7,12 @@ void main() {
   testWidgets('Swap From-To screen flips coins and toggles Swap now / Set my rate', (tester) async {
     await tester.pumpWidget(const DexMobileApp());
 
-    // Starts directly on the Swap From → To screen.
+    // Opens on Home, which says what to do first.
+    expect(find.text('Your coins'), findsOneWidget);
+    expect(find.text('Create or restore a wallet'), findsOneWidget);
+    await tester.tap(find.descendant(of: find.byType(NavigationBar), matching: find.text('Swap')));
+    await tester.pumpAndSettle();
+
     expect(find.text('You send'), findsOneWidget);
     expect(find.text('You get'), findsOneWidget);
     expect(find.text('LTC → RDD'), findsOneWidget);
@@ -24,7 +29,7 @@ void main() {
     await tester.scrollUntilVisible(find.text('Create offer'), 200, scrollable: find.byType(Scrollable).first);
     expect(find.text('Create offer'), findsOneWidget);
 
-    // Navigates across Wallet, Activity, and Settings tabs.
+    // Navigates across Wallet, Home, and Settings tabs.
     await tester.tap(find.text('Wallet'));
     await tester.pumpAndSettle();
     expect(find.text('Create encrypted wallet'), findsOneWidget);
@@ -38,14 +43,16 @@ void main() {
     await tester.scrollUntilVisible(find.text('Divi'), 200);
     expect(find.text('Divi'), findsOneWidget);
 
-    await tester.tap(find.text('Activity'));
+    await tester.tap(find.text('Home'));
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(find.text('Not connected to other people yet'), 200);
+    await tester.ensureVisible(find.text('Not connected to other people yet'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Not connected to other people yet'));
+    await tester.pumpAndSettle();
+    await tester.drag(find.byType(ListView).first, const Offset(0, -400));
     await tester.pumpAndSettle();
     expect(find.text('The network'), findsOneWidget);
-    expect(find.text('dexds connected'), findsOneWidget);
-    await tester.scrollUntilVisible(find.text('No active swaps'), 200);
-    expect(find.text('No active swaps'), findsOneWidget);
-    await tester.scrollUntilVisible(find.text('No open offers'), 200);
-    expect(find.text('No open offers'), findsOneWidget);
 
     await tester.tap(find.text('Settings'));
     await tester.pumpAndSettle();

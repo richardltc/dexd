@@ -61,11 +61,14 @@ pub struct WatchSettings {
     pub peers: Vec<Multiaddr>,
     /// Refuse to lock coins (second, or first as the taker of an offer) unless `WANTED` watchers have the swap.
     pub require: bool,
+    /// The same for swaps that began with our own offer, kept as small as those a phone takes. For a device that can be
+    /// lost for good: the phone app sets it.
+    pub always: bool,
 }
 
 impl Default for WatchSettings {
     fn default() -> Self {
-        WatchSettings { serve: false, max_swaps: 200, peers: Vec::new(), require: false }
+        WatchSettings { serve: false, max_swaps: 200, peers: Vec::new(), require: false, always: false }
     }
 }
 
@@ -140,7 +143,7 @@ impl Node {
         let _ = self.watch.settings.set(s);
     }
 
-    fn watch_settings(&self) -> WatchSettings {
+    pub(crate) fn watch_settings(&self) -> WatchSettings {
         self.watch.settings.get().cloned().unwrap_or_default()
     }
 
@@ -499,5 +502,9 @@ impl SwapGuard for Guard {
             tokio::spawn(node.clone().seek_watchers(*swap_id, job.to_vec()));
         }
         enough || (!require && (c.searched.is_some() || c.began.elapsed() >= PATIENCE))
+    }
+
+    fn always(&self) -> bool {
+        self.0.watch_settings().always
     }
 }

@@ -906,3 +906,10 @@ Follows `docs/pairing-proposal.md` and the choices of the same day. What exists 
 - **Later:** the same on the owner's phone, which needs the two paired.
 - **The phone app's data is no longer copied** to a cloud backup or to a new phone. An old copy of a running swap could come back, or run on two phones. The recovery words are the backup. Blocking screenshots of the words was put off by the user.
 - **New DHT announcements are repeated after 10 and 40 seconds.** They have no answer, and libp2p sometimes loses one without noticing. Found because a test failed on an overloaded computer; without it an offer could be harder to find for ten minutes.
+
+## 2026-12-26: the phone makes offers too, and one Home for both
+
+- **Asked by the user:** making and managing offers on the phone, "the same as the desktop". This replaces "no publishing of offers from the phone for now" (2026-12-23). How it is kept safe is in `docs/spec/09-phone-swaps.md`, "Offers made on the phone".
+- **Found on the way:** a maker's refund was never given to watchers, because the maker's own dexd was taken to be there. On a phone that is lost it would not be. Every swap of the phone's is now watched before its coins leave.
+- **Declining a swap now reaches the other side.** The answer was put in the outbox from before there was a peer network, so the other person waited until the proposal ran out.
+- **Home (user):** the phone and the desktop get the same Home: a swap in progress, your coins, what is available now, your offers, finished swaps, and one line about the network. The phone's Activity tab is gone; its tabs are Home, Swap, Wallet and Settings. The desktop's Home stays as it is for the moment (user, 2026-12-26).

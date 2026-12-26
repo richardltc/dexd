@@ -85,7 +85,7 @@ void main() {
     await tester.tap(find.text('Swap'));
     await until('the button for test coins', () => shows('Get test coins'));
     await tester.tap(find.text('Get test coins'));
-    await until('the test coins', () => shows('Your balance: ') && !shows('Your balance: 0 '));
+    await until('the test coins', () => shows('Your balance: ') && !shows('Your balance: 0 '), secs: 240);
     // nobody offers RDD here: it says so, the button cannot be pressed, and what can be swapped is listed to pick from
     await until('the other swaps', () => shows('Nobody is offering RDD for LTC right now'));
     expect(tester.widget<FilledButton>(find.widgetWithText(FilledButton, 'No offers to take')).onPressed, isNull);
@@ -159,9 +159,9 @@ void main() {
     }
     await picture('done');
     await tester.pageBack();
-    await until('the Activity tab again', () => find.byType(NavigationBar).hitTestable().evaluate().isNotEmpty);
+    await until('Home again', () => find.byType(NavigationBar).hitTestable().evaluate().isNotEmpty);
     await live();
-    await picture('activity');
+    await picture('home');
     // the coins are there: the screen of the other coin now shows them
     await tester.tap(find.descendant(of: find.byType(NavigationBar), matching: find.text('Swap')));
     await live();
@@ -170,6 +170,37 @@ void main() {
     await tester.tap(find.text('BTC').last);
     await until('the Bitcoin', () => shows('Your balance: 0.09'));
     await picture('received');
+
+    // an offer of its own: up only once published, listed on Home, and gone when cancelled
+    final form = find.byType(Scrollable).first;
+    await tester.drag(form, const Offset(0, 3000));
+    await live();
+    await tester.tap(find.text('Set my rate'));
+    await live();
+    await tester.tap(find.byType(DropdownButton<String>).at(1));
+    await live();
+    await tester.tap(find.text('LTC').last);
+    await live();
+    await tester.enterText(find.byType(TextField).at(0), '0.01');
+    await tester.enterText(find.byType(TextField).at(1), '0.6');
+    await live();
+    await tester.scrollUntilVisible(find.text('Create offer'), 150, scrollable: form);
+    await live();
+    await picture('offer');
+    await tester.tap(find.text('Create offer'));
+    await until('what the offer would be', () => shows('as little as'));
+    await picture('offer-review');
+    await tester.tap(find.text('Publish offer'));
+    await until('the offer on Home', () => find.byType(NavigationBar).hitTestable().evaluate().isNotEmpty && !shows('Publishing'));
+    final home = find.byType(Scrollable).first;
+    await tester.scrollUntilVisible(find.text('Send 0.01 BTC, get 0.6 LTC'), 200, scrollable: home);
+    await until('that it is up', () => shows('Other people can take it now'));
+    await live(4000); // the message at the bottom goes
+    await picture('offer-up');
+    await tester.ensureVisible(find.text('Cancel'));
+    await live();
+    await tester.tap(find.text('Cancel'));
+    await until('the offer to be gone', () => !shows('Send 0.01 BTC'));
 
     // a payment from the same wallet: worked out, then sent, with its coins held back at once
     await tester.tap(find.descendant(of: find.byType(NavigationBar), matching: find.text('Wallet')));
@@ -207,7 +238,8 @@ void main() {
     await tester.pumpWidget(const SizedBox());
     await tester.pumpWidget(const DexMobileApp());
     await until('the wallet to be found again', () => shows('Unlock'));
-    await until('the balance without unlocking', () => shows('Your balance: ') && !shows('as of'));
+    await until('the balance on Home without unlocking', () => shows(' BTC') && shows('0.09992 BTC') && !shows('as of'), secs: 240);
+    await picture('locked-home');
     await tester.tap(find.descendant(of: find.byType(NavigationBar), matching: find.text('Wallet')));
     await live(1000);
     expect(shows('Unlock wallet'), isTrue);

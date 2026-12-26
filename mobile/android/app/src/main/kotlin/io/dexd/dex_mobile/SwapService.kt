@@ -48,11 +48,15 @@ class SwapService : Service() {
 
     private external fun inProgress(): Int
     private external fun resume()
+    /** Our own offers: how many are up, or as a negative number how many are hidden because the wallet is locked. */
+    private external fun offers(): Int
 
     private lateinit var worker: HandlerThread
     private lateinit var handler: Handler
     private var awake: PowerManager.WakeLock? = null
     private var looking = false
+    private var said = ""
+    private var hadSwap = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -63,9 +67,9 @@ class SwapService : Service() {
         handler = Handler(worker.looper)
         val notes = getSystemService(NotificationManager::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            notes.createNotificationChannel(NotificationChannel(CHANNEL, "Swaps in progress", NotificationManager.IMPORTANCE_LOW))
+            notes.createNotificationChannel(NotificationChannel(CHANNEL, "Swaps and offers", NotificationManager.IMPORTANCE_LOW))
         }
-        val note = note("Swap in progress", "You can turn the screen off. Keep the phone on so that it can finish.", true)
+        val note = note("dexd is running", "Keeping your swap or offer going.", true)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(NOTE, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         } else {
@@ -95,12 +99,20 @@ class SwapService : Service() {
     }
 
     private fun look() {
-        if (inProgress() > 0) {
+        val swaps = inProgress()
+        val offers = offers()
+        if (swaps > 0 || offers > 0) {
             awake?.acquire(AWAKE_MS)
+            say(swaps, offers)
             handler.postDelayed(::look, LOOK_EVERY_MS)
             return
         }
-        getSystemService(NotificationManager::class.java).notify(NOTE_ENDED, note("Your swap needs nothing more now", "Open dexd to see how it went.", false))
+        val notes = getSystemService(NotificationManager::class.java)
+        if (offers < 0) {
+            notes.notify(NOTE_ENDED, note("Your offers are hidden", "Open dexd and unlock your wallet to put them back up.", false))
+        } else if (hadSwap) {
+            notes.notify(NOTE_ENDED, note("Your swap needs nothing more now", "Open dexd to see how it went.", false))
+        }
         awake?.release()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -109,6 +121,20 @@ class SwapService : Service() {
             stopForeground(true)
         }
         stopSelf()
+    }
+
+    /** Says what the phone is being kept awake for, when that changes. */
+    private fun say(swaps: Int, offers: Int) {
+        if (swaps > 0) hadSwap = true
+        val up = if (offers == 1) "Your offer is up" else "Your $offers offers are up"
+        val (title, text) = if (swaps > 0) {
+            "Swap in progress" to "You can turn the screen off. Keep the phone on so that it can finish."
+        } else {
+            up to "Keep the phone on and online so that people can take ${if (offers == 1) "it" else "them"}."
+        }
+        if (title == said) return
+        said = title
+        getSystemService(NotificationManager::class.java).notify(NOTE, note(title, text, true))
     }
 
     private fun note(title: String, text: String, ongoing: Boolean): Notification {

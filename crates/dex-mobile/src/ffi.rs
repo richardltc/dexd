@@ -206,6 +206,15 @@ pub extern "C" fn Java_io_dexd_dex_1mobile_SwapService_inProgress(_env: *mut std
     i32::try_from(crate::peers::swaps_in_progress()).unwrap_or(i32::MAX)
 }
 
+/// Our own offers, for the same service: how many are up, or, as a negative number, how many are hidden because the wallet
+/// is locked.
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_io_dexd_dex_1mobile_SwapService_offers(_env: *mut std::ffi::c_void, _this: *mut std::ffi::c_void) -> i32 {
+    let (up, hidden) = crate::peers::offers_up();
+    let n = |v: usize| i32::try_from(v).unwrap_or(i32::MAX);
+    if up > 0 { n(up) } else { -n(hidden) }
+}
+
 /// Called by the app's Android service when Android has restarted it without the app: takes unfinished swaps up again.
 /// What it needs comes in environment variables of this process, which saves passing text through Java's interface.
 #[unsafe(no_mangle)]

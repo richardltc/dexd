@@ -147,6 +147,11 @@ fn mine(d: &Daemon, n: u32, to: &str) {
 
 /// The owner has RDD and wants 1 LTC for 5 of them; the phone has LTC.
 async fn world(port: u16, name: &str) -> Option<(World, Phone, String)> {
+    begun(port, name, false).await
+}
+
+/// `phones_offer`: it is the phone that makes the offer, and the owner of the other dexd that takes it.
+async fn begun(port: u16, name: &str, phones_offer: bool) -> Option<(World, Phone, String)> {
     let (Ok(lb), Ok(rb)) = (std::env::var("LITECOIND"), std::env::var("REDDCOIND")) else {
         eprintln!("LITECOIND and REDDCOIND are not set: skipping");
         return None;
@@ -197,6 +202,23 @@ async fn world(port: u16, name: &str) -> Option<(World, Phone, String)> {
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     w.before = (phone.balance("LTC"), confirmed(&w.owner, CoinId::Rdd));
+    if phones_offer {
+        let r = phone.ask("offers.make", json!({ "give": "1 LTC", "get": "5 RDD" }));
+        assert_eq!(r["result"]["live"], true, "{r}");
+        let id = r["result"]["order_id"].as_str().unwrap().to_string();
+        assert!(phone.line("offers")["offers"].as_array().unwrap().is_empty(), "one's own offer is not one to take");
+        w.owner.book_watch("LTC-RDD".into()).await.unwrap();
+        // the screens are gone, and the offer keeps the core going (it looks every 15 seconds whether to stop)
+        phone.line("background");
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let t = Instant::now();
+        while !w.owner.live_offers("LTC-RDD").iter().any(|o| o.order_id == id) {
+            assert!(t.elapsed() < Duration::from_secs(60), "the phone's offer was never heard");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let swap = w.owner.swaps_take(id, "1".into()).await.unwrap().swap_id;
+        return Some((w, phone, swap));
+    }
     w.owner.orders_create("LTC-RDD".into(), "buy".into(), "1".into(), "5".into(), None, None).await.unwrap();
     let order = loop {
         let offers = phone.line("offers");
@@ -354,8 +376,18 @@ async fn a_phone_switched_off_for_three_days_gets_its_coins_back_and_so_does_the
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs LITECOIND and REDDCOIND"]
 async fn a_phone_lost_for_good_gets_its_coins_back_on_a_new_phone() {
+    lost_for_good(29160, "PHC", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs LITECOIND and REDDCOIND"]
+async fn so_does_one_whose_own_offer_was_taken_while_its_screens_were_off() {
+    lost_for_good(29260, "PHD", true).await;
+}
+
+async fn lost_for_good(port: u16, name: &str, phones_offer: bool) {
     const JUMP: u32 = 72 * 3600;
-    let Some((w, mut phone, id)) = world(29160, "PHC").await else { return };
+    let Some((w, mut phone, id)) = begun(port, name, phones_offer).await else { return };
     let (phone_ltc, owner_rdd) = w.before;
     let t = Instant::now();
     let mut one = true;

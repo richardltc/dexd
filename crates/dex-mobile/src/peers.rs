@@ -204,7 +204,7 @@ fn start(dir: &Path, network: Network) -> Result<Running, String> {
     // a phone can be lost for good: its coins never leave before two other dexds hold its signed refund
     let first = if network == Network::Mainnet { &WATCHERS[..] } else { &[] };
     let watchers = first.iter().map(|a| dex_net::parse_address(a)).collect::<Result<_, _>>()?;
-    node.configure_watch(dex_node::WatchSettings { require: true, peers: watchers, ..Default::default() });
+    node.configure_watch(dex_node::WatchSettings { require: true, always: true, peers: watchers, ..Default::default() });
     // unfinished swaps go on from what was saved, before the app is told anything
     runtime.block_on(node.start_swaps());
     runtime.spawn(async move {
@@ -243,8 +243,9 @@ pub fn offers(dir: &Path, network: Network) -> Result<PeersResult, String> {
     if info.peers.is_empty() && r.started.elapsed() >= SETTLE {
         result.problem = Some(diagnose(network));
     }
+    let own: std::collections::HashSet<String> = r.node.orders_list().into_iter().map(|o| o.order_id).collect();
     for pair in PAIRS {
-        result.offers.extend(r.node.live_offers(pair).into_iter().map(|o| PeerOffer {
+        result.offers.extend(r.node.live_offers(pair).into_iter().filter(|o| !own.contains(&o.order_id)).map(|o| PeerOffer {
             order_id: o.order_id,
             pair: o.pair,
             give_coin: o.give.ticker(),
@@ -255,6 +256,16 @@ pub fn offers(dir: &Path, network: Network) -> Result<PeersResult, String> {
         }));
     }
     Ok(result)
+}
+
+/// Our own offers: how many other people can take now, and how many are hidden because the wallet is locked.
+pub fn offers_up() -> (usize, usize) {
+    RUNNING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or((0, 0), |r| r.node.offers_up())
+}
+
+/// Is there a reason to go on without the screens: a swap with something to do, or an offer someone may take?
+fn wanted(r: &Running) -> bool {
+    r.node.swaps_in_progress() > 0 || r.node.offers_up().0 > 0
 }
 
 /// How many swaps have something to do now. 0 when nothing is running.
@@ -273,14 +284,14 @@ pub fn resume(dir: &Path, network: Network) -> Result<(), String> {
     Ok(())
 }
 
-/// Drops every connection and thread, for an app that has gone to the background. While a swap has something to do it goes
-/// on instead, for as long as the phone lets it, and stops when that is over. A swap that only waits for its refund time,
+/// Drops every connection and thread, for an app that has gone to the background. While a swap has something to do, or an
+/// offer of ours is up, it goes on instead, for as long as the phone lets it, and stops when that is over. A swap that only waits for its refund time,
 /// for two days or more, does not keep the phone busy: the dexds that watch it send the refund, or the app does when it is
 /// next opened. (Being stopped is safe at any moment: the
 /// phone locks first, and every step is saved before it is taken.)
 pub fn stop() {
     let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
-    if !running.as_ref().is_some_and(|r| r.node.swaps_in_progress() > 0) {
+    if !running.as_ref().is_some_and(wanted) {
         finish(running.take());
         return;
     }
@@ -292,7 +303,7 @@ pub fn stop() {
                 if !BACKGROUND.load(Ordering::SeqCst) {
                     return;
                 }
-                if !running.as_ref().is_some_and(|r| r.node.swaps_in_progress() > 0) {
+                if !running.as_ref().is_some_and(wanted) {
                     BACKGROUND.store(false, Ordering::SeqCst);
                     finish(running.take());
                     return;

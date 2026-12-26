@@ -736,6 +736,12 @@ impl Node {
             forget_stale(&mut props);
             props.get(&id).map(|(p, from, _)| (p.clone(), *from)).ok_or_else(not_found)?
         };
+        if self.watch_settings().always {
+            // our coins go first and this device can be lost: nothing begins that its watchers could not finish
+            self.check_lock_first_size((p.coin_a, p.amount_a), (p.coin_b, p.amount_b))?;
+            let found = self.check_watchers(p.coin_a, p.coin_b, from);
+            tokio::time::timeout(crate::lock_first::ANSWER_WITHIN, found).await.map_err(|_| DexError::new(ErrorCode::SwapNotPossible, "no watchers were found in time"))??;
+        }
         let env = self.swap_env(p.coin_a, p.coin_b)?;
         let (na, nb) = (dex_chain::params(p.coin_a, self.settings.network), dex_chain::params(p.coin_b, self.settings.network));
         let (Some(na), Some(nb)) = (na, nb) else { return Err(DexError::new(ErrorCode::CoinNotSupported, "coin not supported")) };
@@ -758,12 +764,16 @@ impl Node {
         props.values().map(|(p, _, _)| proposal_info(p)).collect()
     }
 
-    pub async fn swaps_reject(&self, swap_id: String) -> Result<(), DexError> {
+    pub async fn swaps_reject(self: &Arc<Self>, swap_id: String) -> Result<(), DexError> {
         let id = parse_id(&swap_id)?;
-        self.swaps.proposals.lock().unwrap_or_else(|e| e.into_inner()).remove(&id).ok_or_else(not_found)?;
-        let m = SwapMessage::Reject { swap_id: id, reason_code: 1, message: "the other side declined".into() };
-        if let Ok(b) = msg::encode(&m) {
-            self.swaps.outbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(OutMessage { swap_id: hex::encode(id), message: hex::encode(b) });
+        let (_, from, _) = self.swaps.proposals.lock().unwrap_or_else(|e| e.into_inner()).remove(&id).ok_or_else(not_found)?;
+        // to whoever proposed it: `send` looks them up at once, and nothing about a declined swap is kept
+        if let Some(peer) = from {
+            self.swaps.peers.lock().unwrap_or_else(|e| e.into_inner()).insert(id, peer);
+        }
+        Outbox(self.clone()).send(&id, SwapMessage::Reject { swap_id: id, reason_code: 1, message: "the other side declined".into() }).await;
+        if from.is_some() {
+            self.swaps.peers.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         }
         Ok(())
     }

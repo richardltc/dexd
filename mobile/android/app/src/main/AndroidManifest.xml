@@ -1,7 +1,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.USE_BIOMETRIC"/>
-    <!-- a swap goes on with the screen off (SwapService) -->
+    <!-- a swap goes on, and an offer stays up, with the screen off (SwapService) -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
@@ -41,7 +41,7 @@
             android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Finishes a coin swap the user has started. It has to follow two blockchains until the swap is confirmed, and stops by itself then."/>
+                android:value="Finishes a coin swap the user has started, and keeps an offer the user has published open to other people. It has to follow two blockchains and stay connected to the other side, and stops by itself when the swap is confirmed and no offer is left."/>
         </service>
         <!-- Don't delete the meta-data below.
              This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->

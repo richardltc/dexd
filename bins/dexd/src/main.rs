@@ -192,7 +192,7 @@ fn run(args: Args) -> Result<bool, String> {
     node.set_fee_overrides(fees).map_err(|e| format!("dexd.toml: [coins.fee_per_kb]: {}", e.message))?;
 
     let watch_peers = cfg.watch.peers.iter().map(|a| dex_net::parse_address(a).map_err(|e| format!("[watch] peers {e}"))).collect::<Result<_, _>>()?;
-    node.configure_watch(WatchSettings { serve: cfg.watch.serve, max_swaps: cfg.watch.max_swaps, peers: watch_peers, require: cfg.watch.require });
+    node.configure_watch(WatchSettings { serve: cfg.watch.serve, max_swaps: cfg.watch.max_swaps, peers: watch_peers, require: cfg.watch.require, ..Default::default() });
     node.allow_lock_first(cfg.swaps.taker_locks_first);
     let cfg_remote = cfg.remote;
     let cfg_prices = cfg.prices;

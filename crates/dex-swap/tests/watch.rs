@@ -74,6 +74,7 @@ impl SwapTransport for Wire {
 struct Guard {
     job: Mutex<Option<Vec<u8>>>,
     ready: AtomicBool,
+    always: AtomicBool,
 }
 
 #[async_trait]
@@ -81,6 +82,9 @@ impl SwapGuard for Guard {
     async fn cover(&self, _: &[u8; 32], job: Option<&[u8]>) -> bool {
         *self.job.lock().unwrap() = job.map(<[u8]>::to_vec);
         self.ready.load(Ordering::SeqCst)
+    }
+    fn always(&self) -> bool {
+        self.always.load(Ordering::SeqCst)
     }
 }
 
@@ -103,12 +107,22 @@ impl World {
 
     /// `first`: it is the one who locks first that wants watchers, as a phone does.
     async fn with(name: &str, first: bool) -> World {
+        World::begun(name, first, first).await
+    }
+
+    /// The phone's own offer was taken: it locks first as any offer's owner does, and wants watchers all the same.
+    async fn phones_offer(name: &str) -> World {
+        World::begun(name, true, false).await
+    }
+
+    async fn begun(name: &str, first: bool, taker_first: bool) -> World {
         let dir = std::env::temp_dir().join(format!("dex-swap-watch-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let (a, b) = (MockBackend::new(CoinId::Ltc, T0), MockBackend::new(CoinId::Rdd, T0));
         let clock = Arc::new(AtomicU32::new(T0));
         let (to_maker, to_taker, guard) = (Wire::default(), Wire::default(), Arc::new(Guard::default()));
+        guard.always.store(first && !taker_first, Ordering::SeqCst);
         let env = |who: u8, wire: &Wire, guard: Option<Arc<dyn SwapGuard>>| {
             let c = clock.clone();
             Arc::new(Env {
@@ -125,7 +139,7 @@ impl World {
         };
         let taker = Swap::propose(env(2, &to_maker, if first { None } else { Some(guard.clone()) }), new_swap_id().unwrap(), [5; 32], CoinId::Ltc, CoinId::Rdd, A, B).await.unwrap();
         let Some(SwapMessage::Propose(p)) = to_maker.0.lock().unwrap().pop() else { panic!("no proposal") };
-        let maker = Swap::accept_as(env(1, &to_taker, if first { Some(guard.clone()) } else { None }), p, a.params().min_confirmations, b.params().min_confirmations, first).await.unwrap();
+        let maker = Swap::accept_as(env(1, &to_taker, if first { Some(guard.clone()) } else { None }), p, a.params().min_confirmations, b.params().min_confirmations, taker_first).await.unwrap();
         World { a, b, clock, guard, maker, taker, to_maker, to_taker, _dir: dir }
     }
 
@@ -456,7 +470,15 @@ impl World {
 
 #[tokio::test]
 async fn the_phones_coins_do_not_leave_before_two_dexds_hold_its_refund() {
-    let mut w = World::with("p-hold", true).await;
+    held_until_watched(World::with("p-hold", true).await).await;
+}
+
+#[tokio::test]
+async fn nor_do_they_when_it_was_the_phones_own_offer() {
+    held_until_watched(World::phones_offer("p-hold-offer").await).await;
+}
+
+async fn held_until_watched(mut w: World) {
     let job = w.until_phone_held().await;
     job.check(Network::Regtest, w.now()).unwrap();
     assert!(job.first && job.claims.is_empty() && job.refunds.len() == 4);
@@ -494,9 +516,18 @@ async fn an_ordinary_first_locker_waits_for_nobody() {
 /// and the offer's owner between them bring it to an end in which nobody has lost.
 #[tokio::test]
 async fn a_destroyed_phone_loses_nothing_whenever_it_happens() {
+    destroyed(false).await;
+}
+
+#[tokio::test]
+async fn nor_does_one_whose_own_offer_was_taken() {
+    destroyed(true).await;
+}
+
+async fn destroyed(own_offer: bool) {
     let (mut refunded, mut claimed) = (0, 0);
     for alive in 0..60 {
-        let mut w = World::with(&format!("p-dead-{alive}"), true).await;
+        let mut w = if own_offer { World::phones_offer(&format!("p-dead-offer-{alive}")).await } else { World::with(&format!("p-dead-{alive}"), true).await };
         let mut seen = Watched::new(w.until_phone_held().await, w.now());
         w.guard.ready.store(true, Ordering::SeqCst);
         w.step(true, false).await;

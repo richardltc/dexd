@@ -280,3 +280,73 @@ async fn watchers_refund_a_taker_who_is_gone_when_nobody_claims() {
     }
     assert!(!unspent_contract(&rdd, &funding), "the taker's contract is spent, by the refund: nobody had the secret");
 }
+
+/// An offer made on a phone and taken by an ordinary dexd. The phone locks first, so without watchers nothing may begin;
+/// with them its coins leave only once both hold its refund, and the swap ends as any other.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs LITECOIND and REDDCOIND"]
+async fn a_phones_own_offer_waits_for_its_watchers() {
+    let Some((ltc, rdd)) = daemons(29340) else { return };
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let phone = start_node(dirs[0].path(), &ltc, &rdd, WatchSettings { require: true, always: true, ..Default::default() }).await;
+    let taker = start_node(dirs[1].path(), &ltc, &rdd, WatchSettings::default()).await;
+    let (to_ltc, to_rdd) = fund(&phone, &taker, &ltc, &rdd).await;
+    phone.start_orders().await;
+    taker.start_orders().await;
+    taker.net_connect(address(&phone).await).await.unwrap();
+    let _ = taker.book_watch("LTC-RDD".into()).await;
+    let offer = phone.offer_make("1 LTC", "5 RDD", false).await.unwrap();
+    assert_eq!(phone.offers_up(), (1, 0));
+    let t = Instant::now();
+    while !taker.live_offers("LTC-RDD").iter().any(|o| o.order_id == offer.order_id) {
+        assert!(t.elapsed() < Duration::from_secs(60), "the offer never arrived");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+
+    // nobody watches: the taker is told no, the phone has no swap, and the offer is whole again
+    let id = taker.swaps_take(offer.order_id.clone(), "1".into()).await.unwrap().swap_id;
+    let t = Instant::now();
+    while state(&taker, &id) != "aborted" {
+        assert!(t.elapsed() < Duration::from_secs(60), "the taker was left waiting: {}", state(&taker, &id));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    assert!(phone.swaps_list().unwrap().is_empty() && phone.swaps_proposals().is_empty());
+    assert_eq!(phone.orders_list()[0].base_amount_units, 100_000_000);
+
+    let w1 = start_node(dirs[2].path(), &ltc, &rdd, serve()).await;
+    let w2 = start_node(dirs[3].path(), &ltc, &rdd, serve()).await;
+    for w in [&w1, &w2] {
+        w.net_connect(address(&phone).await).await.unwrap();
+    }
+    let t = Instant::now();
+    let id = loop {
+        let id = taker.swaps_take(phone.orders_list()[0].order_id.clone(), "1".into()).await.unwrap().swap_id;
+        while state(&taker, &id) == "proposed" {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        if state(&taker, &id) != "aborted" {
+            break id;
+        }
+        assert!(t.elapsed() < Duration::from_secs(90), "the watchers were never found");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    };
+    let t = Instant::now();
+    let (mut round, mut locked) = (0u32, false);
+    while !(state(&phone, &id) == "completed" && state(&taker, &id) == "completed") {
+        let info = phone.swaps_get(id.clone()).unwrap();
+        if !locked && info.state == "waiting_for_b" {
+            locked = true;
+            assert_eq!(info.watchers, Some(2), "the coins left only once two dexds held the refund");
+            assert_eq!((w1.watch_status().swaps, w2.watch_status().swaps), (1, 1));
+        }
+        ltc.rpc("generatetoaddress", json!([1, to_ltc]));
+        round += 1;
+        if round.is_multiple_of(3) {
+            let _ = rdd.try_rpc("generatetoaddress", json!([1, to_rdd]));
+        }
+        assert!(t.elapsed() < Duration::from_secs(240), "never finished: {} / {}", state(&phone, &id), state(&taker, &id));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert!(locked);
+    assert!(phone.orders_list().is_empty(), "all of it was taken");
+}

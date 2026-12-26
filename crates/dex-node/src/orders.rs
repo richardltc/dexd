@@ -62,7 +62,9 @@ struct Own {
     renew: bool,
 }
 
+mod plan;
 mod quote;
+pub use plan::OfferPlan;
 pub use quote::{FeeEstimate, Quote, QuoteFill, StartResult};
 
 #[derive(Default)]
@@ -955,6 +957,13 @@ impl Node {
             Side::Sell => (base, amount),
             Side::Buy => (quote, price.quote_for_base(amount, Rounding::Up).ok_or_else(|| bad("the amount at this price is too large"))?),
         };
+        if self.watch_settings().always {
+            let get = match side {
+                Side::Sell => (quote, price.quote_for_base(amount, Rounding::Up).ok_or_else(|| bad("the amount at this price is too large"))?.0),
+                Side::Buy => (base, amount.0),
+            };
+            crate::lock_first::check_size(self.settings.network, 0, (give_coin, give.0), get)?;
+        }
         let have = self.wallet_balance(Some(give_coin))?.first().map_or(0, |b| b.confirmed_units);
         // and the network fee of locking it, or a taker would start a swap that this side then cannot fund
         let lock_fee = self.fee_per_kb(give_coin).0.saturating_mul(quote::FUND_SIZE) / 1000;
@@ -1090,6 +1099,9 @@ impl Node {
                 }
                 if e.code == ErrorCode::WalletLocked {
                     self.missed_take();
+                } else if self.watch_settings().always {
+                    // nobody is there to accept it by hand: let the other side go on at once
+                    let _ = self.swaps_reject(hex::encode(p.swap_id)).await;
                 }
             }
         }
