@@ -2146,6 +2146,33 @@ function swapGist(s) {
   return a.locked_by === "them" ? { got: [s.coin_a, s.amount_a_units], gave: [s.coin_b, s.amount_b_units] } : { got: [s.coin_b, s.amount_b_units], gave: [s.coin_a, s.amount_a_units] };
 }
 
+/** Why paused offers are not back yet, in the order dexd checks (orders.rs, renew_due): the wallet must be unlocked, each coin
+ * the offers give must have been read, and the wallet must hold what they promise. dexd keeps up as many offers as the coins cover, the smallest first. */
+function pausedWhy(paused, all, balances) {
+  if (!S.wallet?.unlocked) return "Unlock your wallet and they come back by themselves.";
+  const gives = [...new Set(paused.map((o) => { const [a, b] = o.pair.split("-"); return o.side === "sell" ? a : b; }))];
+  const bal = (c) => (balances || []).find((x) => x.coin === c);
+  const reading = gives.filter((c) => bal(c)?.scanning);
+  if (reading.length) {
+    const parts = reading.map((c) => `${c} (${scanProgress(bal(c)).percent}%)`);
+    return `dexd is still reading ${parts.join(" and ")} blocks for your wallet, so it cannot yet check that you hold what they promise. They come back by themselves when that is done.`;
+  }
+  for (const c of gives) {
+    const have = toScaled(bal(c)?.confirmed ?? "");
+    if (have === null) continue;
+    let promised = 0n;
+    for (const o of all) {
+      const [a, b] = o.pair.split("-");
+      const amt = toScaled(fmtUnits(o.base_amount_units, a));
+      if (amt === null) continue;
+      if (o.side === "sell" && a === c) promised += amt;
+      else if (o.side === "buy" && b === c) { const y = toScaled(String(o.price)); if (y !== null) promised += (amt * y + 99999999n) / 100000000n; }
+    }
+    if (have < promised) return `Your offers on ${c} promise ${groupText(fmtScaled(promised))} ${c}, but the wallet holds ${groupText(fmtScaled(have))} ${c} that can be spent. dexd shows as many of them as your coins cover. To get the rest back, cancel an offer or add ${c}.`;
+  }
+  return "dexd is signing them again. They should be back within a minute.";
+}
+
 async function viewHome() {
   const names = coinNames();
   const pairs = pairsOf(names);
@@ -2246,9 +2273,10 @@ async function viewHome() {
     const hour = new Date().getHours();
     const hello = hour < 5 ? "Hello" : hour < 12 ? "Good morning" : hour < 18 ? "Good afternoon" : "Good evening";
     const state = running.length === 1 ? "One swap is running." : running.length ? `${running.length} swaps are running.` : "All quiet.";
-    const paused = mineList.filter((o) => o.until_cancelled && !o.live).length;
+    const pausedList = mineList.filter((o) => o.until_cancelled && !o.live);
+    const paused = pausedList.length;
     const sub = running.length ? "Keep dexd running until it finishes. If anything stops, your coins come back to you."
-      : paused ? `${paused === 1 ? "One of your offers is paused" : `${paused} of your offers are paused`}: other people cannot see ${paused === 1 ? "it" : "them"} right now.`
+      : paused ? `${paused === 1 ? "One of your offers is paused" : `${paused} of your offers are paused`}: other people cannot see ${paused === 1 ? "it" : "them"} right now. ${pausedWhy(pausedList, mineList, balances)}`
       : peerCount === 0 ? "dexd is not connected to any other dexd yet. Offers appear once it finds peers."
       : "Swap coins directly with other people. Your coins stay in your wallet until you do.";
     // a rough total, only when outside prices are switched on in Settings
@@ -2453,32 +2481,6 @@ async function viewMyOffers() {
       h("h2", {}, running.length === 1 ? "Swap in progress" : "Swaps in progress"),
       h("p", { class: "muted" }, "Open one to follow it step by step. dexd keeps going if you close this page."),
       h("ul", { class: "swaplist" }, running.map((x) => swapItem(x)))));
-  }
-  /** Why paused offers are not back yet, in the order dexd checks (orders.rs, renew_due): the wallet must be unlocked, each coin
-   * the offers give must have been read, and the wallet must hold what all the offers on that coin promise. */
-  function pausedWhy(paused, all, balances) {
-    if (!S.wallet?.unlocked) return "Unlock your wallet and they come back by themselves.";
-    const gives = [...new Set(paused.map((o) => { const [a, b] = o.pair.split("-"); return o.side === "sell" ? a : b; }))];
-    const bal = (c) => (balances || []).find((x) => x.coin === c);
-    const reading = gives.filter((c) => bal(c)?.scanning);
-    if (reading.length) {
-      const parts = reading.map((c) => `${c} (${scanProgress(bal(c)).percent}%)`);
-      return `dexd is still reading ${parts.join(" and ")} blocks for your wallet, so it cannot yet check that you hold what they promise. They come back by themselves when that is done.`;
-    }
-    for (const c of gives) {
-      const have = toScaled(bal(c)?.confirmed ?? "");
-      if (have === null) continue;
-      let promised = 0n;
-      for (const o of all) {
-        const [a, b] = o.pair.split("-");
-        const amt = toScaled(fmtUnits(o.base_amount_units, a));
-        if (amt === null) continue;
-        if (o.side === "sell" && a === c) promised += amt;
-        else if (o.side === "buy" && b === c) { const y = toScaled(String(o.price)); if (y !== null) promised += (amt * y + 99999999n) / 100000000n; }
-      }
-      if (have < promised) return `Your offers on ${c} promise ${groupText(fmtScaled(promised))} ${c}, but the wallet holds ${groupText(fmtScaled(have))} ${c} that can be spent. Cancel some of them, or wait for coins on their way to confirm.`;
-    }
-    return "dexd is signing them again. They should be back within a minute.";
   }
   function showMine(list, balances) {
     const pausedList = list.filter((o) => o.until_cancelled && !o.live);

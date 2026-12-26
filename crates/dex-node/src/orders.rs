@@ -62,6 +62,19 @@ struct Own {
     renew: bool,
 }
 
+impl Own {
+    /// What it still promises of `coin`: a sell order gives the base coin, a buy order the quote coin.
+    fn promises(&self, coin: CoinId) -> Option<u64> {
+        let (base, quote) = coins_of(&self.order)?;
+        let price = price_of(&self.order)?;
+        match self.order.body.side {
+            Side::Sell if base == coin => Some(self.remaining),
+            Side::Buy if quote == coin => price.quote_for_base(Amount(self.remaining), Rounding::Up).map(|a| a.0),
+            _ => None,
+        }
+    }
+}
+
 mod plan;
 mod quote;
 pub use plan::OfferPlan;
@@ -699,7 +712,7 @@ impl Node {
     }
 
     /// Signs "until cancelled" orders again when they are close to running out (or already have). Only when the wallet is
-    /// unlocked and still holds what all the orders promise: an offer nobody can be paid from is not put back.
+    /// unlocked and holds what the order promises (see `covered`): an offer nobody can be paid from is not put back.
     async fn renew_due(self: &Arc<Self>, now: u64) {
         let due: Vec<OrderId> = lock(&self.orders.own).iter().filter(|(_, o)| o.renew && o.order.body.expires_at <= now + RENEW_WITHIN).map(|(id, _)| *id).collect();
         if due.is_empty() || self.wallet.lock().await.wallet.is_none() {
@@ -715,8 +728,8 @@ impl Node {
             let Some((base, quote)) = coins_of(&own.order) else { continue };
             let give_coin = if own.order.body.side == Side::Sell { base } else { quote };
             let have = self.wallet_balance(Some(give_coin)).ok().and_then(|b| b.first().map(|x| x.confirmed_units)).unwrap_or(0);
-            if self.require_wallet_read(give_coin).is_err() || have < self.committed(give_coin) {
-                tracing::warn!("orders: not renewing order {}: the wallet does not (yet) hold what the offers on {give_coin} promise", hex::encode(&id[..4]));
+            if self.require_wallet_read(give_coin).is_err() || !self.covered(give_coin, have).contains(&id) {
+                tracing::warn!("orders: not renewing order {}: the wallet does not (yet) hold enough {give_coin} for it and the offers before it", hex::encode(&id[..4]));
                 continue;
             }
             // the loop and the unlock may both get here: whoever takes the order out first renews it
@@ -888,18 +901,16 @@ impl Node {
 
     /// What one order commits of each coin (the coin the maker gives), for the balance check.
     fn committed(&self, coin: CoinId) -> u64 {
-        lock(&self.orders.own)
-            .values()
-            .filter_map(|o| {
-                let (base, quote) = coins_of(&o.order)?;
-                let price = price_of(&o.order)?;
-                match o.order.body.side {
-                    Side::Sell if base == coin => Some(o.remaining),
-                    Side::Buy if quote == coin => price.quote_for_base(Amount(o.remaining), Rounding::Up).map(|a| a.0),
-                    _ => None,
-                }
-            })
-            .fold(0u64, |a, b| a.saturating_add(b))
+        lock(&self.orders.own).values().filter_map(|o| o.promises(coin)).fold(0u64, |a, b| a.saturating_add(b))
+    }
+
+    /// Which of our offers on `coin` can all be paid from `have` together: as many as possible. Offers with an end time come
+    /// first (they are out until then), then the smallest. Of two equal ones the newest stays, so they do not take turns.
+    fn covered(&self, coin: CoinId, have: u64) -> HashSet<OrderId> {
+        let mut offers: Vec<_> = lock(&self.orders.own).iter().filter_map(|(id, o)| Some((o.renew, o.promises(coin)?, std::cmp::Reverse(o.order.body.created_at), *id))).collect();
+        offers.sort_unstable();
+        let mut left = have;
+        offers.into_iter().map_while(|(_, units, _, id)| { left = left.checked_sub(units)?; Some(id) }).collect()
     }
 
     /// Creates, signs and announces an order. The wallet must be unlocked and hold the coins the order gives.
@@ -1599,6 +1610,30 @@ mod tests {
         assert_eq!(remaining(&node), vec![10], "the whole amount is still on offer");
         let st = node.wallet_status().await.unwrap();
         assert_eq!((st.offers_hidden, st.missed_takes), (1, 3));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn when_coins_run_short_only_the_offers_they_cannot_cover_wait() {
+        let (node, _dir) = node();
+        // sell orders on LTC, as (amount, until cancelled, signed at)
+        let put = |n: u64, amount: u64, renew: bool, at: u64| {
+            let mut o = order(&node, amount, n, 600);
+            o.body.created_at = at;
+            let id = o.id();
+            lock(&node.orders.own).insert(id, Own { order: o, remaining: amount, original: amount, renew });
+            id
+        };
+        let (big, old, new) = (put(1, 50_000, true, 9), put(2, 7_000, true, 5), put(3, 7_000, true, 6));
+        let up = |have| node.covered(CoinId::Ltc, have);
+        assert_eq!(up(64_000), HashSet::from([big, old, new]));
+        assert_eq!(up(63_999), HashSet::from([old, new]), "one coin short: only the big one waits");
+        assert_eq!(up(13_999), HashSet::from([new]), "of two equal ones the newest stays");
+        assert!(up(6_999).is_empty());
+        assert!(node.covered(CoinId::Rdd, u64::MAX).is_empty(), "they give no RDD");
+        // one with an end time is out there until then, so its coins are set aside first
+        let timed = put(4, 60_000, false, 1);
+        assert_eq!(up(67_000), HashSet::from([timed, new]));
+        assert!(up(59_999).is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]
