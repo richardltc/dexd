@@ -117,11 +117,24 @@ void main() {
     await tester.tap(find.text('Set my rate'));
     await live();
     expect(shows('Usual rate: 1 '), isTrue);
+    // filled in as a starting point, and again for another amount, until a person types their own
+    expect(shows('Filled in at the usual rate'), isTrue);
+    final filled = getting();
+    expect(filled, isNotEmpty);
+    await picture('filled');
+    await tester.enterText(find.byType(TextField).first, '10');
+    await live();
+    expect(getting(), isNot(anyOf(isEmpty, filled)));
+    await tester.enterText(find.byType(TextField).at(1), '3');
+    await tester.enterText(find.byType(TextField).first, '5');
+    await live();
+    expect((getting(), shows('Filled in at the usual rate')), ('3', false));
     final use = find.text('Use this');
     await tester.scrollUntilVisible(use, 150, scrollable: list);
     await live();
     await tester.tap(use);
     await live();
+    expect(getting(), filled);
     expect(shows('Your rate: 1 '), isTrue);
     await tester.drag(list, const Offset(0, -1500));
     await live();

@@ -1280,6 +1280,9 @@ class _SwapTabState extends State<_SwapTab> {
   String _toCoin = 'RDD';
   final _fromAmount = TextEditingController();
   final _toAmount = TextEditingController();
+
+  /// "You get" was typed by hand in "Set my rate", so it is theirs: nothing here changes it.
+  bool _getTyped = false;
   bool _parts = true;
 
   @override
@@ -1290,10 +1293,33 @@ class _SwapTabState extends State<_SwapTab> {
       _toCoin = get;
     }
     // the suggestion follows what is typed
+    _sentText = _fromAmount.text;
     _fromAmount.addListener(_limitSend);
+    _fromAmount.addListener(_sendChanged);
     _fromAmount.addListener(_retype);
     _toAmount.addListener(_retype);
     _fromAmount.addListener(_keepQuote);
+  }
+
+  String _sentText = '';
+
+  /// Told of the cursor moving too, which changes nothing.
+  void _sendChanged() {
+    if (_fromAmount.text == _sentText) return;
+    _sentText = _fromAmount.text;
+    _fillGet(sendChanged: true);
+  }
+
+  /// "Set my rate": fills in "You get" at the usual rate as a starting point, until they type their own. It is worked out
+  /// again only for another amount to send, never because the offers changed: a figure must not move as it is agreed to.
+  void _fillGet({bool sendChanged = false}) {
+    if (_mode != _SwapMode.offer) return;
+    if (sendChanged && _toAmount.text.isEmpty) _getTyped = false;
+    if (_getTyped || (!sendChanged && _toAmount.text.isNotEmpty)) return;
+    final send = parseAmount(_fromAmount.text);
+    final get = send == null ? null : suggestedRate(widget.offers, _fromCoin, _toCoin)?.amountFor(send);
+    final text = get == null || get <= BigInt.zero ? '' : formatUnits(tidyAmount(get));
+    if (text != _toAmount.text) _toAmount.text = text;
   }
 
   Timer? _quoteTimer;
@@ -1352,10 +1378,12 @@ class _SwapTabState extends State<_SwapTab> {
     _quoteFor = '';
     _quoteFailed = false;
     _toAmount.clear();
+    _getTyped = false;
     setState(() {
       _mode = mode;
       _quoteNote = null;
     });
+    _fillGet();
     _keepQuote();
   }
 
@@ -1385,6 +1413,7 @@ class _SwapTabState extends State<_SwapTab> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       _limitSend();
+      _fillGet();
       _keepQuote();
     });
   }
@@ -1422,7 +1451,10 @@ class _SwapTabState extends State<_SwapTab> {
             Text('${formatUnits(send)} $_fromCoin is about ${formatUnits(suggested)} $_toCoin', style: style),
             if (typed != suggested)
               InkWell(
-                onTap: () => _toAmount.text = formatUnits(suggested),
+                onTap: () {
+                  _getTyped = false;
+                  _toAmount.text = formatUnits(suggested);
+                },
                 child: Padding(padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 2), child: Text('Use this', style: link)),
               ),
           ],
@@ -1574,9 +1606,11 @@ class _SwapTabState extends State<_SwapTab> {
       _toCoin = oldFrom;
       final oldFromText = _fromAmount.text;
       _fromAmount.text = _toAmount.text;
-      _toAmount.text = oldFromText;
+      // one filled in is worked out again for the other way round
+      _toAmount.text = _mode == _SwapMode.offer && !_getTyped ? '' : oldFromText;
     });
     _limitSend();
+    _fillGet();
     _keepQuote();
   }
 
@@ -1589,10 +1623,12 @@ class _SwapTabState extends State<_SwapTab> {
         // an amount of one coin means nothing in another
         _fromAmount.clear();
         _toAmount.clear();
+        _getTyped = false;
       }
       _fromCoin = coin;
     });
     _limitSend();
+    _fillGet();
     _keepQuote();
   }
 
@@ -1602,10 +1638,14 @@ class _SwapTabState extends State<_SwapTab> {
         _fromCoin = _toCoin;
         _fromAmount.clear();
       }
-      if (coin != _toCoin) _toAmount.clear();
+      if (coin != _toCoin) {
+        _toAmount.clear();
+        _getTyped = false;
+      }
       _toCoin = coin;
     });
     _limitSend();
+    _fillGet();
     _keepQuote();
   }
 
@@ -1641,6 +1681,7 @@ class _SwapTabState extends State<_SwapTab> {
     FocusScope.of(context).unfocus();
     unawaited(widget.onOffer('$sendText $_fromCoin', '$getText $_toCoin', _parts).then((up) {
       if (!up || !mounted) return;
+      _getTyped = false;
       _fromAmount.clear();
       _toAmount.clear();
     }));
@@ -1756,8 +1797,14 @@ class _SwapTabState extends State<_SwapTab> {
                             toMetaWidget,
                           ],
                         )
-                      : toMetaWidget,
+                      : _mode == _SwapMode.offer && !_getTyped && _toAmount.text.isNotEmpty
+                          ? Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [Text('Filled in at the usual rate. Change it if you like.', style: smallStyle), toMetaWidget],
+                            )
+                          : toMetaWidget,
                   readOnly: _mode == _SwapMode.now,
+                  onTyped: () => setState(() => _getTyped = true),
                   coin: _toCoin,
                   controller: _toAmount,
                   hint: '0.0',
@@ -1900,7 +1947,11 @@ class _CoinAmountCard extends StatelessWidget {
     required this.hint,
     required this.onCoinChanged,
     this.readOnly = false,
+    this.onTyped,
   });
+
+  /// Called when the amount is changed by hand, not by the app.
+  final VoidCallback? onTyped;
 
   /// Shown, not typed: what a quote gives.
   final bool readOnly;
@@ -1953,6 +2004,7 @@ class _CoinAmountCard extends StatelessWidget {
                   child: TextField(
                     controller: controller,
                     readOnly: readOnly,
+                    onChanged: (_) => onTyped?.call(),
                     inputFormatters: [_amountOnly],
                     keyboardType: const TextInputType.numberWithOptions(decimal: true),
                     textAlign: TextAlign.end,

@@ -17,7 +17,8 @@ class Rate {
   BigInt amountFor(BigInt sendUnits) => sendUnits * num ~/ den;
 }
 
-/// Halfway between the best offer on each side, or the one side that has offers. `null` when nobody has offered.
+/// Halfway between the best offer on each side, or the one side that has offers. Never less than someone already gives, so one
+/// odd offer cannot drag it down. `null` when nobody has offered.
 Rate? suggestedRate(Iterable<MarketOrder> offers, String send, String get) {
   // as (num, den): what others ask when sending the same coin (the lowest), and what they give for it (the highest)
   (BigInt, BigInt)? asking;
@@ -30,12 +31,12 @@ Rate? suggestedRate(Iterable<MarketOrder> offers, String send, String get) {
       if (giving == null || o.giveUnits * giving.$2 > giving.$1 * o.getUnits) giving = (o.giveUnits, o.getUnits);
     }
   }
-  if (asking != null && giving != null) {
+  if (asking != null && giving != null && asking.$1 * giving.$2 >= giving.$1 * asking.$2) {
     return Rate(asking.$1 * giving.$2 + giving.$1 * asking.$2, BigInt.two * asking.$2 * giving.$2,
         'halfway between the best offers on each side');
   }
-  if (asking != null) return Rate(asking.$1, asking.$2, 'the best offer from others swapping $send for $get');
   if (giving != null) return Rate(giving.$1, giving.$2, 'the best offer you could take now');
+  if (asking != null) return Rate(asking.$1, asking.$2, 'the best offer from others swapping $send for $get');
   return null;
 }
 

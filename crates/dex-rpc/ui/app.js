@@ -2645,6 +2645,8 @@ async function viewQuickSwap() {
   const toAmt = h("input", { class: "qs-input num", type: "text", inputmode: "decimal", placeholder: "Quoted automatically", "aria-label": "Amount to receive" });
   const fromMeta = h("p", { class: "qs-meta num" }, "Loading balance…");
   const toMeta = h("p", { class: "qs-meta num" }, "Loading available offers…");
+  const fillNote = h("p", { class: "qs-meta", hidden: true }, "Filled in at the usual rate. Change it if you like.");
+  let getTyped = false; // "You get" was typed by the person, so it is theirs: nothing here changes it
   const dirText = h("strong", {}, `${fromCoin} → ${toCoin}`);
   const modeHint = h("span", { class: "muted" }, "Takes best available offers");
   const cta = h("button", { type: "button", class: "qs-cta" }, "Review swap");
@@ -2680,6 +2682,7 @@ async function viewQuickSwap() {
     fromAmt.value = x > 0n ? fmtUnits(x, fromCoin) : "";
     if (mode === "now") toAmt.value = ""; // the quote works it out
     fromSlider = viaSlider; // while the slider is being dragged it is left where the hand put it
+    fillGet(true);
     amountChanged();
     fromSlider = false;
   }
@@ -2688,13 +2691,14 @@ async function viewQuickSwap() {
     errorBoxSlot.replaceChildren();
     quote = null;
     drawQuote();
+    fillGet(false);
     showShares();
     drawRate();
     drawParts();
   }
   slider.addEventListener("input", () => setShare(Number(slider.value), true));
-  fromAmt.addEventListener("input", amountChanged);
-  toAmt.addEventListener("input", amountChanged);
+  fromAmt.addEventListener("input", () => { fillGet(true); amountChanged(); });
+  toAmt.addEventListener("input", () => { getTyped = true; amountChanged(); });
   partsOn.addEventListener("change", () => drawParts());
   /** The offer as typed, in the pair's first coin, with its price and the smallest part (null: not two amounts yet). */
   function typedOffer() {
@@ -2812,6 +2816,7 @@ async function viewQuickSwap() {
     return !asked && ![...books.values()].some((v) => countOf(v) > 0);
   }
   function setMode(m) {
+    if (m !== mode && (!getTyped || fromAmt.value.trim())) { toAmt.value = ""; getTyped = false; }
     mode = m;
     quote = null;
     errorBoxSlot.replaceChildren();
@@ -2821,6 +2826,7 @@ async function viewQuickSwap() {
   function choose(from, to) {
     if (from !== fromCoin) fromAmt.value = "";
     toAmt.value = "";
+    getTyped = false;
     fromCoin = from;
     toCoin = to;
     quote = null;
@@ -2868,6 +2874,36 @@ async function viewQuickSwap() {
 
   // ---- setting your own rate
 
+  /** The usual rate for the chosen swap, as the pair's price, and where it comes from. Never one that gives less than
+   * someone already offers: a single odd offer could otherwise drag it down. null when none is known. */
+  function usualRate() {
+    const pair = pairOf(fromCoin, toCoin);
+    const v = books.get(pair);
+    const usual = v?.suggested_price ? toScaled(v.suggested_price) : null;
+    if (!usual) return null;
+    const isBase = fromCoin === pair.split("-")[0];
+    const best = toScaled(offersFor(fromCoin, toCoin)?.rows[0]?.price ?? "");
+    if (best && (isBase ? best > usual : best < usual)) return { price: best, basis: "the best offer you could take now", isBase };
+    return { price: usual, basis: v.suggested_basis, isBase };
+  }
+  /** What `send` comes to at the usual rate, tidied for reading (null: no rate, or no amount yet). */
+  function usualGet() {
+    const send = toScaled(fromAmt.value), rate = usualRate();
+    return send && rate ? toScaled(tidyPrice(fmtScaled(atPrice(send, rate.price, rate.isBase)))) : null;
+  }
+  /** "Set my rate": fills in "You get" as a starting point, until the person types their own. It is worked out again only
+   * for another amount to send, never because the offers changed: a figure must not move just as it is agreed to. */
+  function fillGet(sendChanged) {
+    if (mode === "offer") {
+      if (sendChanged && !toAmt.value.trim()) getTyped = false;
+      if (!getTyped && (sendChanged || !toAmt.value.trim())) {
+        const get = usualGet();
+        toAmt.value = get ? fmtScaled(get) : "";
+      }
+    }
+    fillNote.hidden = mode !== "offer" || getTyped || !toAmt.value;
+  }
+
   function drawRate() {
     rateBox.hidden = mode !== "offer";
     if (rateBox.hidden) return;
@@ -2875,7 +2911,8 @@ async function viewQuickSwap() {
     const [base, quoteCoin] = pair.split("-");
     const isBase = fromCoin === base;
     const v = books.get(pair);
-    const usual = v?.suggested_price ? toScaled(v.suggested_price) : null;
+    const rate = usualRate();
+    const usual = rate?.price;
     const send = toScaled(fromAmt.value), get = toScaled(toAmt.value);
     const kids = [h("h2", {}, "The rate")];
     if (!v) kids.push(h("p", { class: "muted" }, "Looking for the usual rate…"));
@@ -2885,10 +2922,10 @@ async function viewQuickSwap() {
           : [isDevice ? "Check an exchange first." : ["You can ", h("a", { href: "#/settings" }, "switch on outside prices"), " to see one, or check an exchange first."]]));
     } else {
       kids.push(h("p", { class: "qs-rate num" }, "Usual rate: ", h("strong", {}, rateWords(usual, base, quoteCoin, true))));
-      const suggested = send ? toScaled(tidyPrice(fmtScaled(atPrice(send, usual, isBase)))) : null;
+      const suggested = usualGet();
       if (suggested) {
         const use = h("button", { type: "button", class: "secondary small" }, "Use this rate");
-        use.addEventListener("click", () => { toAmt.value = fmtScaled(suggested); amountChanged(); toAmt.focus(); });
+        use.addEventListener("click", () => { toAmt.value = fmtScaled(suggested); getTyped = false; amountChanged(); toAmt.focus(); });
         kids.push(h("p", { class: "qs-rate num" }, `${groupText(fmtScaled(send))} ${fromCoin} is about ${groupText(fmtScaled(suggested))} ${toCoin} `, get === suggested ? null : use));
       } else kids.push(h("p", { class: "muted" }, `Enter how much ${fromCoin} you send to see what it comes to.`));
       if (send && get && suggested) {
@@ -2897,7 +2934,7 @@ async function viewQuickSwap() {
           ? `You ask ${off >= 1000n ? "more than 10 times" : `about ${off}% more than`} the usual rate, so nobody may take it.`
           : `You would get about ${off}% less than the usual rate. Check it before you create the offer.`));
       }
-      kids.push(h("p", { class: "muted qs-basis" }, "This is ", v.suggested_basis, ". A starting point, not advice."));
+      kids.push(h("p", { class: "muted qs-basis" }, "This is ", rate.basis, ". A starting point, not advice."));
     }
     if (send && get) {
       const mine = offerPrice(send, get, isBase);
@@ -2934,6 +2971,7 @@ async function viewQuickSwap() {
   function drawAll() {
     syncIcons();
     drawMeta();
+    fillGet(false);
     showShares();
     drawOptions();
     drawRate();
@@ -2997,6 +3035,7 @@ async function viewQuickSwap() {
     if (next === toCoin) toCoin = fromCoin;
     fromCoin = next;
     fromAmt.value = toAmt.value = ""; // an amount of one coin means nothing in another
+    getTyped = false;
     quote = null;
     drawQuote();
     refreshData();
@@ -3006,6 +3045,7 @@ async function viewQuickSwap() {
     if (next === fromCoin) { fromCoin = toCoin; fromAmt.value = ""; }
     toCoin = next;
     toAmt.value = "";
+    getTyped = false;
     quote = null;
     drawQuote();
     refreshData();
@@ -3014,6 +3054,7 @@ async function viewQuickSwap() {
   flipBtn.addEventListener("click", () => {
     [fromCoin, toCoin] = [toCoin, fromCoin];
     [fromAmt.value, toAmt.value] = [toAmt.value, fromAmt.value];
+    if (mode === "offer" && !getTyped) toAmt.value = ""; // worked out again for the other way round
     quote = null;
     drawQuote();
     refreshData();
@@ -3090,6 +3131,7 @@ async function viewQuickSwap() {
       h("section", { class: "qs-card" },
         h("div", { class: "qs-card-label" }, "You get"),
         h("div", { class: "qs-row" }, h("div", { class: "qs-coin" }, toIcon, toSel), toAmt),
+        fillNote,
         toMeta)),
     noneBox,
     rateBox,

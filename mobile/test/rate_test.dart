@@ -20,6 +20,11 @@ void main() {
     expect(suggestedRate([...asked, ...given], 'LTC', 'RDD')!.amountFor(coins('3')), coins('315'));
   });
 
+  test('one odd offer cannot pull the suggestion below what someone already gives', () {
+    final rate = suggestedRate([offer('LTC', '1', 'RDD', '3'), offer('RDD', '100', 'LTC', '1')], 'LTC', 'RDD')!;
+    expect((rate.amountFor(coins('2')), rate.basis), (coins('200'), 'the best offer you could take now'));
+  });
+
   test('suggestions are rounded to read easily', () {
     expect(tidyAmount(coins('1234.56789')), coins('1235'));
     expect(tidyAmount(coins('12.3456')), coins('12.35'));
