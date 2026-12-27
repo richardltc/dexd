@@ -219,6 +219,10 @@ pub struct BookView {
     /// refused (error 1202). `null` while the wallet is locked or its coins are not known yet.
     pub offerable_base_units: Option<u64>,
     pub offerable_quote_units: Option<u64>,
+    /// About what the network takes when a swap's coins are collected, in smallest units of each coin. It comes out of what
+    /// you get: ask for this much more to have a round amount arrive.
+    pub claim_fee_base_units: u64,
+    pub claim_fee_quote_units: u64,
 }
 
 /// The most a new offer may give of a coin: what is spendable, less what other offers promise and the fee of locking the
@@ -912,7 +916,8 @@ impl Node {
             .filter_map(|o| price_of(o)?.quote_for_base(Amount(o.body.base_amount), Rounding::Down))
             .fold(0u64, |t, a| t.saturating_add(a.0));
         let (offerable_base_units, offerable_quote_units) = parse_pair(&pair).map_or((None, None), |(b, q)| (self.offerable(b), self.offerable(q)));
-        Ok(BookView { pair, asks, bids, suggested_price, suggested_basis, suggested_source, least_base_units, least_quote_units, ask_count, bid_count, yours_ask_count, yours_bid_count, offered_base_units, offered_quote_units, yours_base_units, yours_quote_units, offerable_base_units, offerable_quote_units })
+        let (claim_fee_base_units, claim_fee_quote_units) = parse_pair(&pair).map_or((0, 0), |(b, q)| (self.claim_fee(b), self.claim_fee(q)));
+        Ok(BookView { pair, asks, bids, suggested_price, suggested_basis, suggested_source, least_base_units, least_quote_units, ask_count, bid_count, yours_ask_count, yours_bid_count, offered_base_units, offered_quote_units, yours_base_units, yours_quote_units, offerable_base_units, offerable_quote_units, claim_fee_base_units, claim_fee_quote_units })
     }
 
     pub fn orders_list(&self) -> Vec<OrderInfo> {
@@ -1112,6 +1117,11 @@ impl Node {
     /// The network fee expected for locking coins.
     pub(crate) fn fund_fee(&self, coin: CoinId) -> u64 {
         self.fee_per_kb(coin).0.saturating_mul(quote::FUND_SIZE) / 1000
+    }
+
+    /// The network fee expected for collecting the coins of a swap. It comes out of what is received.
+    pub fn claim_fee(&self, coin: CoinId) -> u64 {
+        self.fee_per_kb(coin).0.saturating_mul(quote::CLAIM_SIZE) / 1000
     }
 
     /// If a proposal fits one of our own orders exactly, accepts it without asking (the order is our standing

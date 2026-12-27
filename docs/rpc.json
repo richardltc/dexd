@@ -1856,6 +1856,13 @@
                 "type": "null"
               }
             ]
+          },
+          "claim_fee_base_units": {
+            "type": "integer",
+            "description": "About what the network takes when a swap's coins are collected, in smallest units of each coin. It comes out of what you get: ask for this much more to have a round amount arrive."
+          },
+          "claim_fee_quote_units": {
+            "type": "integer"
           }
         },
         "required": [
@@ -1871,7 +1878,9 @@
           "offered_base_units",
           "offered_quote_units",
           "yours_base_units",
-          "yours_quote_units"
+          "yours_quote_units",
+          "claim_fee_base_units",
+          "claim_fee_quote_units"
         ]
       },
       "ChangeNotice": {
@@ -2584,6 +2593,13 @@
           "get_units": {
             "type": "integer"
           },
+          "receive": {
+            "type": "string",
+            "description": "About what arrives in the wallet: `get` less the network fee of collecting it, once for each fill."
+          },
+          "receive_units": {
+            "type": "integer"
+          },
           "price": {
             "type": "string",
             "description": "Price of the base coin of the pair, in its quote coin, 8 decimals (the same price the order book shows)."
@@ -2623,6 +2639,8 @@
           "get",
           "give_units",
           "get_units",
+          "receive",
+          "receive_units",
           "price",
           "pair",
           "fills",

@@ -13,7 +13,7 @@ pub const QUOTE_LIFETIME: u64 = 60;
 const MAX_QUOTES: usize = 64;
 /// Typical size of a funding transaction and of a claim, for the fee estimates.
 pub(super) const FUND_SIZE: u64 = 250;
-const CLAIM_SIZE: u64 = 400;
+pub(super) const CLAIM_SIZE: u64 = 400;
 
 /// An order that could fill part of a quote.
 #[derive(Clone, Debug)]
@@ -155,6 +155,9 @@ pub struct Quote {
     pub get: String,
     pub give_units: u64,
     pub get_units: u64,
+    /// About what arrives in the wallet: `get` less the network fee of collecting it, once for each fill.
+    pub receive: String,
+    pub receive_units: u64,
     /// Price of the base coin of the pair, in its quote coin, 8 decimals (the same price the order book shows).
     pub price: String,
     pub pair: String,
@@ -286,6 +289,7 @@ impl Node {
             .into_iter()
             .map(|(c, units)| FeeEstimate { coin: c.ticker().into(), units, text: format!("about {} {c}", Amount(units).format(c.decimals())) })
             .collect();
+        let receive_units = planned.get.saturating_sub(fees[1].units);
         // fees that would eat a large share of a swap: said plainly, with the numbers (the blocking share is checked when offers are made)
         for (coin, amounts) in [(give_coin, planned.fills.iter().map(|f| f.give).collect::<Vec<_>>()), (get_coin, planned.fills.iter().map(|f| f.get).collect::<Vec<_>>())] {
             let Some(p) = dex_chain::params(coin, self.settings.network) else { continue };
@@ -356,6 +360,8 @@ impl Node {
             get: format!("{} {get_coin}", Amount(planned.get).format(get_coin.decimals())),
             give_units: planned.give,
             get_units: planned.get,
+            receive: format!("about {} {get_coin}", Amount(receive_units).format(get_coin.decimals())),
+            receive_units,
             price: effective,
             pair,
             fills,

@@ -215,13 +215,14 @@ void main() {
     await tester.pumpWidget(MaterialApp(
       home: Scaffold(
         body: Builder(
-          builder: (c) => TextButton(onPressed: () async => up = await reviewOffer(c, give: '10 DIVI', get: '1100 RDD', parts: true, call: call), child: const Text('go')),
+          builder: (c) => TextButton(onPressed: () async => up = await reviewOffer(c, give: '10 DIVI', get: '1100 RDD', parts: true, arrives: 'about 1099.9 RDD', call: call), child: const Text('go')),
         ),
       ),
     ));
     await tester.tap(find.text('go'));
     await tester.pumpAndSettle();
     expect(find.textContaining('as little as 1 DIVI for 110 RDD'), findsOneWidget);
+    expect(find.text('about 1099.9 RDD'), findsOneWidget);
     expect(calls, ['offers.plan 10 DIVI 1100 RDD true'], reason: 'nothing goes up by looking');
     await tester.tap(find.text('Publish offer'));
     await tester.pumpAndSettle();

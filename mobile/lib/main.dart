@@ -144,6 +144,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
 
   /// The most of each coin a swap or an offer can send.
   Map<String, BigInt> _free = const {};
+  Map<String, BigInt> _claimFees = const {};
   Map<String, BigInt> _pendingBalances = const {};
   /// The last checked balance of each coin and when it was seen (seconds since 1970), to show while the wallet is
   /// locked. Display only: nothing spends from it.
@@ -408,6 +409,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
         _mine = mine;
         _confirmedBalances = view.balances;
         _free = view.free;
+        _claimFees = view.claimFees;
         _pendingBalances = view.returning;
         _txHistory = withIncoming(view.history, _incoming.values.expand((rows) => rows));
         for (final MapEntry(key: ticker, value: total) in view.balances.entries) {
@@ -463,9 +465,16 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
     openSwap(context, started.first.id, _swaps, formatUnits);
   }
 
+  /// What is left of `get` ("100 DIVI") once the network fee for collecting it is taken out, if that is known.
+  String? _arriving(String get) {
+    final [amount, coin] = get.split(' ');
+    final (units, fee) = (parseAmount(amount), _claimFees[coin]);
+    return units == null || fee == null || units <= fee ? null : 'about ${formatUnits(units - fee)} $coin';
+  }
+
   Future<bool> _makeOffer(String give, String get, bool parts) async {
     if (!await _readyToSwap() || !mounted) return false;
-    if (!await reviewOffer(context, give: give, get: get, parts: parts) || !mounted) return false;
+    if (!await reviewOffer(context, give: give, get: get, parts: parts, arrives: _arriving(get)) || !mounted) return false;
     unawaited(_keepSwapping());
     setState(() => _tab = _homeTab);
     _say('Your offer is up. Other people can take it now.');
@@ -1138,6 +1147,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
         offers: _offers,
         balances: _confirmedBalances,
         free: _free,
+        claimFees: _claimFees,
         checking: _busy,
         locked: _walletExists && _walletWords == null,
         lastBalances: _lastBalances,
@@ -1251,6 +1261,7 @@ class _SwapTab extends StatefulWidget {
     required this.offers,
     required this.balances,
     required this.free,
+    required this.claimFees,
     required this.checking,
     required this.locked,
     required this.lastBalances,
@@ -1271,6 +1282,7 @@ class _SwapTab extends StatefulWidget {
 
   /// The most of each coin that can be sent, for the share buttons and slider.
   final Map<String, BigInt> free;
+  final Map<String, BigInt> claimFees;
   final Set<String> checking;
   final bool locked;
   final Map<String, (BigInt, int)> lastBalances;
@@ -1293,6 +1305,9 @@ class _SwapTabState extends State<_SwapTab> {
 
   /// "You get" was typed by hand in "Set my rate", so it is theirs: nothing here changes it.
   bool _getTyped = false;
+
+  /// "You get" as "Add the fee" left it.
+  String? _feeAddedTo;
   bool _parts = true;
 
   @override
@@ -1368,7 +1383,7 @@ class _SwapTabState extends State<_SwapTab> {
         final q = await callSwaps('swap.quote', {'give': '${formatUnits(send!)} $from', 'get': to}) as Map<String, dynamic>;
         final gets = BigInt.from(q['get_units'] as int);
         get = formatUnits(gets);
-        note = quoteNote(send, BigInt.from(q['give_units'] as int), gets, from, to);
+        note = quoteNote(send, BigInt.from(q['give_units'] as int), gets, BigInt.from(q['receive_units'] as int), from, to);
       } on SwapError catch (e) {
         note = e.message.isEmpty ? 'No price right now.' : '${e.message[0].toUpperCase()}${e.message.substring(1)}${e.message.endsWith('.') ? '' : '.'}';
         failed = true;
@@ -1430,6 +1445,27 @@ class _SwapTabState extends State<_SwapTab> {
 
   void _retype() {
     if (_mode == _SwapMode.offer) setState(() {});
+  }
+
+  /// Under "You get" when setting a rate: what reaches the wallet, and a way to have the amount wanted arrive in full.
+  List<Widget> _arrives(TextStyle? style, TextStyle? link) {
+    final get = parseAmount(_toAmount.text);
+    final fee = widget.claimFees[_toCoin];
+    final added = _toAmount.text == _feeAddedTo;
+    final note = arrivesNote(get, fee, _toCoin, added: added);
+    if (note == null) return const [];
+    return [
+      Text(note, style: style),
+      if (!added)
+        InkWell(
+          onTap: () {
+            _feeAddedTo = formatUnits(get! + fee!);
+            _getTyped = true;
+            _toAmount.text = _feeAddedTo!;
+          },
+          child: Padding(padding: const EdgeInsets.symmetric(vertical: 6), child: Text('Add the fee', style: link)),
+        ),
+    ];
   }
 
   /// Under "You get" when setting a rate: an amount to start from, and a warning when what is typed is far from it.
@@ -1807,10 +1843,14 @@ class _SwapTabState extends State<_SwapTab> {
                             toMetaWidget,
                           ],
                         )
-                      : _mode == _SwapMode.offer && !_getTyped && _toAmount.text.isNotEmpty
+                      : _mode == _SwapMode.offer && _toAmount.text.isNotEmpty
                           ? Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [Text('Filled in at the usual rate. Change it if you like.', style: smallStyle), toMetaWidget],
+                              children: [
+                                if (!_getTyped) Text('Filled in at the usual rate. Change it if you like.', style: smallStyle),
+                                ..._arrives(smallStyle, linkStyle),
+                                toMetaWidget,
+                              ],
                             )
                           : toMetaWidget,
                   readOnly: _mode == _SwapMode.now,

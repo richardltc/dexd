@@ -152,6 +152,7 @@ fn print_quote(q: &Value) {
     let (base, quote) = pair.split_once('-').unwrap_or(("", ""));
     println!("You give:   {}", text(q, "give"));
     println!("You get:    {}", text(q, "get"));
+    println!("Arrives:    {} in your wallet, after the network fee", text(q, "receive"));
     println!("Price:      {} {quote} per {base}", text(q, "price"));
     if let Some(fees) = q.get("fees").and_then(Value::as_array) {
         let list: Vec<String> = fees.iter().map(|f| text(f, "text")).collect();

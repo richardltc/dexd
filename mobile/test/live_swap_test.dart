@@ -110,7 +110,7 @@ void main() {
     // what comes back is shown at once, not only in the review
     String getting() => tester.widget<TextField>(find.byType(TextField).at(1)).controller!.text;
     await until('what 5 LTC gives', () => getting().isNotEmpty);
-    expect(shows(', before network fees.'), isTrue);
+    expect(shows('arrives in your wallet, after the network fee'), isTrue);
     await picture('amount');
 
     // the usual rate and other people's offers, for setting your own
@@ -129,6 +129,14 @@ void main() {
     await tester.enterText(find.byType(TextField).first, '5');
     await live();
     expect((getting(), shows('Filled in at the usual rate')), ('3', false));
+    // the network fee comes out of it, and can be added so that all 3 arrive
+    expect(shows('comes out of this: about 2.99'), isTrue);
+    await tester.ensureVisible(find.text('Add the fee'));
+    await live();
+    await tester.tap(find.text('Add the fee'));
+    await live();
+    expect((getting().startsWith('3.0'), shows('About 3 ')), (true, true));
+    await picture('fee');
     final use = find.text('Use this');
     await tester.scrollUntilVisible(use, 150, scrollable: list);
     await live();

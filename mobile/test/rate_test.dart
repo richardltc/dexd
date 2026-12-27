@@ -40,8 +40,17 @@ void main() {
   });
 
   test('a quote says its rate, and what it leaves unused', () {
-    expect(quoteNote(coins('575'), coins('575'), coins('5'), 'RDD', 'DIVI'), '1 DIVI = 115 RDD, before network fees.');
-    expect(quoteNote(coins('600'), coins('575'), coins('5'), 'RDD', 'DIVI'), 'Uses 575 of your 600 RDD. 1 DIVI = 115 RDD, before network fees.');
+    expect(quoteNote(coins('575'), coins('575'), coins('5'), coins('4.9996'), 'RDD', 'DIVI'), 'About 4.9996 DIVI arrives in your wallet, after the network fee. 1 DIVI = 115 RDD.');
+    expect(quoteNote(coins('600'), coins('575'), coins('5'), coins('4.9996'), 'RDD', 'DIVI'), startsWith('Uses 575 of your 600 RDD. About 4.9996 DIVI arrives'));
+  });
+
+  test('what arrives is said, less the network fee', () {
+    final fee = coins('0.0004');
+    expect(arrivesNote(coins('100'), fee, 'DIVI', added: false), 'The network fee, about 0.0004 DIVI, comes out of this: about 99.9996 DIVI arrives in your wallet.');
+    expect(arrivesNote(coins('100.0004'), fee, 'DIVI', added: true), 'About 100 DIVI arrives in your wallet, after the network fee of about 0.0004 DIVI.');
+    expect(arrivesNote(fee, fee, 'DIVI', added: false), isNull, reason: 'nothing would be left');
+    expect(arrivesNote(coins('100'), null, 'DIVI', added: false), isNull);
+    expect(arrivesNote(null, fee, 'DIVI', added: false), isNull);
   });
 
   test('the swaps on offer: added up, with the best rate, the coin being sent first', () {

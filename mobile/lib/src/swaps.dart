@@ -248,7 +248,10 @@ class _ReviewSheetState extends State<_ReviewSheet> {
               row('You send', '${q['give']}', strong: true),
               row('You get', '${q['get']}', strong: true),
               const Divider(height: 20),
-              for (final f in (q['fees'] as List).cast<Map<String, dynamic>>()) row('Network fee', '${f['text']}'),
+              // the first is for sending, on top; the second is for collecting, out of what you get
+              for (final (i, f) in (q['fees'] as List).cast<Map<String, dynamic>>().indexed)
+                row(i == 0 ? 'Network fee on top' : 'Network fee out of what you get', '${f['text']}'),
+              row('Arrives in your wallet', '${q['receive']}', strong: true),
               row('Usually takes', roughly((q['estimated_duration_secs'] as num).toInt())),
               for (final w in q['warnings'] as List)
                 Padding(padding: const EdgeInsets.only(top: 6), child: Text('$w', style: tt.bodySmall?.copyWith(color: sc.error))),

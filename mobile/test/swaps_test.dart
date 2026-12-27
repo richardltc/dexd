@@ -26,7 +26,11 @@ final quote = {
   'quote_id': 'q',
   'give': '5 LTC',
   'get': '0.1 BTC',
-  'fees': [],
+  'receive': 'about 0.09992 BTC',
+  'fees': [
+    {'coin': 'LTC', 'text': 'about 0.000025 LTC'},
+    {'coin': 'BTC', 'text': 'about 0.00008 BTC'},
+  ],
   'warnings': [],
   'estimated_duration_secs': 5100,
   'expires_at': DateTime.now().millisecondsSinceEpoch ~/ 1000 + 600,
@@ -82,6 +86,8 @@ void main() {
     ));
     await tester.tap(find.text('go'));
     await tester.pumpAndSettle();
+    expect(find.text('Arrives in your wallet'), findsOneWidget);
+    expect(find.text('about 0.09992 BTC'), findsOneWidget);
     await tester.tap(find.textContaining('Start swap ('));
     await tester.pump(const Duration(milliseconds: 100));
     expect(find.textContaining('only 0 of the 2'), findsOneWidget);

@@ -42,21 +42,24 @@ class MyOffer {
 }
 
 /// Shows what an offer would be, and puts it up when that is confirmed. Says whether it is up.
-Future<bool> reviewOffer(BuildContext context, {required String give, required String get, required bool parts, SwapCall call = callSwaps}) async =>
+Future<bool> reviewOffer(BuildContext context, {required String give, required String get, required bool parts, String? arrives, SwapCall call = callSwaps}) async =>
     await showModalBottomSheet<bool>(
       context: context,
       showDragHandle: true,
       isScrollControlled: true,
-      builder: (_) => _OfferSheet(give: give, get: get, parts: parts, call: call),
+      builder: (_) => _OfferSheet(give: give, get: get, parts: parts, arrives: arrives, call: call),
     ) ??
     false;
 
 class _OfferSheet extends StatefulWidget {
-  const _OfferSheet({required this.give, required this.get, required this.parts, required this.call});
+  const _OfferSheet({required this.give, required this.get, required this.parts, required this.arrives, required this.call});
 
   final String give;
   final String get;
   final bool parts;
+
+  /// What reaches the wallet once the network fee is taken out, if that is known.
+  final String? arrives;
   final SwapCall call;
 
   @override
@@ -138,6 +141,7 @@ class _OfferSheetState extends State<_OfferSheet> {
             const SizedBox(height: 10),
             row('You send', widget.give),
             row('You get', widget.get),
+            if (widget.arrives != null) row('Arrives in your wallet', widget.arrives!),
             const Divider(height: 20),
             if (p != null)
               says(

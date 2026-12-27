@@ -86,9 +86,20 @@ String rateWords(BigInt num, BigInt den, String send, String get) {
   return '1 $a = ${formatUnits((value + step ~/ BigInt.two) ~/ step * step)} $b';
 }
 
-/// Under "You get" in "Swap now": the rate of a quote, and how much of what was typed it leaves unused.
-String quoteNote(BigInt typed, BigInt give, BigInt get, String send, String receive) {
-  final rate = '${rateWords(get, give, send, receive)}, before network fees.';
+/// Under "You get" in "Set my rate": what reaches the wallet, as the network fee for collecting the coins comes out of
+/// it. `added`: the fee is in the amount already. Null when the fee is not known, or would take all of it.
+String? arrivesNote(BigInt? get, BigInt? fee, String coin, {required bool added}) {
+  if (get == null || fee == null || fee <= BigInt.zero || get <= fee) return null;
+  final (net, cost) = ('${formatUnits(get - fee)} $coin', '${formatUnits(fee)} $coin');
+  return added
+      ? 'About $net arrives in your wallet, after the network fee of about $cost.'
+      : 'The network fee, about $cost, comes out of this: about $net arrives in your wallet.';
+}
+
+/// Under "You get" in "Swap now": what reaches the wallet, the rate of a quote, and how much of what was typed it leaves
+/// unused.
+String quoteNote(BigInt typed, BigInt give, BigInt get, BigInt arrives, String send, String receive) {
+  final rate = 'About ${formatUnits(arrives)} $receive arrives in your wallet, after the network fee. ${rateWords(get, give, send, receive)}.';
   if (give >= typed) return rate;
   return 'Uses ${formatUnits(give)} of your ${formatUnits(typed)} $send. $rate';
 }

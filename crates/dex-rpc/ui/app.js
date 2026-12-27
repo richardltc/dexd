@@ -1778,7 +1778,7 @@ async function viewMarkets() {
       const t = (x * y) / 100000000n;
       const give = side === "sell" ? `${amount.value.trim()} ${a}` : `about ${fmtScaled(t)} ${b}`;
       const get = side === "sell" ? `about ${fmtScaled(t)} ${b}` : `${amount.value.trim()} ${a}`;
-      preview.replaceChildren(h("div", { class: "notice" }, "If someone takes all of it: you give ", h("strong", {}, give), " and receive ", h("strong", {}, get), ".", h("div", { class: "worthline" }, worthEl(side === "sell" ? t : x, side === "sell" ? b : a))));
+      preview.replaceChildren(h("div", { class: "notice" }, "If someone takes all of it: you give ", h("strong", {}, give), " and receive ", h("strong", {}, get), ", less the network fee for collecting it.", h("div", { class: "worthline" }, worthEl(side === "sell" ? t : x, side === "sell" ? b : a))));
     } else {
       preview.replaceChildren();
     }
@@ -1892,7 +1892,7 @@ async function viewMarkets() {
       if (total === null) { sum.replaceChildren("Type how much you want."); return; }
       const give = sells ? `about ${groupText(total)} ${quote}` : `${groupText(amt.value.trim())} ${base}`;
       const get = sells ? `${groupText(amt.value.trim())} ${base}` : `about ${groupText(total)} ${quote}`;
-      sum.replaceChildren("You give ", h("strong", {}, give), " and you receive ", h("strong", {}, get), " at ", h("strong", {}, groupText(plainPrice(o.price))), ` ${quote} for each ${base}. Network fees come on top.`);
+      sum.replaceChildren("You give ", h("strong", {}, give), " and you receive ", h("strong", {}, get), " at ", h("strong", {}, groupText(plainPrice(o.price))), ` ${quote} for each ${base}. The network fee for sending comes on top of what you give, and the fee for collecting comes out of what you receive.`);
     };
     amt.addEventListener("input", words);
     words();
@@ -2646,6 +2646,8 @@ async function viewQuickSwap() {
   const fromMeta = h("p", { class: "qs-meta num" }, "Loading balance…");
   const toMeta = h("p", { class: "qs-meta num" }, "Loading available offers…");
   const fillNote = h("p", { class: "qs-meta", hidden: true }, "Filled in at the usual rate. Change it if you like.");
+  const arrives = h("p", { class: "qs-meta num", hidden: true }); // what is left of "You get" after the network fee
+  let feeAddedTo = null; // "You get" as "Add the fee" left it
   let getTyped = false; // "You get" was typed by the person, so it is theirs: nothing here changes it
   const dirText = h("strong", {}, `${fromCoin} → ${toCoin}`);
   const modeHint = h("span", { class: "muted" }, "Takes best available offers");
@@ -2697,6 +2699,28 @@ async function viewQuickSwap() {
     drawParts();
   }
   slider.addEventListener("input", () => setShare(Number(slider.value), true));
+  /** The network fee for collecting the coin received, to 8 decimals (null: not known yet). */
+  function claimFee() {
+    const pair = pairOf(fromCoin, toCoin), v = books.get(pair);
+    const units = v && (pair.split("-")[0] === toCoin ? v.claim_fee_base_units : v.claim_fee_quote_units);
+    return units ? BigInt(units) * 10n ** BigInt(8 - (DECIMALS[toCoin] ?? 8)) : null;
+  }
+  /** Under "You get": what reaches the wallet, and a button that adds the fee so that the amount wanted arrives. */
+  function drawArrives() {
+    const get = toScaled(toAmt.value), fee = claimFee();
+    arrives.hidden = !get || !fee || get <= fee;
+    if (arrives.hidden) return;
+    const net = h("strong", {}, `${groupText(fmtScaled(get - fee))} ${toCoin}`), cost = `${groupText(fmtScaled(fee))} ${toCoin}`;
+    if (feeAddedTo === toAmt.value) return redrawIn(arrives, ["About ", net, ` arrives in your wallet, after the network fee of about ${cost}.`]);
+    const add = h("button", { type: "button", class: "secondary small" }, "Add the fee");
+    add.addEventListener("click", () => {
+      toAmt.value = feeAddedTo = fmtScaled(get + fee);
+      getTyped = true;
+      amountChanged();
+      toAmt.focus();
+    });
+    redrawIn(arrives, [`The network fee, about ${cost}, comes out of this: about `, net, " arrives in your wallet. ", add]);
+  }
   fromAmt.addEventListener("input", () => { fillGet(true); amountChanged(); });
   toAmt.addEventListener("input", () => { getTyped = true; amountChanged(); });
   partsOn.addEventListener("change", () => drawParts());
@@ -2902,6 +2926,7 @@ async function viewQuickSwap() {
       }
     }
     fillNote.hidden = mode !== "offer" || getTyped || !toAmt.value;
+    drawArrives();
   }
 
   function drawRate() {
@@ -3001,9 +3026,11 @@ async function viewQuickSwap() {
       h("h3", {}, "Review quote"),
       h("dl", { class: "qs-quote-grid" },
         h("dt", {}, "You send"), h("dd", { class: "num" }, quote.give),
+        h("dt", {}, "Network fee on top"), h("dd", { class: "num" }, quote.fees?.[0]?.text ?? "—"),
         h("dt", {}, "You get"), h("dd", { class: "num" }, quote.get),
-        h("dt", {}, "Rate"), h("dd", { class: "num" }, quote.price),
-        h("dt", {}, "Estimated fees"), h("dd", { class: "num" }, (quote.fees ?? []).map((f) => f.text).join(" + ") || "—")),
+        h("dt", {}, "Network fee out of it"), h("dd", { class: "num" }, quote.fees?.[1]?.text ?? "—"),
+        h("dt", {}, "Arrives in your wallet"), h("dd", { class: "num qs-arrives" }, quote.receive),
+        h("dt", {}, "Rate"), h("dd", { class: "num" }, quote.price)),
       ...(quote.warnings ?? []).map((w) => h("div", { class: "alert warn" }, w)),
       startBtn));
   }
@@ -3132,6 +3159,7 @@ async function viewQuickSwap() {
         h("div", { class: "qs-card-label" }, "You get"),
         h("div", { class: "qs-row" }, h("div", { class: "qs-coin" }, toIcon, toSel), toAmt),
         fillNote,
+        arrives,
         toMeta)),
     noneBox,
     rateBox,

@@ -171,6 +171,9 @@ async fn run_swap(over_p2p: bool, from_order: bool, restart: bool, stay_locked: 
             println!("quote: give {} get {} price {} fills {} fees {:?} warnings {:?}", q.give, q.get, q.price, q.fills.len(), q.fees, q.warnings);
             assert_eq!((q.give.as_str(), q.get.as_str(), q.price.as_str()), ("5.0 RDD", "1.0 LTC", "5.00000000"));
             assert_eq!(q.fills.len(), 1);
+            // what arrives: the fee for collecting comes out of it, the one for sending does not
+            assert_eq!((q.fees[1].coin.as_str(), q.receive_units + q.fees[1].units), ("LTC", q.get_units));
+            assert_eq!(taker.book_get("LTC-RDD".into(), None).unwrap().claim_fee_base_units, q.fees[1].units);
             assert!(q.estimated_duration_secs > 0 && q.fees.len() == 2);
             // the other direction prices from the same order, and a quote can be started only once
             let by_give = taker.swap_quote("10 RDD".into(), "LTC".into()).await.unwrap();

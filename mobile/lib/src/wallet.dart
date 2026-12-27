@@ -10,6 +10,7 @@ class WalletView {
     required this.busy,
     required this.balances,
     required this.free,
+    required this.claimFees,
     required this.returning,
     required this.notes,
     required this.history,
@@ -30,6 +31,9 @@ class WalletView {
   /// fee of locking it. Left out when `balances` leaves the coin out.
   final Map<String, BigInt> free;
 
+  /// About what the network takes when a swap's coins are collected. It comes out of what you get.
+  final Map<String, BigInt> claimFees;
+
   /// Change of payments not yet in a block.
   final Map<String, BigInt> returning;
   final Map<String, String> notes;
@@ -42,11 +46,13 @@ class WalletView {
     final busy = <String>{};
     final balances = <String, BigInt>{};
     final free = <String, BigInt>{};
+    final claimFees = <String, BigInt>{};
     final returning = <String, BigInt>{};
     final notes = <String, String>{};
     for (final c in (state['coins'] as List).cast<Map<String, dynamic>>()) {
       final coin = c['coin'] as String;
       final time = (c['time'] as num).toInt();
+      if (c['claim_fee_units'] case final int fee) claimFees[coin] = BigInt.from(fee);
       if (time > 0) tips[coin] = ChainTip(height: (c['height'] as num).toInt(), time: time);
       final reading = c['reading_percent'] as num?;
       if (c['state'] != 'synced' || reading != null) busy.add(coin);
@@ -90,6 +96,7 @@ class WalletView {
       busy: busy,
       balances: balances,
       free: free,
+      claimFees: claimFees,
       returning: returning,
       notes: notes,
       history: sorted(history),
