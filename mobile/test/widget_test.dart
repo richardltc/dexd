@@ -5,6 +5,9 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   testWidgets('Swap From-To screen flips coins and toggles Swap now / Set my rate', (tester) async {
+    tester.view.physicalSize = const Size(800, 1100);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
     await tester.pumpWidget(const DexMobileApp());
 
     // Opens on Home, which says what to do first.

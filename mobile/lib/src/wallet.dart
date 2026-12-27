@@ -9,6 +9,7 @@ class WalletView {
     required this.tips,
     required this.busy,
     required this.balances,
+    required this.free,
     required this.returning,
     required this.notes,
     required this.history,
@@ -25,6 +26,10 @@ class WalletView {
   /// What can be spent. A coin is left out while the wallet is being read: half a balance would look like a loss.
   final Map<String, BigInt> balances;
 
+  /// The most of each coin a swap or an offer can send: what can be spent, less what your offers promise and the network
+  /// fee of locking it. Left out when `balances` leaves the coin out.
+  final Map<String, BigInt> free;
+
   /// Change of payments not yet in a block.
   final Map<String, BigInt> returning;
   final Map<String, String> notes;
@@ -36,6 +41,7 @@ class WalletView {
     final tips = <String, ChainTip>{};
     final busy = <String>{};
     final balances = <String, BigInt>{};
+    final free = <String, BigInt>{};
     final returning = <String, BigInt>{};
     final notes = <String, String>{};
     for (final c in (state['coins'] as List).cast<Map<String, dynamic>>()) {
@@ -63,6 +69,10 @@ class WalletView {
               'Use "Look for older coins" to count the rest.',
       ].where((t) => t.isNotEmpty).join(' ');
     }
+    for (final c in (state['coins'] as List).cast<Map<String, dynamic>>()) {
+      final units = c['offerable_units'] as int?;
+      if (units != null && balances.containsKey(c['coin'])) free[c['coin'] as String] = BigInt.from(units);
+    }
     final history = [
       for (final t in (state['transactions'] as List).cast<Map<String, dynamic>>())
         WalletTx(
@@ -79,6 +89,7 @@ class WalletView {
       tips: tips,
       busy: busy,
       balances: balances,
+      free: free,
       returning: returning,
       notes: notes,
       history: sorted(history),

@@ -5,7 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 Map<String, dynamic> state({int? reading, bool scanning = false, bool complete = true}) => {
       'unlocked': true,
       'coins': [
-        {'coin': 'LTC', 'state': 'synced', 'height': 500, 'time': 1700000000, 'reading_percent': reading, 'peers_disagree': false},
+        {'coin': 'LTC', 'state': 'synced', 'height': 500, 'time': 1700000000, 'reading_percent': reading, 'peers_disagree': false, 'offerable_units': 149990000},
         {'coin': 'BTC', 'state': 'connecting', 'height': 0, 'time': 0, 'reading_percent': null, 'peers_disagree': false},
       ],
       'balances': [
@@ -22,6 +22,7 @@ void main() {
   test('balances, blocks and payments, with what is not in a block first', () {
     final v = WalletView.fromState(state());
     expect((v.balances['LTC'], v.returning['LTC']), (BigInt.from(150000000), BigInt.two));
+    expect(v.free, {'LTC': BigInt.from(149990000)});
     expect((v.tips['LTC']!.height, v.tips.containsKey('BTC')), (500, false));
     expect(v.busy, {'BTC'});
     expect([for (final t in v.history) t.txid], ['waiting', 'new', 'old']);
@@ -31,7 +32,7 @@ void main() {
 
   test('a wallet still being read shows how far, and never half a balance', () {
     final v = WalletView.fromState(state(reading: 40, scanning: true));
-    expect(v.balances, isEmpty);
+    expect([...v.balances.keys, ...v.free.keys], isEmpty);
     expect(v.busy, contains('LTC'));
     expect(v.notes['LTC'], contains('40%'));
   });

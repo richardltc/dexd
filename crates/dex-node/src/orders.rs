@@ -884,12 +884,7 @@ impl Node {
             .filter(|o| o.body.side == Side::Buy)
             .filter_map(|o| price_of(o)?.quote_for_base(Amount(o.body.base_amount), Rounding::Down))
             .fold(0u64, |t, a| t.saturating_add(a.0));
-        let offerable = |c: CoinId| -> Option<u64> {
-            let spendable = self.wallet_balance(Some(c)).ok()?.first()?.confirmed_units;
-            let lock_fee = self.fee_per_kb(c).0.saturating_mul(quote::FUND_SIZE) / 1000;
-            Some(offerable_units(spendable, self.committed(c), lock_fee))
-        };
-        let (offerable_base_units, offerable_quote_units) = parse_pair(&pair).map_or((None, None), |(b, q)| (offerable(b), offerable(q)));
+        let (offerable_base_units, offerable_quote_units) = parse_pair(&pair).map_or((None, None), |(b, q)| (self.offerable(b), self.offerable(q)));
         Ok(BookView { pair, asks, bids, suggested_price, suggested_basis, suggested_source, least_base_units, least_quote_units, ask_count, bid_count, yours_ask_count, yours_bid_count, offered_base_units, offered_quote_units, yours_base_units, yours_quote_units, offerable_base_units, offerable_quote_units })
     }
 
@@ -897,6 +892,13 @@ impl Node {
         let mut v: Vec<(u64, OrderInfo)> = lock(&self.orders.own).values().filter_map(|o| info_of(&o.order, true, Some(o.remaining)).map(|mut i| { i.until_cancelled = o.renew; i.original_base_amount_units = o.original.max(o.remaining); (o.order.body.created_at, i) })).collect();
         v.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
         v.into_iter().map(|(_, i)| i).collect()
+    }
+
+    /// The most of `coin` a new swap or offer can give (see `offerable_units`), or None while its balance is not known.
+    pub fn offerable(&self, coin: CoinId) -> Option<u64> {
+        let spendable = self.wallet_balance(Some(coin)).ok()?.first()?.confirmed_units;
+        let lock_fee = self.fee_per_kb(coin).0.saturating_mul(quote::FUND_SIZE) / 1000;
+        Some(offerable_units(spendable, self.committed(coin), lock_fee))
     }
 
     /// What one order commits of each coin (the coin the maker gives), for the balance check.

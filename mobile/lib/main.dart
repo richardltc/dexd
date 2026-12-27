@@ -10,6 +10,7 @@ import 'src/models.dart';
 import 'src/offers.dart';
 import 'src/rate.dart';
 import 'src/rust_bridge.dart';
+import 'src/shares.dart';
 import 'src/swaps.dart';
 import 'src/wallet.dart';
 
@@ -136,6 +137,9 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
   bool _inBackground = false;
   Map<String, String> _addresses = const {};
   Map<String, BigInt> _confirmedBalances = const {};
+
+  /// The most of each coin a swap or an offer can send.
+  Map<String, BigInt> _free = const {};
   Map<String, BigInt> _pendingBalances = const {};
   /// The last checked balance of each coin and when it was seen (seconds since 1970), to show while the wallet is
   /// locked. Display only: nothing spends from it.
@@ -393,6 +397,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
         _notes = view.notes;
         _mine = mine;
         _confirmedBalances = view.balances;
+        _free = view.free;
         _pendingBalances = view.returning;
         _txHistory = withIncoming(view.history, _incoming.values.expand((rows) => rows));
         for (final MapEntry(key: ticker, value: total) in view.balances.entries) {
@@ -1122,6 +1127,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
         looking: looking,
         offers: _offers,
         balances: _confirmedBalances,
+        free: _free,
         checking: _busy,
         locked: _walletExists && _walletWords == null,
         lastBalances: _lastBalances,
@@ -1234,6 +1240,7 @@ class _SwapTab extends StatefulWidget {
     required this.looking,
     required this.offers,
     required this.balances,
+    required this.free,
     required this.checking,
     required this.locked,
     required this.lastBalances,
@@ -1251,6 +1258,9 @@ class _SwapTab extends StatefulWidget {
   final bool looking;
   final List<MarketOrder> offers;
   final Map<String, BigInt> balances;
+
+  /// The most of each coin that can be sent, for the share buttons and slider.
+  final Map<String, BigInt> free;
   final Set<String> checking;
   final bool locked;
   final Map<String, (BigInt, int)> lastBalances;
@@ -1767,6 +1777,11 @@ class _SwapTabState extends State<_SwapTab> {
             ),
           ],
         ),
+        // with nobody to swap with, what can be swapped matters more: it keeps the list below in sight
+        if (!nobody) ...[
+          const SizedBox(height: 12),
+          SharePicker(coin: _fromCoin, max: widget.free[_fromCoin], amount: _fromAmount),
+        ],
         if (_mode == _SwapMode.offer) ...[
           const SizedBox(height: 16),
           Card(

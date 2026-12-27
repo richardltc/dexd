@@ -99,6 +99,13 @@ void main() {
     await live();
     await tester.drag(list, const Offset(0, 1500));
     await until('the offer', () => shows('Available: '));
+    // half of what is free, by its button: less than half of the balance, as the network fee comes off first
+    await until('the share buttons', () => shows('100% is '));
+    await tester.tap(find.text('50%'));
+    await live();
+    expect(shows('50% of the '), isTrue);
+    expect(tester.widget<TextField>(find.byType(TextField).first).controller!.text, isNotEmpty);
+    await picture('share');
     await tester.enterText(find.byType(TextField).first, '5');
     // what comes back is shown at once, not only in the review
     String getting() => tester.widget<TextField>(find.byType(TextField).at(1)).controller!.text;
@@ -127,6 +134,8 @@ void main() {
 
     // refused with a plain reason until the watchers have been found
     for (var turn = 0;; turn++) {
+      await tester.ensureVisible(find.text('Review swap'));
+      await live(100);
       await tester.tap(find.text('Review swap'));
       await until('a price', () => shows('Start swap (') || shows('Get a new price'));
       if (shows('Start swap (')) expect(shows('${getting()} BTC'), isTrue, reason: 'the review gives what the Swap page said');
@@ -190,8 +199,14 @@ void main() {
     await tester.tap(find.text('Create offer'));
     await until('what the offer would be', () => shows('as little as'));
     await picture('offer-review');
-    await tester.tap(find.text('Publish offer'));
-    await until('the offer on Home', () => find.byType(NavigationBar).hitTestable().evaluate().isNotEmpty && !shows('Publishing'));
+    bool isUp() => find.byType(NavigationBar).hitTestable().evaluate().isNotEmpty && !shows('Publishing');
+    // refused, with the reason, while a block that just came is being read: pressed again, as a person would
+    for (var turn = 0; !isUp(); turn++) {
+      expect(turn, lessThan(8), reason: 'never published');
+      await tester.tap(find.text('Publish offer'));
+      await until('an answer', () => isUp() || (shows('Publish offer') && shows('still reading blocks')));
+      if (!isUp()) await live(2000);
+    }
     final home = find.byType(Scrollable).first;
     await tester.scrollUntilVisible(find.text('Send 0.01 BTC, get 0.6 LTC'), 200, scrollable: home);
     await until('that it is up', () => shows('Other people can take it now'));

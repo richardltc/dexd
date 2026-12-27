@@ -74,7 +74,8 @@ async fn state(node: &Arc<Node>) -> Result<Value, DexError> {
             }
         }
         let read = if shown { node.wallet_scan_percent(id) } else { None };
-        coins.push(json!({ "coin": c.coin, "state": c.state, "height": c.verified_height, "time": time(c.verified_height), "reading_percent": read, "peers_disagree": c.swaps_paused }));
+        let offerable = if shown { node.offerable(id) } else { None };
+        coins.push(json!({ "coin": c.coin, "offerable_units": offerable, "state": c.state, "height": c.verified_height, "time": time(c.verified_height), "reading_percent": read, "peers_disagree": c.swaps_paused }));
     }
     Ok(json!({ "unlocked": unlocked, "balances": balances, "coins": coins, "transactions": transactions, "swaps": node.swaps_list()?, "offers": node.orders_list() }))
 }
