@@ -38,6 +38,9 @@ const RENEW_WITHIN: u64 = 240;
 /// After an order is signed again, a take that still names the old id is honoured for this long (a taker who pressed the
 /// button a moment before the renewal).
 const REPLACED_GRACE: Duration = Duration::from_secs(120);
+/// Every pair of the coins dexd knows, each in alphabetical order.
+pub const PAIRS: [&str; 6] = ["BTC-DIVI", "BTC-LTC", "BTC-RDD", "DIVI-LTC", "DIVI-RDD", "LTC-RDD"];
+
 const REANNOUNCE: Duration = Duration::from_secs(600);
 
 fn provider_key(network: dex_types::Network, pair: &str) -> String {
@@ -789,17 +792,41 @@ impl Node {
         Ok(())
     }
 
-    /// Looks up who trades `pair`, connects to up to 3 of them and takes a snapshot of their orders.
+    /// Watches `pairs` from the start, without anyone asking for it. A dexd that nobody looks at (a server) then has the
+    /// offers too: it passes them on, and gives them to a phone the moment it connects. Waits for someone to ask.
+    pub async fn follow_offers(self: &Arc<Self>, pairs: &[&str]) {
+        let start = std::time::Instant::now();
+        while self.net_info().await.is_ok_and(|i| i.peers.is_empty()) {
+            // most are connected within a second; one that is offline must not be kept busy
+            let wait = if start.elapsed() < Duration::from_secs(10) { Duration::from_millis(100) } else { Duration::from_secs(1) };
+            tokio::time::sleep(wait).await;
+        }
+        for pair in pairs {
+            if let Err(e) = self.book_watch(pair.to_string()).await {
+                tracing::debug!("cannot watch {pair}: {}", e.message);
+            }
+        }
+    }
+
+    /// Looks up who trades `pair`, connects to up to 5 of them and takes a snapshot of their orders, each as soon as it is
+    /// found: those that are gone must not hold up the others.
     pub(crate) async fn discover_pair(self: &Arc<Self>, pair: &str) {
         let Ok(p2p) = self.p2p() else { return };
-        let Ok(found) = p2p.find_providers(&provider_key(self.settings.network, pair)).await else { return };
-        let connected: HashSet<PeerId> = p2p.info().await.map(|i| i.peers.iter().map(|p| p.peer_id).collect()).unwrap_or_default();
-        for peer in found.into_iter().take(3) {
-            if !connected.contains(&peer) && p2p.dial_peer(peer).await.is_err() {
-                continue;
-            }
-            self.pull_snapshot(peer, pair).await;
+        let Ok(mut found) = p2p.providers(&provider_key(self.settings.network, pair)).await else { return };
+        let mut asking = tokio::task::JoinSet::new();
+        while asking.len() < 5
+            && let Some(peer) = found.recv().await
+        {
+            let (node, pair) = (self.clone(), pair.to_string());
+            asking.spawn(async move {
+                // done at once when we are connected already
+                if node.p2p()?.dial_peer(peer).await.is_ok() {
+                    node.pull_snapshot(peer, &pair).await;
+                }
+                Ok::<_, DexError>(())
+            });
         }
+        asking.join_all().await;
     }
 
     pub async fn book_watch(self: &Arc<Self>, pair: String) -> Result<String, DexError> {

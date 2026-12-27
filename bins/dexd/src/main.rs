@@ -256,6 +256,10 @@ fn run(args: Args) -> Result<bool, String> {
         node.start_watch().await;
         node.start_swaps().await;
         node.start_orders().await;
+        if cfg_p2p.enabled {
+            let follow = node.clone();
+            tokio::spawn(async move { follow.follow_offers(&dex_rpc::PAIRS).await });
+        }
         node.start_trades().await;
         node.configure_login_start(dex_rpc::LoginStart {
             get: Box::new(desktop::starts_at_login),

@@ -70,6 +70,8 @@ const MAX_KNOWN: usize = 1000;
 /// Most addresses shared in one peer-exchange answer.
 const PEX_SHARE: usize = 20;
 const MAINTAIN_EVERY: Duration = Duration::from_secs(3);
+/// How long relayed addresses wait for their relay to be connected after the start (see `relay_still_connecting`).
+const RELAY_FIRST: Duration = Duration::from_secs(10);
 /// An address that never answered for this long, while we were connected to others, is forgotten. A relayed one goes
 /// stale much sooner than a direct one.
 const FORGET_RELAYED: Duration = Duration::from_secs(24 * 3600);
@@ -192,7 +194,7 @@ enum Cmd {
     Unban { peer: PeerId, reply: oneshot::Sender<bool> },
     ReserveRelay { addr: Multiaddr, reply: Reply<()> },
     Provide { key: Vec<u8> },
-    FindProviders { key: Vec<u8>, reply: Reply<Vec<PeerId>> },
+    FindProviders { key: Vec<u8>, found: mpsc::UnboundedSender<PeerId> },
 }
 
 /// Results the swarm task is told about by helper tasks.
@@ -448,9 +450,19 @@ impl P2p {
 
     /// Peers that said they offer `key`.
     pub async fn find_providers(&self, key: &str) -> Result<Vec<PeerId>, NetError> {
-        let (reply, rx) = oneshot::channel();
-        self.cmd.send(Cmd::FindProviders { key: key.as_bytes().to_vec(), reply }).await.map_err(|_| NetError::Stopped)?;
-        tokio::time::timeout(Duration::from_secs(20), rx).await.map_err(|_| NetError::Unreachable("timed out".into()))?.map_err(|_| NetError::Stopped)?
+        let (mut rx, mut all) = (self.providers(key).await?, Vec::new());
+        let collect = async { while let Some(p) = rx.recv().await { all.push(p) } };
+        tokio::time::timeout(Duration::from_secs(20), collect).await.map_err(|_| NetError::Unreachable("timed out".into()))?;
+        Ok(all)
+    }
+
+    /// The same, each peer as soon as it is found: a search goes on until every peer asked has answered or timed out, which
+    /// takes 10 seconds when some are gone. It also knows their addresses only while it runs, so dial them at once. The
+    /// channel closes when the search ends; dropping it does not stop the search.
+    pub async fn providers(&self, key: &str) -> Result<mpsc::UnboundedReceiver<PeerId>, NetError> {
+        let (found, rx) = mpsc::unbounded_channel();
+        self.cmd.send(Cmd::FindProviders { key: key.as_bytes().to_vec(), found }).await.map_err(|_| NetError::Stopped)?;
+        Ok(rx)
     }
 
     pub async fn info(&self) -> Result<NetInfo, NetError> {
@@ -550,7 +562,7 @@ struct State {
     versions: HashMap<PeerId, String>,
     dirty: bool,
     provided: Provided,
-    finding: HashMap<kad::QueryId, (HashSet<PeerId>, Reply<Vec<PeerId>>)>,
+    finding: HashMap<kad::QueryId, (HashSet<PeerId>, mpsc::UnboundedSender<PeerId>)>,
     nat: autonat::NatStatus,
     external: Vec<Multiaddr>,
     /// What the router said to UPnP, and to NAT-PMP or PCP.
@@ -666,6 +678,13 @@ fn is_shared(ip: std::net::Ipv4Addr) -> bool {
 /// the relay does, so one that did not come from a live connection is likely to be stale.
 fn is_relayed(addr: &Multiaddr) -> bool {
     addr.iter().any(|p| matches!(p, Protocol::P2pCircuit))
+}
+
+/// Just after the start, for a peer reached through a relay: true until we are connected to that relay. A dial before that
+/// fails at once, and then counts as the peer being away, so it would not be tried again for a minute or more.
+fn relay_still_connecting(addr: &Multiaddr, peers: &HashMap<PeerId, PeerInfo>, running: Duration) -> bool {
+    let relay = addr.iter().find_map(|p| if let Protocol::P2p(id) = p { Some(id) } else { None });
+    is_relayed(addr) && running < RELAY_FIRST && !relay.is_some_and(|r| peers.contains_key(&r))
 }
 
 /// What we tell a peer that asks for peers: those we are connected to first (they are alive), then others we know of.
@@ -959,15 +978,16 @@ fn maintain(swarm: &mut Swarm<Behaviour>, st: &mut State) {
         }
     }
     let me = *swarm.local_peer_id();
-    let mut candidates: Vec<(u32, PeerId)> = st
+    let mut candidates: Vec<(u32, bool, PeerId)> = st
         .known
         .keys()
         .filter(|p| **p != me && !st.peers.contains_key(p) && !st.rep.is_banned(p, st.now()))
         .filter(|p| st.backoff.get(p).is_none_or(|b| b.next <= now))
-        .map(|p| (st.backoff.get(p).map_or(0, |b| b.fails), *p))
+        .filter(|p| !st.known.get(p).is_some_and(|a| relay_still_connecting(a, &st.peers, st.clock.elapsed())))
+        .map(|p| (st.backoff.get(p).map_or(0, |b| b.fails), st.known.get(p).is_some_and(is_relayed), *p))
         .collect();
     candidates.sort();
-    for (fails, peer) in candidates.into_iter().take((st.disc.target - st.peers.len()).min(3)) {
+    for (fails, _, peer) in candidates.into_iter().take((st.disc.target - st.peers.len()).min(3)) {
         if let Some(addr) = st.known.get(&peer).cloned() {
             // not tried again until this attempt has had time to finish
             let since = st.backoff.get(&peer).map_or(now, |b| b.since);
@@ -1242,7 +1262,8 @@ fn on_command(swarm: &mut Swarm<Behaviour>, st: &mut State, c: Cmd) {
                 };
                 let _ = reply.send(r);
             });
-            let opts = DialOpts::peer_id(peer).build();
+            // the address remembered for it, besides what the DHT knows
+            let opts = DialOpts::peer_id(peer).addresses(st.known.get(&peer).cloned().into_iter().collect()).extend_addresses_through_behaviour().build();
             let dial_id = opts.connection_id();
             st.gate.allow_next(dial_id);
             match swarm.dial(opts) {
@@ -1298,15 +1319,10 @@ fn on_command(swarm: &mut Swarm<Behaviour>, st: &mut State, c: Cmd) {
             provide(swarm, &key);
             st.provided.asked(key, Instant::now());
         }
-        Cmd::FindProviders { key, reply } => {
-            match swarm.behaviour_mut().kad.as_mut() {
-                Some(k) => {
-                    let id = k.get_providers(kad::RecordKey::new(&key));
-                    st.finding.insert(id, (HashSet::new(), reply));
-                }
-                None => {
-                    let _ = reply.send(Ok(vec![]));
-                }
+        Cmd::FindProviders { key, found } => {
+            if let Some(k) = swarm.behaviour_mut().kad.as_mut() {
+                let id = k.get_providers(kad::RecordKey::new(&key));
+                st.finding.insert(id, (HashSet::new(), found));
             }
         }
         Cmd::Send { peer, data, reply } => queue_or_send(swarm, st, peer, Queued::Swap(data, reply)),
@@ -1564,16 +1580,17 @@ fn on_event(swarm: &mut Swarm<Behaviour>, st: &mut State, out: &Out, id_proto: &
         SwarmEvent::Behaviour(BehaviourEvent::Kad(kad::Event::OutboundQueryProgressed { id, result, .. })) => {
             match result {
                 kad::QueryResult::GetProviders(Ok(kad::GetProvidersOk::FoundProviders { providers, .. })) => {
-                    if let Some((set, _)) = st.finding.get_mut(&id) {
-                        set.extend(providers);
+                    if let Some((set, found)) = st.finding.get_mut(&id) {
+                        for p in providers {
+                            if p != *swarm.local_peer_id() && set.insert(p) {
+                                let _ = found.send(p);
+                            }
+                        }
                     }
                 }
-                // finished, or timed out: report what was found
+                // finished, or timed out: this closes the channel
                 kad::QueryResult::GetProviders(_) => {
-                    if let Some((set, reply)) = st.finding.remove(&id) {
-                        let me = *swarm.local_peer_id();
-                        let _ = reply.send(Ok(set.into_iter().filter(|p| *p != me).collect()));
-                    }
+                    st.finding.remove(&id);
                 }
                 _ => {}
             }
@@ -1874,6 +1891,19 @@ mod pex_tests {
         assert!(p.due(at(700)).is_empty(), "the usual announcement every ten minutes");
         p.asked(b"a".to_vec(), at(3000));
         assert_eq!(p.due(at(3011)).len(), 1, "offered again after a break");
+    }
+
+    #[test]
+    fn a_relayed_address_waits_for_its_relay_at_the_start() {
+        let (relay, p) = (PeerId::random(), PeerId::random());
+        let (direct, via) = (direct(p, 1), relayed(p, relay));
+        let on = |id| HashMap::from([(id, PeerInfo { peer_id: id, address: direct.clone(), outbound: true, version: None })]);
+        let s = Duration::from_secs;
+        assert!(relay_still_connecting(&via, &HashMap::new(), s(0)));
+        assert!(relay_still_connecting(&via, &on(PeerId::random()), s(9)), "connected to someone else");
+        assert!(!relay_still_connecting(&via, &on(relay), s(0)));
+        assert!(!relay_still_connecting(&via, &HashMap::new(), s(10)), "tried all the same when the relay does not come");
+        assert!(!relay_still_connecting(&direct, &HashMap::new(), s(0)));
     }
 
     #[test]

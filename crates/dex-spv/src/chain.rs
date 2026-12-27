@@ -193,8 +193,9 @@ impl HeaderChain {
         Some(n)
     }
 
-    /// Checks one header against its parent. `now` is our clock in Unix seconds.
-    fn validate(&self, hdr: &BlockHeader, parent_hash: &Hash32, now: u32) -> Result<(), SpvError> {
+    /// Checks one header against its parent. `now` is our clock in Unix seconds. `work_checked`: its proof of work was
+    /// already found to be good (`leading_with_work`).
+    fn validate(&self, hdr: &BlockHeader, parent_hash: &Hash32, now: u32, work_checked: bool) -> Result<(), SpvError> {
         let p = self.params;
         if let Some(mtp) = self.median_time_past(parent_hash)
             && hdr.time <= mtp
@@ -208,7 +209,7 @@ impl HeaderChain {
             return Ok(());
         }
         // proof of work: the target is in range and the scrypt hash meets it
-        if !pow::check_pow(p, &hdr.serialize(), hdr.bits) {
+        if !work_checked && !pow::check_pow(p, &hdr.serialize(), hdr.bits) {
             return Err(SpvError::Invalid("a header does not have enough proof of work".into()));
         }
         // the target obeys the retarget rule, where we have the older headers to apply it
@@ -238,6 +239,19 @@ impl HeaderChain {
     /// Adds headers in order. The headers before a bad one stay added. A header whose parent we do not have
     /// (or that forks below our checkpoint) is an error.
     pub fn add_headers(&mut self, headers: &[BlockHeader], now: u32) -> Result<ChainUpdate, SpvError> {
+        self.add(headers, now, false)
+    }
+
+    /// `add_headers` for the many headers saved by an earlier run. They pass the same checks, but the slow one, the proof of
+    /// work, runs on several processor cores at once, so that dexd starts sooner.
+    pub fn add_saved_headers(&mut self, headers: &[BlockHeader], now: u32) -> Result<(), SpvError> {
+        let good = leading_with_work(self.params, headers);
+        self.add(&headers[..good], now, true)?;
+        // the first bad one is refused in the ordinary way, and nothing after it is added
+        self.add(&headers[good..], now, false).map(drop)
+    }
+
+    fn add(&mut self, headers: &[BlockHeader], now: u32, work_checked: bool) -> Result<ChainUpdate, SpvError> {
         let old_tip = self.tip_hash();
         let mut update = ChainUpdate::default();
         let mut failure = None;
@@ -254,7 +268,7 @@ impl HeaderChain {
                 failure = Some(SpvError::Invalid("a header does not connect to any header we know".into()));
                 break;
             };
-            if let Err(e) = self.validate(hdr, &hdr.prev, now) {
+            if let Err(e) = self.validate(hdr, &hdr.prev, now, work_checked) {
                 failure = Some(e);
                 break;
             }
@@ -364,6 +378,28 @@ impl HeaderChain {
         branch.reverse();
         self.best.extend(branch);
     }
+}
+
+/// How many headers at the front have enough proof of work, checked on several threads. None are claimed for chains without
+/// proof of work: there is nothing to check there.
+fn leading_with_work(p: &ChainParams, headers: &[BlockHeader]) -> usize {
+    if p.pow.is_none() || headers.is_empty() {
+        return 0;
+    }
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    let size = headers.len().div_ceil(threads);
+    std::thread::scope(|s| {
+        let parts: Vec<_> = headers.chunks(size).map(|part| (part.len(), s.spawn(move || part.iter().take_while(|h| pow::check_pow(p, &h.serialize(), h.bits)).count()))).collect();
+        let mut good = 0;
+        for (len, part) in parts {
+            let n = part.join().unwrap_or(0);
+            good += n;
+            if n < len {
+                break;
+            }
+        }
+        good
+    })
 }
 
 #[cfg(test)]
@@ -502,6 +538,35 @@ mod tests {
         assert_eq!(c.tip_hash(), b.hash());
         // bits easier than the chain limit are refused whatever the hash
         assert!(c.add_headers(&[mined(p, &b.hash(), 1_200, 0x2100_ffff, false)], NOW).is_err());
+    }
+
+    #[test]
+    fn saved_headers_are_checked_as_strictly_as_new_ones() {
+        let p = params(CoinId::Ltc, Network::Regtest).unwrap();
+        let bits = p.pow_limit_bits;
+        let mut prev = [7; 32];
+        let mut hs = Vec::new();
+        for i in 0..40 {
+            hs.push(mined(p, &prev, 1_000 + i * 100, bits, true));
+            prev = hs.last().unwrap().hash();
+        }
+        let mut c = HeaderChain::new(p, 0, [7; 32]);
+        c.add_saved_headers(&hs, NOW).unwrap();
+        assert_eq!((c.tip_height(), c.tip_hash()), (40, prev));
+        // wherever one without enough work stands, it and all after it are left out
+        for bad in [0, 1, 17, 39] {
+            let mut damaged = hs.clone();
+            damaged[bad] = mined(p, &hs[bad].prev, hs[bad].time, bits, false);
+            let mut c = HeaderChain::new(p, 0, [7; 32]);
+            assert!(c.add_saved_headers(&damaged, NOW).is_err());
+            assert_eq!(c.tip_height(), bad as u32);
+        }
+        // enough work, but not the difficulty the chain requires
+        let mut c = HeaderChain::new(p, 0, [7; 32]);
+        let harder = mined(p, &hs[0].hash(), 1_100, 0x2070_0000, true);
+        assert!(c.add_saved_headers(&[hs[0].clone(), harder], NOW).is_err());
+        assert_eq!(c.tip_height(), 1);
+        assert_eq!(leading_with_work(p, &[]), 0);
     }
 
     #[test]

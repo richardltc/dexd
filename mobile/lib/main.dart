@@ -104,6 +104,10 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
   /// Why there are none, as the core reports it.
   String? _peersProblem;
   Timer? _peersTimer;
+
+  /// After opening the app the other dexds send their offers within seconds: asked for more often until they are here.
+  Timer? _soonTimer;
+  DateTime _openedAt = DateTime.now();
   bool _askingPeers = false;
   /// Swaps this phone has run, newest first, as its own engine reports them.
   final _swaps = ValueNotifier<List<Swap>>(const []);
@@ -162,6 +166,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _peersTimer?.cancel();
+    _soonTimer?.cancel();
     _stopChains?.cancel();
     _swaps.dispose();
     _lookingForOffers?.cancel();
@@ -185,6 +190,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       _stopChains?.cancel();
       if (_inBackground) {
         _inBackground = false;
+        _openedAt = DateTime.now();
         unawaited(_askPeers());
       }
       final pausedAt = _pausedAt;
@@ -354,6 +360,10 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       });
     } finally {
       _askingPeers = false;
+      _soonTimer?.cancel();
+      if (mounted && _offers.isEmpty && DateTime.now().difference(_openedAt).inSeconds < 30) {
+        _soonTimer = Timer(const Duration(seconds: 1), _askPeers);
+      }
     }
   }
 

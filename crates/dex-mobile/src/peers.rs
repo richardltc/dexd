@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use dex_node::PAIRS;
 use dex_node::{Node, NodeSettings};
 use dex_store::Store;
 use dex_types::{CoinId, Network};
@@ -28,7 +29,6 @@ const WATCHERS: [&str; 2] = [
     "/ip4/172.237.100.109/tcp/7651/p2p/12D3KooWCQhL3Mb41r2ezwEgaLh9oPykn2gWzSJ6XUyqgvjSpta7",
     "/ip4/152.53.111.201/tcp/7651/p2p/12D3KooWMmtCqcTTqc1ZLs9ssHk41kSubL9TUuoFXf8zGp7NvV6N",
 ];
-const PAIRS: [&str; 6] = ["BTC-DIVI", "BTC-LTC", "BTC-RDD", "DIVI-LTC", "DIVI-RDD", "LTC-RDD"];
 
 /// An offer as the app shows it. Amounts are text, so none is too large for the app's numbers.
 #[derive(Debug, Serialize)]
@@ -209,15 +209,7 @@ fn start(dir: &Path, network: Network) -> Result<Running, String> {
     runtime.block_on(node.start_swaps());
     runtime.spawn(async move {
         follow.start_orders().await;
-        // asking for a pair's offers needs someone to ask
-        while follow.net_info().await.is_ok_and(|i| i.peers.is_empty()) {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-        for pair in PAIRS {
-            if let Err(e) = follow.book_watch(pair.to_string()).await {
-                tracing::debug!("cannot watch {pair}: {}", e.message);
-            }
-        }
+        follow.follow_offers(&PAIRS).await;
     });
     Ok(Running { runtime, node, started: std::time::Instant::now() })
 }

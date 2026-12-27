@@ -517,7 +517,7 @@ fn chain_from(params: &'static ChainParams, base_height: u32, base_hash: Hash32,
         let n = saved.len();
         // every saved header is checked again as if a peer had sent it
         for batch in saved.chunks(2000) {
-            if let Err(e) = chain.add_headers(batch, now_secs()) {
+            if let Err(e) = chain.add_saved_headers(batch, now_secs()) {
                 tracing::warn!("{}: saved headers stop being valid ({e}); the rest is downloaded again", params.coin.ticker());
                 break;
             }
