@@ -42,7 +42,7 @@ Rate? suggestedRate(Iterable<MarketOrder> offers, String send, String get) {
 
 /// Someone's offers that make one swap possible now: send [send], get [get].
 class SwapOption {
-  const SwapOption(this.send, this.get, this.count, this.units, this.best);
+  const SwapOption(this.send, this.get, this.count, this.units, this.best, this.least);
 
   final String send;
   final String get;
@@ -53,6 +53,9 @@ class SwapOption {
 
   /// The offer that gives the most for what is sent.
   final MarketOrder best;
+
+  /// The least of [send] that any of them takes.
+  final BigInt least;
 
   String get rate => rateWords(best.giveUnits, best.getUnits, send, get);
 }
@@ -65,7 +68,8 @@ List<SwapOption> swapOptions(Iterable<MarketOrder> offers, String first) {
     final key = (o.getCoin, o.giveCoin);
     final had = found[key];
     final better = had == null || o.giveUnits * had.best.getUnits > had.best.giveUnits * o.getUnits;
-    found[key] = SwapOption(o.getCoin, o.giveCoin, (had?.count ?? 0) + 1, (had?.units ?? BigInt.zero) + o.giveUnits, better ? o : had.best);
+    found[key] = SwapOption(o.getCoin, o.giveCoin, (had?.count ?? 0) + 1, (had?.units ?? BigInt.zero) + o.giveUnits,
+        better ? o : had.best, had == null || o.leastGetUnits < had.least ? o.leastGetUnits : had.least);
   }
   final all = found.values.toList();
   all.sort((a, b) {
@@ -74,6 +78,12 @@ List<SwapOption> swapOptions(Iterable<MarketOrder> offers, String first) {
   });
   return all;
 }
+
+/// The offers that give [get] for [send], the best rate first.
+List<MarketOrder> offersToTake(Iterable<MarketOrder> offers, String send, String get) => [
+      for (final o in offers)
+        if (o.giveCoin == get && o.getCoin == send && o.giveUnits > BigInt.zero && o.getUnits > BigInt.zero) o,
+    ]..sort((a, b) => (b.giveUnits * a.getUnits).compareTo(a.giveUnits * b.getUnits));
 
 /// "1 DIVI = 109.5 RDD" for getting [num] of [get] for [den] of [send], turned round so the figure is not below 1. Shown
 /// to six figures.
@@ -102,6 +112,19 @@ String quoteNote(BigInt typed, BigInt give, BigInt get, BigInt arrives, String s
   final rate = 'About ${formatUnits(arrives)} $receive arrives in your wallet, after the network fee. ${rateWords(get, give, send, receive)}.';
   if (give >= typed) return rate;
   return 'Uses ${formatUnits(give)} of your ${formatUnits(typed)} $send. $rate';
+}
+
+/// The least to send in an offer of [send] for [get] (any two amounts at its rate), so that both coins are over the least
+/// a swap may be for. Null when that is not known, or there is none.
+BigInt? leastToSend(BigInt send, BigInt get, BigInt? leastSend, BigInt? leastGet) {
+  if (leastSend == null || leastGet == null || send <= BigInt.zero || get <= BigInt.zero) return null;
+  final other = (leastGet * send + get - BigInt.one) ~/ get;
+  final least = other > leastSend ? other : leastSend;
+  if (least <= BigInt.zero) return null;
+  // rounded up to four figures, so that it reads easily and is always enough
+  final digits = least.toString().length;
+  final step = BigInt.from(10).pow(digits > 4 ? digits - 4 : 0);
+  return (least + step - BigInt.one) ~/ step * step;
 }
 
 /// Rounds a SUGGESTED amount so it reads easily: whole coins from 100, two decimals from 1, four figures below that.

@@ -75,14 +75,33 @@ void main() {
     await tester.pumpWidget(const DexMobileApp());
     await until('the wallet to be found', () => shows('Unlock'));
     await picture('locked');
-    await tester.tap(find.text('Wallet'));
+    // typed first, unlocked when it is needed: it goes on from there, with what was typed still there
+    await tester.tap(find.text('Swap'));
     await live();
-    await tester.tap(find.textContaining('Unlock').first);
+    await tester.tap(find.text('Set my rate'));
     await live();
+    await tester.enterText(find.byType(TextField).at(0), '1');
+    await tester.enterText(find.byType(TextField).at(1), '2');
+    await live();
+    await tester.scrollUntilVisible(find.text('Create offer'), 150, scrollable: find.byType(Scrollable).first);
+    await live();
+    await tester.tap(find.text('Create offer'));
+    await live();
+    expect(shows('Unlock wallet'), isTrue);
     await tester.enterText(find.byType(TextField).last, _password);
     await tester.tap(find.widgetWithText(FilledButton, 'Unlock').last);
+    await until('the review after unlocking', () => shows('Review offer'));
+    await picture('unlocked');
+    await tester.tap(find.text('Not now'));
     await live();
-    await tester.tap(find.text('Swap'));
+    await tester.drag(find.byType(Scrollable).first, const Offset(0, 1500));
+    await live();
+    expect([for (final i in [0, 1]) tester.widget<TextField>(find.byType(TextField).at(i)).controller!.text], ['1', '2']);
+    await tester.enterText(find.byType(TextField).at(0), '');
+    await tester.enterText(find.byType(TextField).at(1), '');
+    await tester.drag(find.byType(Scrollable).first, const Offset(0, 1500));
+    await live();
+    await tester.tap(find.text('Swap now'));
     await until('the button for test coins', () => shows('Get test coins'));
     await tester.tap(find.text('Get test coins'));
     await until('the test coins', () => shows('Your balance: ') && !shows('Your balance: 0 '), secs: 240);
@@ -101,6 +120,17 @@ void main() {
     await until('the offer', () => shows('Available: '));
     // half of what is free, by its button: less than half of the balance, as the network fee comes off first
     await until('the share buttons', () => shows('100% is '));
+    // one offer picked from the list: it fills in what that offer takes
+    expect(shows('Minimum: '), isTrue);
+    await tester.scrollUntilVisible(find.text('Pick').first, 150, scrollable: list);
+    await live();
+    await picture('offers');
+    await tester.tap(find.text('Pick').first);
+    await live(1000);
+    expect(tester.widget<TextField>(find.byType(TextField).first).controller!.text, isNotEmpty);
+    await until('what the picked offer gives', () => tester.widget<TextField>(find.byType(TextField).at(1)).controller!.text.isNotEmpty);
+    expect(find.text('Picked', skipOffstage: false), findsOneWidget);
+    await picture('picked');
     await tester.tap(find.text('50%'));
     await live();
     expect(shows('50% of the '), isTrue);

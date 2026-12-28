@@ -434,6 +434,7 @@ details.why p { margin: .35rem 0 0; }
 .qs-more p { margin: .35rem 0; }
 .qs-more .alert { margin: .5rem 0; }
 .qs-quote-grid .qs-arrives { font-size: 1.05rem; }
+.qs-meta.low { color: var(--warn); font-weight: 600; }
 .qs-meta button { margin-left: .35rem; }
 .qs-basis { font-size: .85rem; }
 .qs-rate button, .qs-basis button { margin-left: .35rem; }

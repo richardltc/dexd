@@ -106,7 +106,7 @@ void main() {
     await show(tester);
     // someone who gives DIVI for RDD is a chance to send RDD and get DIVI
     expect(find.text('Send RDD, get DIVI'), findsOneWidget);
-    expect(find.text('Up to 15 DIVI'), findsOneWidget);
+    expect(find.text('Up to 15 DIVI, from 550 RDD'), findsOneWidget);
     await tester.tap(find.widgetWithText(FilledButton, 'Swap'));
     await tester.tap(find.text('Get DIVI')); // there is no DIVI in the wallet
     expect(asked, ['swap RDD DIVI', 'receive DIVI']);

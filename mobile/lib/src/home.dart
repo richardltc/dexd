@@ -290,8 +290,8 @@ class HomeTab extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text('Send ${o.send}, get ${o.get}', style: tt.bodyMedium?.copyWith(fontWeight: FontWeight.w700)),
-                    Text('Up to ${formatUnits(o.units)} ${o.get}', style: grey),
-                    Text(o.rate, style: grey),
+                    Text('Up to ${formatUnits(o.units)} ${o.get}, from ${formatUnits(o.least)} ${o.send}', style: grey),
+                    Text(o.count == 1 ? o.rate : 'Best rate: ${o.rate}', style: grey),
                   ],
                 ),
               ),

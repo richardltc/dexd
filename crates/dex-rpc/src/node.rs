@@ -350,8 +350,8 @@ impl BookRpcServer for Arc<RpcApi> {
 
 #[async_trait]
 impl SwapRpcServer for Arc<RpcApi> {
-    async fn quote(&self, give: String, get: String) -> RpcResult<Quote> {
-        self.node.swap_quote(give, get).await.map_err(rpc_err)
+    async fn quote(&self, give: String, get: String, order_id: Option<String>) -> RpcResult<Quote> {
+        self.node.swap_quote_as(give, get, order_id, false).await.map_err(rpc_err)
     }
 
     async fn start(&self, quote_id: String) -> RpcResult<StartResult> {

@@ -180,8 +180,10 @@ pub trait SwapRpc {
     /// `give: "1.5 LTC", get: "RDD"` (how much RDD do I get for 1.5 LTC?) or `give: "LTC", get: "200 RDD"` (how much
     /// LTC does 200 RDD cost?). Rounding is always in your favour. The quote is good for 60 seconds, once. Nothing is
     /// locked by asking.
+    ///
+    /// `order_id` (optional) asks about that one offer only, instead of the best ones.
     #[method(name = "quote")]
-    async fn quote(&self, give: String, get: String) -> RpcResult<Quote>;
+    async fn quote(&self, give: String, get: String, order_id: Option<String>) -> RpcResult<Quote>;
 
     /// Starts the swaps of a quote. Checks that the wallet is unlocked and backed up, that you hold enough, that both
     /// coins are in sync and that the orders are still there. Follow progress with `swap.status` or `swaps.events`.

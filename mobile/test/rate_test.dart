@@ -64,6 +64,31 @@ void main() {
     expect(all.first.count, 2);
     expect(all.first.units, coins('14'));
     expect(all.first.rate, '1 DIVI = 110 RDD');
+    expect(all.first.least, coins('440'));
     expect(swapOptions(const [], 'RDD'), isEmpty);
+  });
+
+  test('the least to send covers the fees of both coins, and is never rounded down', () {
+    final (rdd, divi) = (coins('1.15'), coins('0.115'));
+    expect(leastToSend(coins('1000'), coins('10'), rdd, divi), coins('11.5')); // 0.115 DIVI at 100 RDD each
+    expect(leastToSend(coins('10'), coins('1000'), divi, rdd), coins('0.115'));
+    expect(leastToSend(coins('3'), coins('7'), BigInt.one, coins('1')), coins('0.4286'));
+    expect(leastToSend(coins('1'), coins('1'), null, divi), isNull);
+    expect(leastToSend(coins('1'), BigInt.zero, rdd, divi), isNull);
+    expect(leastToSend(coins('1'), coins('1'), BigInt.zero, BigInt.zero), isNull);
+  });
+
+  test('each offer says what it takes, and a renewed one is still the same offer', () {
+    MarketOrder divi(String id, String give, String get, [String? least]) => MarketOrder(
+        orderId: id, pair: 'DIVI-RDD', giveCoin: 'DIVI', giveUnits: coins(give), getCoin: 'RDD', getUnits: coins(get), expiresAt: 0,
+        leastGiveUnits: least == null ? null : coins('1'), leastGetUnits: least == null ? null : coins(least));
+    // as a tester met them: 105 is the best rate, but 228 RDD is the least that anyone takes
+    final list = offersToTake([divi('small', '2', '228'), divi('big', '10', '1050'), divi('part', '20', '2400', '120'), offer('RDD', '5', 'DIVI', '1')], 'RDD', 'DIVI');
+    expect([for (final o in list) o.orderId], ['big', 'small', 'part']);
+    expect([for (final o in list) o.whole], [true, true, false]);
+    expect((list[1].fits(coins('220')), list[1].fits(coins('228')), list[1].fits(coins('230'))), (false, true, false));
+    expect((list[2].fits(coins('119')), list[2].fits(coins('120')), list[2].fits(coins('2400'))), (false, true, true));
+    expect(divi('new', '2', '228').sameTerms(list[1]), isTrue);
+    expect(divi('new', '2', '229').sameTerms(list[1]), isFalse);
   });
 }

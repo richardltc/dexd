@@ -75,7 +75,7 @@ async fn state(node: &Arc<Node>) -> Result<Value, DexError> {
         }
         let read = if shown { node.wallet_scan_percent(id) } else { None };
         let offerable = if shown { node.offerable(id) } else { None };
-        coins.push(json!({ "coin": c.coin, "offerable_units": offerable, "claim_fee_units": node.claim_fee(id), "state": c.state, "height": c.verified_height, "time": time(c.verified_height), "reading_percent": read, "peers_disagree": c.swaps_paused }));
+        coins.push(json!({ "coin": c.coin, "offerable_units": offerable, "claim_fee_units": node.claim_fee(id), "least_units": node.least_trade(id), "state": c.state, "height": c.verified_height, "time": time(c.verified_height), "reading_percent": read, "peers_disagree": c.swaps_paused }));
     }
     Ok(json!({ "unlocked": unlocked, "balances": balances, "coins": coins, "transactions": transactions, "swaps": node.swaps_list()?, "offers": node.orders_list() }))
 }
@@ -146,7 +146,7 @@ async fn answer(node: Arc<Node>, method: String, p: Params) -> Result<Value, Dex
         "app.state" => state(&node).await,
         "coins.list" => value(node.coins_list()),
         // never the other way round: a phone that locked second could lose its coins by being off
-        "swap.quote" => value(node.swap_quote_as(p.give, p.get, true).await?),
+        "swap.quote" => value(node.swap_quote_as(p.give, p.get, Some(p.order_id).filter(|o| !o.is_empty()), true).await?),
         "swap.start" => value(node.swap_start_as(p.quote_id, true).await?),
         // our own offers. Whoever takes one, this phone locks first, once two watchers hold its refund (`WatchSettings::always`)
         "offers.plan" => value(node.offer_plan(&p.give, &p.get, p.parts)?),

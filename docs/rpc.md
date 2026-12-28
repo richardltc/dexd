@@ -239,7 +239,7 @@ Peer settings in `dexd.toml` `[p2p]`: `bootstrap` (addresses to connect to first
 ## The easy way to trade: `swap.*`
 | Method | Params | Result |
 |---|---|---|
-| `swap.quote` | `give`, `get` | A quote. Give an amount for exactly one side: `give: "1.5 LTC", get: "RDD"` (how much RDD for 1.5 LTC?) or `give: "LTC", get: "200 RDD"` (what does 200 RDD cost in LTC?). Nothing is locked. |
+| `swap.quote` | `give`, `get`, `order_id?` | A quote. With `order_id`, from that one offer instead of the best ones. Give an amount for exactly one side: `give: "1.5 LTC", get: "RDD"` (how much RDD for 1.5 LTC?) or `give: "LTC", get: "200 RDD"` (what does 200 RDD cost in LTC?). Nothing is locked. |
 | `swap.start` | `quote_id` | `{swaps: SwapInfo[], warnings: []}`. Starts the quote's swaps. |
 | `swap.status` | `swap_id` | `SwapInfo` (the same as `swaps.get`). Follow progress with it, or with `swaps.events`. |
 

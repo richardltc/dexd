@@ -179,7 +179,16 @@ async fn run_swap(over_p2p: bool, from_order: bool, restart: bool, stay_locked: 
             let by_give = taker.swap_quote("10 RDD".into(), "LTC".into()).await.unwrap();
             assert_eq!(by_give.get, "2.0 LTC");
             assert_eq!(taker.swap_quote("20 RDD".into(), "LTC".into()).await.unwrap().get, "2.0 LTC", "the order holds only 2 LTC");
-            assert_eq!(taker.swap_quote("1 RDD".into(), "LTC".into()).await.unwrap_err().code, dex_types::ErrorCode::NotEnoughLiquidity, "0.2 LTC is under the order's minimum of 0.5");
+            let small = taker.swap_quote("1 RDD".into(), "LTC".into()).await.unwrap_err();
+            assert_eq!(small.code, dex_types::ErrorCode::NotEnoughLiquidity, "0.2 LTC is under the order's minimum of 0.5");
+            assert!(small.message.contains("the smallest takes 2.5 RDD"), "{}", small.message);
+            // the list says the same least, and one offer can be asked for by itself
+            let seen = taker.live_offers("LTC-RDD").into_iter().find(|o| o.order_id == order.order_id).unwrap();
+            assert_eq!((seen.get_units, seen.least_get_units, seen.least_give_units), (1_000_000_000, 250_000_000, 50_000_000));
+            let one = taker.swap_quote_as("2.5 RDD".into(), "LTC".into(), Some(order.order_id.clone()), false).await.unwrap();
+            assert_eq!((one.get.as_str(), one.fills[0].order_id == order.order_id), ("0.5 LTC", true));
+            let gone = taker.swap_quote_as("2.5 RDD".into(), "LTC".into(), Some("00".repeat(32)), false).await.unwrap_err();
+            assert_eq!(gone.code, dex_types::ErrorCode::NotEnoughLiquidity);
             let started = taker.swap_start(q.quote_id.clone()).await.unwrap();
             assert_eq!(started.swaps.len(), 1);
             assert_eq!(taker.swap_start(q.quote_id).await.unwrap_err().code, dex_types::ErrorCode::QuoteExpired);

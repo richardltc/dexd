@@ -2644,6 +2644,7 @@ async function viewQuickSwap() {
   const fromAmt = h("input", { class: "qs-input num", type: "text", inputmode: "decimal", placeholder: "0.0", "aria-label": "Amount to send" });
   const toAmt = h("input", { class: "qs-input num", type: "text", inputmode: "decimal", placeholder: "Quoted automatically", "aria-label": "Amount to receive" });
   const fromMeta = h("p", { class: "qs-meta num" }, "Loading balance…");
+  const fromLeast = h("p", { class: "qs-meta num", hidden: true }); // the least that can be sent, always in sight
   const toMeta = h("p", { class: "qs-meta num" }, "Loading available offers…");
   const fillNote = h("p", { class: "qs-meta", hidden: true }, "Filled in at the usual rate. Change it if you like.");
   const arrives = h("p", { class: "qs-meta num", hidden: true }); // what is left of "You get" after the network fee
@@ -2654,6 +2655,8 @@ async function viewQuickSwap() {
   const cta = h("button", { type: "button", class: "qs-cta" }, "Review swap");
   const noneBox = h("div", { role: "status" }); // "nobody offers this right now", where it cannot be missed
   const optionsBox = h("section", { class: "card qs-more" }); // Swap now: what else can be had for the coin being sent
+  const takeBox = h("section", { class: "card qs-more", hidden: true }); // Swap now: each offer for the coins chosen, to pick one
+  let picked = null; // the offer picked there
   const rateBox = h("section", { class: "card qs-more" }); // Set my rate: the usual rate, and yours
   const partsOn = h("input", { type: "checkbox", id: "qs-parts", checked: true });
   const partsNote = h("p", { class: "muted qs-basis", "aria-live": "polite" });
@@ -2695,6 +2698,8 @@ async function viewQuickSwap() {
     drawQuote();
     fillGet(false);
     showShares();
+    drawLeast();
+    drawTake();
     drawRate();
     drawParts();
   }
@@ -2831,6 +2836,90 @@ async function viewQuickSwap() {
       units: BigInt((isBase ? v.offered_quote_units : v.offered_base_units) ?? 0),
     };
   }
+  /** What taking the offer `o` of `x` (from `offersFor`) means, in smallest units: `send` for `get` for all of it, `least` for
+   * the smallest part. null when network fees would eat even the whole offer, so that it cannot be taken. */
+  function terms(o, x) {
+    const v = books.get(pairOf(x.from, x.to)), price = toScaled(o.price), ONE = 100000000n;
+    const pow = (c) => 10n ** BigInt(8 - (DECIMALS[c] ?? 8));
+    const all = BigInt(o.base_amount_units) * pow(x.base);
+    if (!price || !all) return null;
+    const max = (...n) => n.reduce((a, b) => (a > b ? a : b));
+    const fromQuote = (BigInt(v?.least_quote_units ?? 0) * pow(x.quoteCoin) * ONE + price - 1n) / price;
+    const small = max(BigInt(o.min_base_amount_units) * pow(x.base), BigInt(v?.least_base_units ?? 0) * pow(x.base), fromQuote);
+    if (small > all) return null;
+    const isBase = x.from === x.base;
+    const cost = (b) => (isBase ? b : (b * price + ONE - 1n) / ONE), gain = (b) => (isBase ? (b * price) / ONE : b);
+    return { id: o.order_id, send: cost(all), get: gain(all), least: cost(small), leastGet: gain(small), whole: small === all, price };
+  }
+  /** Other people's offers for the chosen swap that can be taken, best first. */
+  function takeable() {
+    const x = offersFor(fromCoin, toCoin);
+    return x ? x.rows.map((o) => terms(o, x)).filter(Boolean) : [];
+  }
+  /** The least that can be sent: what the smallest offer takes and gives, or for an offer of one's own what network fees allow
+   * at its rate (the usual one until both amounts are there), rounded up to four figures. null when not known. */
+  function leastSend() {
+    if (mode === "now") return takeable().reduce((a, t) => (!a || t.least < a.send ? { send: t.least, get: t.leastGet } : a), null);
+    const pair = pairOf(fromCoin, toCoin), v = books.get(pair), isBase = pair.split("-")[0] === fromCoin;
+    if (!v) return null;
+    const scaled = (units, c) => BigInt(units ?? 0) * 10n ** BigInt(8 - (DECIMALS[c] ?? 8));
+    const own = scaled(isBase ? v.least_base_units : v.least_quote_units, fromCoin), other = scaled(isBase ? v.least_quote_units : v.least_base_units, toCoin);
+    const send = toScaled(fromAmt.value), get = toScaled(toAmt.value);
+    const price = send && get ? offerPrice(send, get, isBase) : usualRate()?.price;
+    if (!price || price <= 0n) return null;
+    const ONE = 100000000n, needed = isBase ? (other * ONE + price - 1n) / price : (other * price + ONE - 1n) / ONE;
+    const least = needed > own ? needed : own;
+    if (least <= 0n) return null;
+    const step = 10n ** BigInt(Math.max(0, least.toString().length - 4));
+    return { send: ((least + step - 1n) / step) * step, get: null };
+  }
+  function drawLeast() {
+    const m = leastSend(), send = toScaled(fromAmt.value);
+    fromLeast.hidden = !m;
+    if (!m) return;
+    fromLeast.classList.toggle("low", Boolean(send && send < m.send));
+    const text = `Minimum: ${groupText(fmtScaled(m.send))} ${fromCoin}${m.get ? ` (gets ${groupText(fmtScaled(m.get))} ${toCoin})` : ""}`;
+    if (fromLeast.textContent !== text) fromLeast.textContent = text;
+  }
+  /** The offer picked from the list, if it is still there and the amount typed fits it. An offer that is renewed gets a new
+   * id, so one with the same terms is the same offer. */
+  function pickedOffer() {
+    if (!picked || mode !== "now") return null;
+    const all = takeable(), send = toScaled(fromAmt.value);
+    const same = all.find((t) => t.id === picked.id) ?? all.find((t) => t.send === picked.send && t.get === picked.get && t.least === picked.least);
+    return same && send && send >= same.least && send <= same.send ? same : null;
+  }
+  /** Picks one offer: fills in what it takes, unless what is typed fits it already. */
+  function pick(t) {
+    picked = t;
+    if (!pickedOffer()) {
+      fromAmt.value = fmtScaled(t.least);
+      toAmt.value = "";
+    }
+    amountChanged();
+    fromAmt.scrollIntoView({ block: "center" });
+    fromAmt.focus();
+  }
+  function drawTake() {
+    const all = mode === "now" ? takeable() : [];
+    takeBox.hidden = !all.length;
+    if (takeBox.hidden) return;
+    const x = offersFor(fromCoin, toCoin), mine = pickedOffer();
+    modeHint.textContent = mine ? "Takes the offer you picked" : "Takes best available offers";
+    const amount = (n, c) => `${groupText(fmtScaled(n))} ${c}`;
+    redrawIn(takeBox, [h("h2", {}, `${toCoin} you can get for ${fromCoin}`), h("ul", { class: "hm-list" }, all.slice(0, 8).map((t) => h("li", { class: "hm-route" },
+      h("span", { class: "hm-route-text num" }, h("strong", {}, `${amount(t.get, toCoin)} for ${amount(t.send, fromCoin)}`),
+        h("small", { class: "muted" }, `${rateWords(t.price, x.base, x.quoteCoin)} · ${t.whole ? "all of it, in one swap" : `or part of it, from ${amount(t.least, fromCoin)}`}`)),
+      mine?.id === t.id ? h("span", { class: "tag ok" }, "Picked")
+        : h("button", { type: "button", class: "secondary small", "data-offer": t.id, "aria-label": `Pick ${amount(t.get, toCoin)} for ${amount(t.send, fromCoin)}` }, "Pick")))),
+      all.length > 8 ? h("p", { class: "muted" }, `and ${all.length - 8} more`) : null].filter(Boolean));
+  }
+  // on the box, as redrawIn may keep the buttons that are there
+  takeBox.addEventListener("click", (e) => {
+    const t = takeable().find((o) => o.id === e.target.dataset?.offer);
+    if (t) pick(t);
+  });
+
   /** Nobody else offers the chosen swap, and that is known (not still loading, and there are others to hear from). */
   function nobody() {
     return !looking() && peerCount !== 0 && offersFor(fromCoin, toCoin)?.count === 0;
@@ -2873,7 +2962,7 @@ async function viewQuickSwap() {
     return h("li", { class: "hm-route" },
       h("span", { class: "hm-route-icons", "aria-hidden": "true" }, coinIcon(o.from, 24), "→", coinIcon(o.to, 24)),
       h("span", { class: "hm-route-text" }, h("strong", {}, `${o.from} → ${o.to}`),
-        h("small", { class: "muted num" }, best ? `${rateWords(toScaled(best.price), o.base, o.quoteCoin)} · ` : "", `up to ${roughUnits(o.units, o.to)} ${o.to}`)),
+        h("small", { class: "muted num" }, best ? `${rateWords(toScaled(best.price), o.base, o.quoteCoin)} at best · ` : "", `up to ${roughUnits(o.units, o.to)} ${o.to}`)),
       picked ? h("span", { class: "tag ok" }, "Chosen")
         : h("button", { type: "button", class: "secondary small", "aria-label": `Choose ${o.from} to ${o.to}`, onclick: () => choose(o.from, o.to) }, "Choose"));
   }
@@ -2998,6 +3087,8 @@ async function viewQuickSwap() {
     drawMeta();
     fillGet(false);
     showShares();
+    drawLeast();
+    drawTake();
     drawOptions();
     drawRate();
     drawParts();
@@ -3104,7 +3195,8 @@ async function viewQuickSwap() {
       cta.disabled = true;
       try {
         const params = send ? { give: `${send} ${fromCoin}`, get: toCoin } : { give: fromCoin, get: `${get} ${toCoin}` };
-        quote = await rpc("swap.quote", params);
+        const one = send ? pickedOffer() : null;
+        quote = await rpc("swap.quote", one ? { ...params, order_id: one.id } : params);
         drawQuote();
       } catch (e) {
         errorBoxSlot.replaceChildren(errorBox(e));
@@ -3153,6 +3245,7 @@ async function viewQuickSwap() {
         h("div", { class: "qs-card-label" }, "You send"),
         h("div", { class: "qs-row" }, h("div", { class: "qs-coin" }, fromIcon, fromSel), fromAmt),
         fromMeta,
+        fromLeast,
         shares),
       flipBtn,
       h("section", { class: "qs-card" },
@@ -3169,6 +3262,7 @@ async function viewQuickSwap() {
     cta,
     errorBoxSlot,
     quoteSlot,
+    takeBox,
     optionsBox,
     othersBox);
 

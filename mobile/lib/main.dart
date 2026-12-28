@@ -145,6 +145,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
   /// The most of each coin a swap or an offer can send.
   Map<String, BigInt> _free = const {};
   Map<String, BigInt> _claimFees = const {};
+  Map<String, BigInt> _least = const {};
   Map<String, BigInt> _pendingBalances = const {};
   /// The last checked balance of each coin and when it was seen (seconds since 1970), to show while the wallet is
   /// locked. Display only: nothing spends from it.
@@ -356,6 +357,8 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
               getCoin: o['get_coin'] as String,
               getUnits: BigInt.parse(o['get_units'] as String),
               expiresAt: (o['expires_at'] as num).toInt(),
+              leastGiveUnits: BigInt.parse(o['least_give_units'] as String),
+              leastGetUnits: BigInt.parse(o['least_get_units'] as String),
             ),
         ];
       });
@@ -410,6 +413,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
         _confirmedBalances = view.balances;
         _free = view.free;
         _claimFees = view.claimFees;
+        _least = view.least;
         _pendingBalances = view.returning;
         _txHistory = withIncoming(view.history, _incoming.values.expand((rows) => rows));
         for (final MapEntry(key: ticker, value: total) in view.balances.entries) {
@@ -436,11 +440,14 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
 
   /// What starting a swap or putting up an offer needs: an unlocked wallet whose words were written down.
   Future<bool> _readyToSwap() async {
-    if (_walletWords == null) {
-      _say(_walletExists ? 'Unlock your wallet first.' : 'Create a wallet first.');
+    if (!_walletExists) {
+      _say('Create a wallet first.');
       setState(() => _tab = _walletTab);
       return false;
     }
+    // asked here, so that what was typed stays and the swap goes on afterwards
+    if (_walletWords == null) await _unlock();
+    if (!mounted || _walletWords == null) return false;
     if (!_backupConfirmed) {
       _say('Confirm your recovery words first. Without them, a lost phone means lost coins.');
       setState(() => _tab = _walletTab);
@@ -455,9 +462,9 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
     return mounted;
   }
 
-  Future<void> _startSwap(String give, String get) async {
+  Future<void> _startSwap(String give, String get, String? offer) async {
     if (!await _readyToSwap() || !mounted) return;
-    final started = await reviewSwap(context, give: give, get: get);
+    final started = await reviewSwap(context, give: give, get: get, offer: offer);
     if (started == null || started.isEmpty || !mounted) return;
     _swaps.value = [...started, ..._swaps.value];
     unawaited(_keepSwapping());
@@ -940,6 +947,12 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
     _applyUnlockedWords(core, words);
   }
 
+  /// Unlocks without leaving the screen: with a fingerprint or face if that is on, or else with the password.
+  Future<void> _unlock() async {
+    if (_biometricsEnabled) await _unlockWithBiometrics();
+    if (mounted && _walletWords == null) await _unlockWallet();
+  }
+
   Future<void> _unlockWallet() async {
     final core = DexRustCore.tryOpen();
     if (core == null || _walletPath == null) return;
@@ -1148,10 +1161,12 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
         balances: _confirmedBalances,
         free: _free,
         claimFees: _claimFees,
+        least: _least,
         checking: _busy,
         locked: _walletExists && _walletWords == null,
         lastBalances: _lastBalances,
         onOpenWallet: () => setState(() => _tab = _walletTab),
+        onUnlock: _unlock,
         onSwap: _startSwap,
         onOffer: _makeOffer,
         onTestCoins: _getTestCoins,
@@ -1262,10 +1277,12 @@ class _SwapTab extends StatefulWidget {
     required this.balances,
     required this.free,
     required this.claimFees,
+    required this.least,
     required this.checking,
     required this.locked,
     required this.lastBalances,
     required this.onOpenWallet,
+    required this.onUnlock,
     required this.onSwap,
     required this.onOffer,
     required this.onTestCoins,
@@ -1283,11 +1300,18 @@ class _SwapTab extends StatefulWidget {
   /// The most of each coin that can be sent, for the share buttons and slider.
   final Map<String, BigInt> free;
   final Map<String, BigInt> claimFees;
+
+  /// The least of each coin that a swap may be for.
+  final Map<String, BigInt> least;
   final Set<String> checking;
   final bool locked;
   final Map<String, (BigInt, int)> lastBalances;
   final VoidCallback onOpenWallet;
-  final Future<void> Function(String give, String get) onSwap;
+  final Future<void> Function() onUnlock;
+
+  /// Reviews a swap: "228 RDD" for "DIVI", from one offer if its id is given.
+  final Future<void> Function(String give, String get, String? offer) onSwap;
+
   /// Puts up an offer: "10 DIVI" for "1000 RDD", and whether parts of it may be taken. Says whether it is up.
   final Future<bool> Function(String give, String get, bool parts) onOffer;
   final Future<void> Function(String coin) onTestCoins;
@@ -1347,6 +1371,33 @@ class _SwapTabState extends State<_SwapTab> {
     if (text != _toAmount.text) _toAmount.text = text;
   }
 
+  /// The offer picked from the list, and that offer now if it is still there and what is typed takes it. Without one, the
+  /// best offers are used.
+  MarketOrder? _picked;
+  MarketOrder? _pickedNow() {
+    final (picked, send) = (_picked, parseAmount(_fromAmount.text));
+    if (picked == null || send == null || _mode != _SwapMode.now) return null;
+    final here = offersToTake(widget.offers, _fromCoin, _toCoin);
+    final same = here.where((o) => o.orderId == picked.orderId).firstOrNull ?? here.where(picked.sameTerms).firstOrNull;
+    return same != null && same.fits(send) ? same : null;
+  }
+
+  /// Picks one offer: fills in what it takes, unless what is typed takes it already.
+  void _pick(MarketOrder o) {
+    final max = _maxSend();
+    if (max != null && max < o.leastGetUnits) {
+      final messages = ScaffoldMessenger.of(context)..hideCurrentSnackBar();
+      messages.showSnackBar(SnackBar(content: Text('This offer takes ${formatUnits(o.leastGetUnits)} $_fromCoin, and you have ${formatUnits(max)}.')));
+      return;
+    }
+    setState(() => _picked = o);
+    final send = parseAmount(_fromAmount.text);
+    if (send == null || !o.fits(send)) _fromAmount.text = formatUnits(o.leastGetUnits);
+    _keepQuote();
+    unawaited(_scroll.animateTo(0, duration: const Duration(milliseconds: 250), curve: Curves.easeOut));
+  }
+
+  final _scroll = ScrollController();
   Timer? _quoteTimer;
 
   /// What the quote shown (or being asked for) is for: the amount, the coins and the offers there are.
@@ -1365,7 +1416,8 @@ class _SwapTabState extends State<_SwapTab> {
       for (final o in widget.offers)
         if (o.giveCoin == to && o.getCoin == from) '${o.orderId}:${o.giveUnits}',
     ]..sort();
-    final key = send == null || ids.isEmpty ? '' : '$send $from $to ${ids.join(' ')}';
+    final one = _pickedNow()?.orderId;
+    final key = send == null || ids.isEmpty ? '' : '$send $from $to ${one ?? ids.join(' ')}';
     final again = _quoteFailed && DateTime.now().difference(_quoteAsked).inSeconds >= 15;
     if (key == _quoteFor && !again) return;
     _quoteTimer?.cancel();
@@ -1380,7 +1432,7 @@ class _SwapTabState extends State<_SwapTab> {
       var get = '';
       var failed = false;
       try {
-        final q = await callSwaps('swap.quote', {'give': '${formatUnits(send!)} $from', 'get': to}) as Map<String, dynamic>;
+        final q = await callSwaps('swap.quote', {'give': '${formatUnits(send!)} $from', 'get': to, 'order_id': ?one}) as Map<String, dynamic>;
         final gets = BigInt.from(q['get_units'] as int);
         get = formatUnits(gets);
         note = quoteNote(send, BigInt.from(q['give_units'] as int), gets, BigInt.from(q['receive_units'] as int), from, to);
@@ -1445,6 +1497,21 @@ class _SwapTabState extends State<_SwapTab> {
 
   void _retype() {
     if (_mode == _SwapMode.offer) setState(() {});
+  }
+
+  /// The least that can be sent: what the smallest offer takes and gives, or for an offer of one's own what network fees
+  /// allow at its rate (the usual one until both amounts are there).
+  (BigInt, BigInt?)? _leastSend(List<MarketOrder> matching) {
+    if (_mode == _SwapMode.now) {
+      if (matching.isEmpty) return null;
+      final o = matching.reduce((a, b) => b.leastGetUnits < a.leastGetUnits ? b : a);
+      return (o.leastGetUnits, o.leastGiveUnits);
+    }
+    final (send, get) = (parseAmount(_fromAmount.text), parseAmount(_toAmount.text));
+    final usual = send == null || get == null ? suggestedRate(widget.offers, _fromCoin, _toCoin) : null;
+    final (s, g) = send != null && get != null ? (send, get) : (usual?.den ?? BigInt.zero, usual?.num ?? BigInt.zero);
+    final least = leastToSend(s, g, widget.least[_fromCoin], widget.least[_toCoin]);
+    return least == null ? null : (least, null);
   }
 
   /// Under "You get" when setting a rate: what reaches the wallet, and a way to have the amount wanted arrive in full.
@@ -1565,7 +1632,7 @@ class _SwapTabState extends State<_SwapTab> {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text('${o.send} to ${o.get}', style: text.bodyMedium?.copyWith(fontWeight: FontWeight.w600)),
-                            Text('${o.rate} · up to ${formatUnits(o.units)} ${o.get}', style: small),
+                            Text('${o.rate}${o.count == 1 ? '' : ' at best'} · up to ${formatUnits(o.units)} ${o.get}, from ${formatUnits(o.least)} ${o.send}', style: small),
                           ],
                         ),
                       ),
@@ -1585,14 +1652,58 @@ class _SwapTabState extends State<_SwapTab> {
     );
   }
 
+  /// "Swap now": each offer for the coins chosen, with what it takes, to pick one.
+  Widget _toTake(List<MarketOrder> list, TextTheme text, TextStyle? small) {
+    final picked = _pickedNow();
+    return Card(
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text('$_toCoin you can get for $_fromCoin', style: text.titleSmall?.copyWith(fontWeight: FontWeight.w600)),
+            for (final o in list.take(8))
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '${formatUnits(o.giveUnits)} $_toCoin for ${formatUnits(o.getUnits)} $_fromCoin',
+                            style: text.bodyMedium?.copyWith(fontWeight: FontWeight.w600),
+                          ),
+                          Text(
+                            '${rateWords(o.giveUnits, o.getUnits, _fromCoin, _toCoin)} · ${o.whole ? 'all of it, in one swap' : 'or part of it, from ${formatUnits(o.leastGetUnits)} $_fromCoin'}',
+                            style: small,
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (o.orderId == picked?.orderId)
+                      Padding(padding: const EdgeInsets.symmetric(horizontal: 12), child: Text('Picked', style: small))
+                    else
+                      TextButton(
+                        onPressed: () => _pick(o),
+                        child: Text('Pick', semanticsLabel: 'Pick ${formatUnits(o.giveUnits)} $_toCoin for ${formatUnits(o.getUnits)} $_fromCoin'),
+                      ),
+                  ],
+                ),
+              ),
+            if (list.length > 8) Padding(padding: const EdgeInsets.only(top: 6), child: Text('and ${list.length - 8} more', style: small)),
+          ],
+        ),
+      ),
+    );
+  }
+
   /// "Set my rate": what other people offer on these two coins, best first.
   Widget _others(TextTheme text, TextStyle? small) {
-    List<MarketOrder> best(String give, String get) => widget.offers
-        .where((o) => o.giveCoin == give && o.getCoin == get && o.giveUnits > BigInt.zero && o.getUnits > BigInt.zero)
-        .toList()
-      ..sort((a, b) => (b.giveUnits * a.getUnits).compareTo(a.giveUnits * b.getUnits));
-    final same = best(_fromCoin, _toCoin);
-    final take = best(_toCoin, _fromCoin);
+    final same = offersToTake(widget.offers, _toCoin, _fromCoin);
+    final take = offersToTake(widget.offers, _fromCoin, _toCoin);
     List<Widget> rows(String title, List<MarketOrder> list) => [
           Padding(
             padding: const EdgeInsets.only(top: 8, bottom: 2),
@@ -1640,6 +1751,7 @@ class _SwapTabState extends State<_SwapTab> {
   @override
   void dispose() {
     _quoteTimer?.cancel();
+    _scroll.dispose();
     _fromAmount.dispose();
     _toAmount.dispose();
     super.dispose();
@@ -1710,7 +1822,7 @@ class _SwapTabState extends State<_SwapTab> {
         return;
       }
       FocusScope.of(context).unfocus();
-      unawaited(widget.onSwap('$sendText $_fromCoin', _toCoin));
+      unawaited(widget.onSwap('$sendText $_fromCoin', _toCoin, _pickedNow()?.orderId));
       return;
     }
     final getText = _toAmount.text.trim();
@@ -1739,9 +1851,7 @@ class _SwapTabState extends State<_SwapTab> {
     final textTheme = Theme.of(context).textTheme;
 
     // Offers where the maker gives `_toCoin` in exchange for `_fromCoin` (exact BigInt sum).
-    final matching = widget.offers
-        .where((o) => o.giveCoin == _toCoin && o.getCoin == _fromCoin)
-        .toList(growable: false);
+    final matching = offersToTake(widget.offers, _fromCoin, _toCoin);
     final availableToUnits = matching.fold<BigInt>(BigInt.zero, (sum, o) => sum + o.giveUnits);
     final smallStyle = textTheme.bodySmall?.copyWith(
       color: scheme.onSurfaceVariant,
@@ -1768,7 +1878,7 @@ class _SwapTabState extends State<_SwapTab> {
                         : 'Your balance: ${formatUnits(last.$1)} $_fromCoin ${_asOf(last.$2)}',
                 style: smallStyle,
               ),
-              InkWell(onTap: widget.onOpenWallet, child: Text('Unlock', style: linkStyle)),
+              InkWell(onTap: () => unawaited(widget.onUnlock()), child: Text('Unlock', style: linkStyle)),
             ],
           )
         : Wrap(
@@ -1805,9 +1915,12 @@ class _SwapTabState extends State<_SwapTab> {
     // nothing to take: said where it cannot be missed, and the button does not pretend otherwise
     final dark = Theme.of(context).brightness == Brightness.dark;
     final warnColor = dark ? const Color(0xFFF2C96B) : const Color(0xFF854D0E); // as on dexd's own page
+    final least = _leastSend(matching);
+    final sending = parseAmount(_fromAmount.text);
     final nobody = _mode == _SwapMode.now && !widget.looking && matching.isEmpty;
 
     return ListView(
+      controller: _scroll,
       padding: const EdgeInsets.all(16),
       children: [
         SegmentedButton<_SwapMode>(
@@ -1826,7 +1939,17 @@ class _SwapTabState extends State<_SwapTab> {
               children: [
                 _CoinAmountCard(
                   label: 'You send',
-                  meta: fromMetaWidget,
+                  meta: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      fromMetaWidget,
+                      if (least != null)
+                        Text(
+                          'Minimum: ${formatUnits(least.$1)} $_fromCoin${least.$2 == null ? '' : ' (gets ${formatUnits(least.$2!)} $_toCoin)'}',
+                          style: sending != null && sending < least.$1 ? smallStyle?.copyWith(color: warnColor, fontWeight: FontWeight.w600) : smallStyle,
+                        ),
+                    ],
+                  ),
                   coin: _fromCoin,
                   controller: _fromAmount,
                   hint: '0.0',
@@ -1839,7 +1962,7 @@ class _SwapTabState extends State<_SwapTab> {
                       ? Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Semantics(liveRegion: true, child: Text(_quoteNote ?? 'Enter what you send to see what you get.', style: smallStyle)),
+                            Semantics(liveRegion: true, child: Text(_quoteNote ?? 'Enter what you send to see what you get, or pick an offer below.', style: _quoteFailed ? smallStyle?.copyWith(color: warnColor) : smallStyle)),
                             toMetaWidget,
                           ],
                         )
@@ -1976,6 +2099,7 @@ class _SwapTabState extends State<_SwapTab> {
           child: Text(_mode == _SwapMode.offer ? 'Create offer' : nobody ? 'No offers to take' : 'Review swap'),
         ),
         const SizedBox(height: 16),
+        if (_mode == _SwapMode.now && matching.isNotEmpty) ...[_toTake(matching, textTheme, smallStyle), const SizedBox(height: 12)],
         _mode == _SwapMode.now ? _options(textTheme, smallStyle) : _others(textTheme, smallStyle),
       ],
     );

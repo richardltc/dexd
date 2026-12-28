@@ -651,7 +651,7 @@
     {
       "name": "swap.quote",
       "summary": "Prices a swap from the best orders in the book (up to 3).",
-      "description": "Prices a swap from the best orders in the book (up to 3). Give an amount for exactly one side: `give: \"1.5 LTC\", get: \"RDD\"` (how much RDD do I get for 1.5 LTC?) or `give: \"LTC\", get: \"200 RDD\"` (how much LTC does 200 RDD cost?). Rounding is always in your favour. The quote is good for 60 seconds, once. Nothing is locked by asking.",
+      "description": "Prices a swap from the best orders in the book (up to 3). Give an amount for exactly one side: `give: \"1.5 LTC\", get: \"RDD\"` (how much RDD do I get for 1.5 LTC?) or `give: \"LTC\", get: \"200 RDD\"` (how much LTC does 200 RDD cost?). Rounding is always in your favour. The quote is good for 60 seconds, once. Nothing is locked by asking.  `order_id` (optional) asks about that one offer only, instead of the best ones.",
       "paramStructure": "either",
       "params": [
         {
@@ -666,6 +666,20 @@
           "required": true,
           "schema": {
             "type": "string"
+          }
+        },
+        {
+          "name": "order_id",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       ],

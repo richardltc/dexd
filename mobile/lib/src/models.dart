@@ -38,7 +38,10 @@ class MarketOrder {
     required this.getCoin,
     required this.getUnits,
     required this.expiresAt,
-  });
+    BigInt? leastGiveUnits,
+    BigInt? leastGetUnits,
+  })  : leastGiveUnits = leastGiveUnits ?? giveUnits,
+        leastGetUnits = leastGetUnits ?? getUnits;
 
   final String orderId;
   final String pair;
@@ -47,6 +50,20 @@ class MarketOrder {
   final String getCoin;
   final BigInt getUnits;
   final int expiresAt;
+
+  /// The least of it that can be taken.
+  final BigInt leastGiveUnits;
+  final BigInt leastGetUnits;
+
+  /// It cannot be split.
+  bool get whole => leastGetUnits >= getUnits;
+
+  /// Sending [units] takes this offer, or a part of it.
+  bool fits(BigInt units) => units >= leastGetUnits && units <= getUnits;
+
+  /// The same offer: one that was renewed has a new id and the old terms.
+  bool sameTerms(MarketOrder o) =>
+      giveCoin == o.giveCoin && getCoin == o.getCoin && giveUnits == o.giveUnits && getUnits == o.getUnits && leastGetUnits == o.leastGetUnits;
 }
 
 /// Formats integer smallest-unit amounts as a plain decimal string (never uses `double`).

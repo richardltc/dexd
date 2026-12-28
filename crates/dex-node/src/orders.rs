@@ -158,21 +158,28 @@ pub struct LiveOffer {
     pub give_units: u64,
     pub get: CoinId,
     pub get_units: u64,
+    /// The least of it that can be taken, as the maker's two amounts. The same as the whole when it cannot be split.
+    pub least_give_units: u64,
+    pub least_get_units: u64,
     pub expires_at: u64,
 }
 
-fn live_offer(o: &SignedOrder, now: u64) -> Option<LiveOffer> {
+/// `least`: the least of the pair's first coin that may be taken (`Node::least_take`).
+fn live_offer(o: &SignedOrder, least: u64, now: u64) -> Option<LiveOffer> {
     if o.body.expires_at <= now {
         return None;
     }
     let (base, quote) = coins_of(o)?;
-    let take = o.body.base_amount;
-    let q = |r| price_of(o)?.quote_for_base(Amount(take), r).map(|a| a.0);
-    let (give, give_units, get, get_units) = match o.body.side {
-        Side::Sell => (base, take, quote, q(Rounding::Up)?),
-        Side::Buy => (quote, q(Rounding::Down)?, base, take),
+    let q = |take, r| price_of(o)?.quote_for_base(Amount(take), r).map(|a| a.0);
+    let (give, get) = if o.body.side == Side::Sell { (base, quote) } else { (quote, base) };
+    let amounts = |take| {
+        Some(match o.body.side {
+            Side::Sell => (take, q(take, Rounding::Up)?),
+            Side::Buy => (q(take, Rounding::Down)?, take),
+        })
     };
-    Some(LiveOffer { order_id: hex::encode(o.id()), pair: o.body.pair.clone(), give, give_units, get, get_units, expires_at: o.body.expires_at })
+    let ((give_units, get_units), (least_give_units, least_get_units)) = (amounts(o.body.base_amount)?, amounts(least)?);
+    Some(LiveOffer { order_id: hex::encode(o.id()), pair: o.body.pair.clone(), give, give_units, get, get_units, least_give_units, least_get_units, expires_at: o.body.expires_at })
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -848,11 +855,11 @@ impl Node {
         Ok(format!("No longer watching {pair}."))
     }
 
-    /// Every live offer on a pair, heard from peers (not ones only remembered from an earlier run).
+    /// Every live offer on a pair that can be taken, heard from peers (not ones only remembered from an earlier run).
     pub fn live_offers(&self, pair: &str) -> Vec<LiveOffer> {
         let book = lock(&self.orders.book);
         let (restored, now) = (book.restored_ids(), unix_now());
-        book.by_pair(pair, 1000).iter().filter(|o| !restored.contains(&o.id())).filter_map(|o| live_offer(o, now)).collect()
+        book.by_pair(pair, 1000).iter().filter(|o| !restored.contains(&o.id())).filter_map(|o| live_offer(o, self.least_take(o)?, now)).collect()
     }
 
     pub fn book_pairs(&self) -> Vec<BookPair> {
@@ -891,8 +898,7 @@ impl Node {
                 None => (None, None, None),
             },
         };
-        let least = |c: CoinId| if self.settings.network == dex_types::Network::Regtest { 0 } else { dex_chain::params(c, self.settings.network).map_or(0, |p| p.minimum_trade().0) };
-        let (least_base_units, least_quote_units) = parse_pair(&pair).map_or((0, 0), |(b, q)| (least(b), least(q)));
+        let (least_base_units, least_quote_units) = parse_pair(&pair).map_or((0, 0), |(b, q)| (self.least_trade(b), self.least_trade(q)));
         let now = unix_now();
         let alive: Vec<&SignedOrder> = all.iter().filter(|o| o.body.expires_at > now).collect();
         let ask_count = alive.iter().filter(|o| o.body.side == Side::Sell).count();
@@ -1117,6 +1123,15 @@ impl Node {
     /// The network fee expected for locking coins.
     pub(crate) fn fund_fee(&self, coin: CoinId) -> u64 {
         self.fee_per_kb(coin).0.saturating_mul(quote::FUND_SIZE) / 1000
+    }
+
+    /// The least of a coin that a trade may have, so that its network fees stay under a tenth of it. 0 where this is not
+    /// enforced (regtest).
+    pub fn least_trade(&self, coin: CoinId) -> u64 {
+        if self.settings.network == dex_types::Network::Regtest {
+            return 0;
+        }
+        dex_chain::params(coin, self.settings.network).map_or(0, |p| p.minimum_trade().0)
     }
 
     /// The network fee expected for collecting the coins of a swap. It comes out of what is received.
@@ -1356,13 +1371,13 @@ mod tests {
         let mut o = order(&node, 100_000_001, 1, 600);
         o.body.price_num = 1;
         o.body.price_den = 3;
-        let sell = live_offer(&o, unix_now()).expect("live");
+        let sell = live_offer(&o, o.body.min_base_amount, unix_now()).expect("live");
         assert_eq!((sell.give, sell.give_units, sell.get, sell.get_units), (CoinId::Ltc, 100_000_001, CoinId::Rdd, 33_333_334));
         // buying LTC with RDD: the maker gives the price rounded down
         o.body.side = Side::Buy;
-        let buy = live_offer(&o, unix_now()).expect("live");
+        let buy = live_offer(&o, o.body.min_base_amount, unix_now()).expect("live");
         assert_eq!((buy.give, buy.give_units, buy.get, buy.get_units), (CoinId::Rdd, 33_333_333, CoinId::Ltc, 100_000_001));
-        assert_eq!(live_offer(&o, o.body.expires_at), None, "an offer that has run out is not listed");
+        assert_eq!(live_offer(&o, o.body.min_base_amount, o.body.expires_at), None, "an offer that has run out is not listed");
     }
 
     #[tokio::test(flavor = "multi_thread")]

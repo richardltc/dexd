@@ -39,6 +39,9 @@ pub struct PeerOffer {
     pub give_units: String,
     pub get_coin: &'static str,
     pub get_units: String,
+    /// The least of it that can be taken: the same as the whole when it cannot be split.
+    pub least_give_units: String,
+    pub least_get_units: String,
     pub expires_at: u64,
 }
 
@@ -244,6 +247,8 @@ pub fn offers(dir: &Path, network: Network) -> Result<PeersResult, String> {
             give_units: o.give_units.to_string(),
             get_coin: o.get.ticker(),
             get_units: o.get_units.to_string(),
+            least_give_units: o.least_give_units.to_string(),
+            least_get_units: o.least_get_units.to_string(),
             expires_at: o.expires_at,
         }));
     }

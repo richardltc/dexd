@@ -206,13 +206,28 @@ pub(super) fn parse_side(text: &str, what: &str) -> Result<(CoinId, Option<Amoun
 }
 
 impl Node {
-    /// Prices a swap: give one coin, get another, one of the two amounts fixed.
-    pub async fn swap_quote(self: &Arc<Self>, give: String, get: String) -> Result<Quote, DexError> {
-        self.swap_quote_as(give, get, false).await
+    /// The least of the pair's first coin that may be taken of an offer: its own least, or more where network fees would eat
+    /// that (see `swaps_take`). `None` when the whole offer is too small to take.
+    pub(super) fn least_take(&self, o: &SignedOrder) -> Option<u64> {
+        let network = self.settings.network;
+        let mut least = o.body.min_base_amount;
+        if network != dex_types::Network::Regtest
+            && let Some((b, q)) = super::coins_of(o)
+            && let (Some(pb), Some(pq)) = (dex_chain::params(b, network), dex_chain::params(q, network))
+        {
+            least = least.max(super::least_base_for_trade(pb, pq, &price_of(o)?)?.0);
+        }
+        (least <= o.body.base_amount).then_some(least)
     }
 
-    /// `swap_quote`; with `lock_first`, one that `swap_start_as` would refuse for its size is refused here already.
-    pub async fn swap_quote_as(self: &Arc<Self>, give: String, get: String, lock_first: bool) -> Result<Quote, DexError> {
+    /// Prices a swap: give one coin, get another, one of the two amounts fixed.
+    pub async fn swap_quote(self: &Arc<Self>, give: String, get: String) -> Result<Quote, DexError> {
+        self.swap_quote_as(give, get, None, false).await
+    }
+
+    /// `swap_quote`, from the offer `only` if one is named, instead of the best ones; with `lock_first`, one that
+    /// `swap_start_as` would refuse for its size is refused here already.
+    pub async fn swap_quote_as(self: &Arc<Self>, give: String, get: String, only: Option<String>, lock_first: bool) -> Result<Quote, DexError> {
         let ((give_coin, give_amt), (get_coin, get_amt)) = (parse_side(&give, "give")?, parse_side(&get, "get")?);
         let target = match (give_amt, get_amt) {
             (Some(g), None) => Target::Give(g.0),
@@ -244,29 +259,27 @@ impl Node {
         if taken == Side::Buy {
             orders.reverse();
         }
-        // an offer's smallest part may be below what fees allow (see `swaps_take`): plan with the least we may take, and
+        if let Some(id) = only {
+            orders.retain(|o| hex::encode(o.id()) == id.trim());
+            if orders.is_empty() {
+                return Err(DexError::new(ErrorCode::NotEnoughLiquidity, "this offer is no longer there: choose another"));
+            }
+        }
         // leave out offers that are too small to take at all. `orders` is trimmed first, because a fill names its order
         // by position in this list.
-        let network = self.settings.network;
-        let min_take = |o: &SignedOrder| -> Option<u64> {
-            let mut min_base = o.body.min_base_amount;
-            if network != dex_types::Network::Regtest
-                && let Some((b, q)) = super::coins_of(o)
-                && let (Some(pb), Some(pq)) = (dex_chain::params(b, network), dex_chain::params(q, network))
-            {
-                min_base = min_base.max(super::least_base_for_trade(pb, pq, &price_of(o)?)?.0);
-            }
-            (min_base <= o.body.base_amount).then_some(min_base)
-        };
-        orders.retain(|o| price_of(o).is_some() && min_take(o).is_some());
-        let cands: Vec<Candidate> = orders.iter().filter_map(|o| Some(Candidate { base_amount: o.body.base_amount, min_base: min_take(o)?, price: price_of(o)? })).collect();
+        orders.retain(|o| price_of(o).is_some() && self.least_take(o).is_some());
+        let cands: Vec<Candidate> = orders.iter().filter_map(|o| Some(Candidate { base_amount: o.body.base_amount, min_base: self.least_take(o)?, price: price_of(o)? })).collect();
         let planned = plan(taken, &cands, target);
         if planned.fills.is_empty() {
+            // with a fixed Give, any offer whose least is reached could be used: so this is too little for all of them
             let least = match target {
-                Target::Give(_) => least_give(taken, &cands).map(|l| format!(": the smallest offer needs {} {give_coin}", Amount(l).format(give_coin.decimals()))),
+                Target::Give(_) => least_give(taken, &cands),
                 Target::Get(_) => None,
             };
-            return Err(DexError::new(ErrorCode::NotEnoughLiquidity, format!("no orders can fill {give} for {get} right now{}", least.unwrap_or_default())));
+            return Err(DexError::new(ErrorCode::NotEnoughLiquidity, match least {
+                Some(l) => format!("{give} is too little for the offers there are now: the smallest takes {} {give_coin}", Amount(l).format(give_coin.decimals())),
+                None => format!("no orders can fill {give} for {get} right now"),
+            }));
         }
         if lock_first {
             self.check_lock_first_size((give_coin, planned.give), (get_coin, planned.get))?;

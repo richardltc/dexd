@@ -140,7 +140,8 @@ String roughly(int seconds) {
 }
 
 /// Prices the swap, shows it, and starts it if the person agrees. Returns the swaps started.
-Future<List<Swap>?> reviewSwap(BuildContext context, {required String give, required String get, SwapCall call = callSwaps}) =>
+/// With [offer], from that one offer instead of the best ones.
+Future<List<Swap>?> reviewSwap(BuildContext context, {required String give, required String get, String? offer, SwapCall call = callSwaps}) =>
     showModalBottomSheet<List<Swap>>(
       context: context,
       showDragHandle: true,
@@ -148,14 +149,15 @@ Future<List<Swap>?> reviewSwap(BuildContext context, {required String give, requ
       // a swap being started must not be lost sight of by a tap beside the sheet
       isDismissible: false,
       enableDrag: false,
-      builder: (_) => _ReviewSheet(give: give, get: get, call: call),
+      builder: (_) => _ReviewSheet(give: give, get: get, offer: offer, call: call),
     );
 
 class _ReviewSheet extends StatefulWidget {
-  const _ReviewSheet({required this.give, required this.get, required this.call});
+  const _ReviewSheet({required this.give, required this.get, required this.offer, required this.call});
 
   final String give;
   final String get;
+  final String? offer;
   final SwapCall call;
 
   @override
@@ -187,7 +189,7 @@ class _ReviewSheetState extends State<_ReviewSheet> {
       _error = null;
     });
     try {
-      final q = await widget.call('swap.quote', {'give': widget.give, 'get': widget.get});
+      final q = await widget.call('swap.quote', {'give': widget.give, 'get': widget.get, 'order_id': ?widget.offer});
       if (mounted) setState(() => _quote = q as Map<String, dynamic>);
     } on SwapError catch (e) {
       if (mounted) setState(() => _error = e);
