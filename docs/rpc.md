@@ -114,7 +114,10 @@ Optional `coin`. Returns one entry per coin:
 | `confirmed`, `confirmed_units` | Spendable coins, as a decimal string and in the smallest unit. Mined or staked coins count only after 100 confirmations (a conservative value for all coins) |
 | `immature`, `immature_units` | Mined or staked coins not yet spendable |
 | `unconfirmed`, `unconfirmed_units` | Always zero for now: dexd does not look at mempools yet |
-| `locked_in_swaps` | Always zero until swaps exist |
+| `available`, `available_units` | The part of `confirmed` that nothing has a claim on. `available`, `in_offers` and `for_swaps` always add up to `confirmed` |
+| `in_offers`, `in_offers_units` | The part of `confirmed` that your offers promise, paused ones included, as far as the wallet covers them. It has not left the wallet: `wallet.send` can still spend it, and offers the wallet then no longer covers are not renewed |
+| `for_swaps`, `for_swaps_units` | The part of `confirmed` that running swaps are about to lock, with the network fee of locking it. New offers and swaps cannot promise it again |
+| `locked_in_swaps`, `locked_in_swaps_units` | Locked in running swaps. It has left the wallet, so it is not in `confirmed`: it pays for what you get, or comes back to you |
 | `scanned_height`, `verified_height`, `scan_from`, `scanning` | How far dexd has read blocks for the wallet, and whether it is still reading. Progress is `(scanned_height - scan_from + 1)` of `(verified_height - scan_from + 1)` blocks. The same progress is logged on the console every 10 seconds while a scan is far behind |
 | `history_complete` | False when the wallet was restored and the scan starts at a checkpoint, so older coins may be missing |
 | `warnings` | Plain-English notes (still scanning, older coins missing) |
@@ -130,6 +133,7 @@ Returns `{coin, txid, to, amount, amount_units, fee, fee_units, change, change_u
 
 - The signed transaction is saved to the database **before** it is sent, so a crash cannot lose it. If no peer could be reached it is kept and `warnings` says so; dexd sends it again every 10 minutes until a block settles it.
 - Coins already promised to a pending payment are not used again; immature mined or staked coins are not used.
+- `warnings` also says, in a dry run too, when the payment takes coins your offers need (those offers are then paused) or coins a swap is about to lock. Show it before asking the user to confirm.
 - A fee above 10% of the amount is refused (error 1203). The address is checked for this coin and network (1201), the amount for format and precision (1204), and the balance for the amount plus fee (1202).
 - While dexd is still reading blocks for the wallet it refuses to send (1206): it does not know the full balance yet.
 

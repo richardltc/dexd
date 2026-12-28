@@ -207,7 +207,7 @@ fn shortcut(args: &Args, token: &str) -> Result<Option<Result<(), String>>, Stri
             } else {
                 for b in v.as_array().into_iter().flatten() {
                     let mut extra = Vec::new();
-                    for (key, what) in [("unconfirmed", "unconfirmed"), ("immature", "not yet spendable"), ("locked_in_swaps", "in swaps")] {
+                    for (key, what) in [("in_offers", "of it in your offers"), ("for_swaps", "of it set aside for swaps"), ("unconfirmed", "unconfirmed"), ("immature", "not yet spendable"), ("locked_in_swaps", "more locked in swaps")] {
                         let t = text(b, key);
                         if !t.is_empty() && t != "0" && t != "0.0" {
                             extra.push(format!("{t} {what}"));

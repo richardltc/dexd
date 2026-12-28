@@ -2080,8 +2080,33 @@
           "unconfirmed_units": {
             "type": "integer"
           },
+          "available": {
+            "type": "string",
+            "description": "The part of `confirmed` that nothing has a claim on. `available`, `in_offers` and `for_swaps` add up to `confirmed`."
+          },
+          "available_units": {
+            "type": "integer"
+          },
+          "in_offers": {
+            "type": "string",
+            "description": "The part of `confirmed` that your offers promise (as far as the wallet covers them)."
+          },
+          "in_offers_units": {
+            "type": "integer"
+          },
+          "for_swaps": {
+            "type": "string",
+            "description": "The part of `confirmed` that running swaps are about to lock, with the network fee."
+          },
+          "for_swaps_units": {
+            "type": "integer"
+          },
           "locked_in_swaps": {
-            "type": "string"
+            "type": "string",
+            "description": "Locked in running swaps. No longer in `confirmed`: it pays for what you get, or comes back."
+          },
+          "locked_in_swaps_units": {
+            "type": "integer"
           },
           "scanned_height": {
             "anyOf": [
@@ -2123,7 +2148,14 @@
           "immature_units",
           "unconfirmed",
           "unconfirmed_units",
+          "available",
+          "available_units",
+          "in_offers",
+          "in_offers_units",
+          "for_swaps",
+          "for_swaps_units",
           "locked_in_swaps",
+          "locked_in_swaps_units",
           "verified_height",
           "scan_from",
           "scanning",

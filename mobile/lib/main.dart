@@ -93,7 +93,10 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
   static const _homeTab = 0, _swapTab = 1, _walletTab = 2, _settingsTab = 3;
   int _tab = _homeTab;
   /// The coins chosen on Home for the Swap tab to open with.
-  (String, String)? _swapStart;
+  SwapStart? _swapStart;
+
+  /// The swaps have been read at least once: an empty list means there are none.
+  bool _swapsRead = false;
   Map<String, ChainTip> _tips = const {};
   /// Offers heard straight from other dexd users, and how many of them this phone is connected to.
   List<MarketOrder> _offers = const [];
@@ -151,6 +154,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
   Map<String, BigInt> _claimFees = const {};
   Map<String, BigInt> _least = const {};
   Map<String, BigInt> _pendingBalances = const {};
+  Map<String, Claims> _claims = const {};
   /// The last checked balance of each coin and when it was seen (seconds since 1970), to show while the wallet is
   /// locked. Display only: nothing spends from it.
   Map<String, (BigInt, int)> _lastBalances = {};
@@ -410,6 +414,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       if (said == _lastWallet) return; // nothing new: leave the screen alone
       _lastWallet = said;
       setState(() {
+        _swapsRead = true;
         _walletProblem = null;
         _tips = view.tips;
         _busy = view.busy;
@@ -421,6 +426,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
         _claimFees = view.claimFees;
         _least = view.least;
         _pendingBalances = view.returning;
+        _claims = view.claims;
         _txHistory = withIncoming(view.history, _incoming.values.expand((rows) => rows));
         for (final MapEntry(key: ticker, value: total) in view.balances.entries) {
           if (view.returning[ticker] == BigInt.zero && !view.busy.contains(ticker)) _remember(ticker, total);
@@ -1114,6 +1120,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
     addressIndexes: _addressIndexes,
     confirmedBalances: _confirmedBalances,
     pendingBalances: _pendingBalances,
+    claims: _claims,
     lastBalances: _lastBalances,
     notes: _notes,
     busy: _busy,
@@ -1157,8 +1164,13 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
         network: _NetworkCard(peers: _dexPeers, offers: _offers),
         icon: (coin, size) => _CoinIcon(ticker: coin, size: size),
         asOf: _asOf,
+        swapsRead: _swapsRead,
         onSwap: (send, get) => setState(() {
-          _swapStart = (send, get);
+          _swapStart = (send: send, get: get, offer: false);
+          _tab = _swapTab;
+        }),
+        onSetRate: (send) => setState(() {
+          _swapStart = (send: send, get: null, offer: true);
           _tab = _swapTab;
         }),
         onReceive: _receive,
@@ -1269,6 +1281,9 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
   }
 }
 
+/// How the Swap tab opens: with which coins, and whether to set a rate of one's own.
+typedef SwapStart = ({String? send, String? get, bool offer});
+
 enum _SwapMode { now, offer }
 
 /// "as of 14:05" today, "as of 22 Dec 14:05" before.
@@ -1306,7 +1321,7 @@ class _SwapTab extends StatefulWidget {
   });
 
   /// What to send and get at first, if chosen elsewhere.
-  final (String, String)? start;
+  final SwapStart? start;
   final bool networkConnected;
 
   /// No offer has been heard yet, and it is too soon to say that there are none.
@@ -1361,9 +1376,10 @@ class _SwapTabState extends State<_SwapTab> {
   @override
   void initState() {
     super.initState();
-    if (widget.start case (final send, final get)) {
-      _fromCoin = send;
-      _toCoin = get;
+    if (widget.start case final start?) {
+      _fromCoin = start.send ?? _fromCoin;
+      _toCoin = start.get ?? (_toCoin != _fromCoin ? _toCoin : _supportedCoins.firstWhere((c) => c.$1 != _fromCoin).$1);
+      if (start.offer) _mode = _SwapMode.offer;
     }
     // the suggestion follows what is typed
     _sentText = _fromAmount.text;
@@ -2302,6 +2318,7 @@ class _WalletTab extends StatelessWidget {
     required this.addressIndexes,
     required this.confirmedBalances,
     required this.pendingBalances,
+    required this.claims,
     required this.lastBalances,
     required this.notes,
     required this.busy,
@@ -2336,6 +2353,7 @@ class _WalletTab extends StatelessWidget {
   final Map<String, int> addressIndexes;
   final Map<String, BigInt> confirmedBalances;
   final Map<String, BigInt> pendingBalances;
+  final Map<String, Claims> claims;
   final Map<String, String> notes;
   final Map<String, (BigInt, int)> lastBalances;
   final Set<String> busy;
@@ -2534,7 +2552,8 @@ class _WalletTab extends StatelessWidget {
                     keyboardType: const TextInputType.numberWithOptions(decimal: true),
                     decoration: InputDecoration(
                       labelText: 'Amount ($ticker)',
-                      helperText: 'Available: ${formatUnits(confirmedBalances[ticker] ?? BigInt.zero)} $ticker',
+                      helperText: claims[ticker]?.sendHelp(ticker) ?? 'Available: ${formatUnits(confirmedBalances[ticker] ?? BigInt.zero)} $ticker',
+                      helperMaxLines: 2,
                       border: const OutlineInputBorder(),
                     ),
                   ),
@@ -2596,6 +2615,7 @@ class _WalletTab extends StatelessWidget {
                       ],
                     ),
                   ),
+                  for (final w in preview!.warnings) SendWarning(w),
                   if (errorText != null) ...[
                     const SizedBox(height: 8),
                     Text(errorText!, style: TextStyle(color: sc.error, fontSize: 13)),
@@ -2644,7 +2664,7 @@ class _WalletTab extends StatelessWidget {
                                   child: CircularProgressIndicator(strokeWidth: 2),
                                 )
                               : const Icon(Icons.send_rounded, size: 18),
-                          label: const Text('Confirm & send'),
+                          label: Text(preview!.warnings.isEmpty ? 'Confirm & send' : 'Send anyway'),
                         ),
                       ),
                     ],
@@ -2940,6 +2960,7 @@ class _WalletTab extends StatelessWidget {
                       ],
                     ),
                   ),
+                  if (confirmedBalances.containsKey(ticker) && claims[ticker] != null) ClaimLines(coin: ticker, claims: claims[ticker]!),
                   if ((notes[ticker] ?? '').isNotEmpty)
                     Text(notes[ticker]!, style: textTheme.bodySmall),
                   const SizedBox(height: 6),

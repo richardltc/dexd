@@ -10,7 +10,7 @@ use crate::swaps::when_wallet_free;
 use crate::{Node, SwapInfo};
 use dex_net::{BookRequest, PeerId};
 use dex_swap::exec::{Swap, decode_record, new_swap_id};
-use dex_swap::{Phase, Proposal, Role, SwapMessage, msg};
+use dex_swap::{Proposal, Role, SwapMessage, msg};
 use dex_types::{Amount, CoinId, DexError, ErrorCode, Network};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -273,10 +273,9 @@ impl Node {
         }
         // the other side locks first and trusts us to follow: never agree to what we could not pay
         self.require_wallet_read(ask.coin_b).map_err(not_now)?;
-        let have = self.wallet_balance(Some(ask.coin_b)).map_err(not_now)?.first().map_or(0, |x| x.confirmed_units);
-        let promised = self.promised_to_swaps(ask.coin_b).map_err(not_now)?;
+        let have = self.spendable_beside_swaps(ask.coin_b).map_err(not_now)?;
         let fee = self.fund_fee(ask.coin_b);
-        if have < promised.saturating_add(ask.amount_b).saturating_add(fee) {
+        if have < ask.amount_b.saturating_add(fee) {
             return Err((NotNow, format!("{} {} are spendable, which is not enough", Amount(have).format(ask.coin_b.decimals()), ask.coin_b)));
         }
         let order_id = self.current_order_id(ask.order_id);
@@ -302,21 +301,6 @@ impl Node {
                 Err(not_now(e))
             }
         }
-    }
-
-    /// What running swaps will still take from the wallet: agreed, but not sent yet.
-    fn promised_to_swaps(&self, coin: CoinId) -> Result<u64, DexError> {
-        let mut sum = 0u64;
-        for (_, bytes) in self.store.list_swaps()? {
-            let Ok(rec) = decode_record(&bytes) else { continue };
-            let (st, p) = (&rec.state, &rec.state.proposal);
-            let (gives, amount) = if st.role == Role::Maker { (p.coin_a, p.amount_a) } else { (p.coin_b, p.amount_b) };
-            let waiting = matches!(st.phase, Phase::Accepted | Phase::Proposed | Phase::WaitingForA) || (matches!(st.phase, Phase::FundingA { .. } | Phase::FundingB { .. }) && !st.broadcast_started);
-            if gives == coin && waiting {
-                sum = sum.saturating_add(amount).saturating_add(self.fund_fee(coin));
-            }
-        }
-        Ok(sum)
     }
 }
 

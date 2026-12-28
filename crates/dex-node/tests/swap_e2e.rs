@@ -160,6 +160,14 @@ async fn run_swap(over_p2p: bool, from_order: bool, restart: bool, stay_locked: 
         // the maker sells 2 LTC at 5 RDD each, at least 0.5 at a time
         let order = maker.orders_create("LTC-RDD".into(), "sell".into(), "2".into(), "5".into(), Some("0.5".into()), None).await.unwrap();
         println!("order: {}", order.summary);
+        let b = maker.wallet_balance(Some(CoinId::Ltc)).unwrap().remove(0);
+        assert_eq!((b.in_offers_units, b.available_units), (200_000_000, b.confirmed_units - 200_000_000), "{b:?}");
+        // a payment that needs the coins of the offer says so before it is sent, and one that does not is quiet about it
+        let to = maker.wallet_new_address(CoinId::Ltc).await.unwrap().address;
+        let said = |units: u64| maker.wallet_send(CoinId::Ltc, to.clone(), dex_types::Amount(units).format(8), None, true);
+        let needs = "1 of your offers needs these coins";
+        assert!(said(b.confirmed_units - 150_000_000).await.unwrap().warnings.iter().any(|w| w.starts_with(needs)));
+        assert!(!said(100_000_000).await.unwrap().warnings.iter().any(|w| w.starts_with(needs)));
         tokio::time::sleep(Duration::from_secs(2)).await;
         taker.net_connect(seed_addr).await.unwrap();
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -208,6 +216,7 @@ async fn run_swap(over_p2p: bool, from_order: bool, restart: bool, stay_locked: 
     let (mut maker_restarted, mut taker_restarted) = (false, false);
     let mut round = 0u32;
     let mut last = String::new();
+    let (mut maker_locked, mut taker_locked) = (0, 0);
     loop {
         if over_p2p && !from_order {
             for p in maker.swaps_proposals() {
@@ -270,6 +279,13 @@ async fn run_swap(over_p2p: bool, from_order: bool, restart: bool, stay_locked: 
                 taker_restarted = true;
             }
         }
+        // what the wallets say is claimed always adds up, and shows what is locked while it is
+        for (node, coin, locked) in [(&maker, CoinId::Ltc, &mut maker_locked), (&taker, CoinId::Rdd, &mut taker_locked)] {
+            if let Some(b) = node.wallet_balance(Some(coin)).ok().and_then(|mut v| v.pop()) {
+                assert_eq!(b.available_units + b.in_offers_units + b.for_swaps_units, b.confirmed_units, "{b:?}");
+                *locked = b.locked_in_swaps_units.max(*locked);
+            }
+        }
         let (m, t) = (maker.swaps_get(id.clone()), taker.swaps_get(id.clone()));
         if let (Ok(m), Ok(t)) = (&m, &t) {
             let now = format!("maker: {} / taker: {}", m.state, t.state);
@@ -279,6 +295,12 @@ async fn run_swap(over_p2p: bool, from_order: bool, restart: bool, stay_locked: 
             }
             if m.finished && t.finished {
                 assert_eq!((m.state.as_str(), t.state.as_str()), ("completed", "completed"), "{m:?} {t:?}");
+                assert_eq!((maker_locked, taker_locked), (100_000_000, 500_000_000), "each side saw its own coins locked");
+                for (node, coin) in [(&maker, CoinId::Ltc), (&taker, CoinId::Rdd)] {
+                    if let Ok(b) = node.wallet_balance(Some(coin)) {
+                        assert_eq!((b[0].locked_in_swaps_units, b[0].for_swaps_units), (0, 0), "{b:?}");
+                    }
+                }
                 break;
             }
         }

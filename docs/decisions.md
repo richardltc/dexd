@@ -922,6 +922,16 @@ Follows `docs/pairing-proposal.md` and the choices of the same day. What exists 
 - **Each offer says what it takes (reported by Kay, tester: the rate said 105 RDD for 1 DIVI, yet 200 and 220 RDD got nothing and 230 got 2 DIVI at 114):** the best rate was shown without saying that those offers were for 6 and 10 DIVI and could only be taken whole. "Swap now" on the phone and the desktop now lists each offer with its amounts, its rate and whether it can be split, always says the minimum under "You send" (so does "Set my rate", where it is what network fees allow at that rate; also asked for by Kay), and lets one be picked (`swap.quote` takes `order_id`; without it the best offers are used, as before). An offer that is renewed keeps its place by its terms, as its id changes. Error 1305 says that the amount is too little, and the least.
 - **Unlocking no longer interrupts a swap on the phone (Kay):** pressing "Review swap" or "Create offer" with a locked wallet sent people to the Wallet tab and lost what they had typed. The phone now asks for the fingerprint or password there and goes on.
 
+## 2026-12-28: what is available, and what offers and swaps have a claim on
+
+The user asked to tell available coins from those allocated to a possible swap.
+
+- The big number stays what the wallet holds (`confirmed`). Under it: available, in your offers, and set aside for a swap (agreed, not locked yet). The three always add up to it. Showing only what is available as the big number was not chosen: someone with many offers would think coins had gone.
+- Coins locked in a running swap have left the wallet, so they are a line of their own and not in the big number. `locked_in_swaps` was always zero until now.
+- Coins agreed to a swap but not locked yet no longer count as free for another offer or swap. Before, only the owner of an offer whose taker locks first checked this.
+- Offers do not stop a payment from the wallet: `wallet.send` can still spend those coins, as before. The review of a payment now warns when it would pause offers (for good, or only until the change is back) or take coins a swap is about to lock.
+- The phone's Home gets the first-swap steps and "Set my rate" of the desktop's Home. The version chart, the network's finished swaps and dollar values stay off it: small screen, and no outside price service on the phone.
+
 ## 2026-12-28: knowing who an offer is from
 
 - **Asked by the user:** an ID for a wallet that other dexds can see, so that people know who they swap with. Every offer was already signed by its dexd's identity key; what was missing was a way for people to recognise it.

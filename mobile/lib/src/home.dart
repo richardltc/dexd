@@ -49,6 +49,8 @@ class HomeTab extends StatelessWidget {
     required this.icon,
     required this.asOf,
     required this.onSwap,
+    required this.swapsRead,
+    required this.onSetRate,
     required this.onReceive,
     required this.onWallet,
   });
@@ -78,6 +80,11 @@ class HomeTab extends StatelessWidget {
 
   /// Opens the Swap tab with these coins chosen.
   final void Function(String send, String get) onSwap;
+  /// Whether `swaps` has been read yet: until then it says nothing about someone's first swap.
+  final bool swapsRead;
+
+  /// Opens the Swap tab to set a rate of one's own, sending this coin if one is named.
+  final void Function(String? send) onSetRate;
   final void Function(String coin) onReceive;
   final VoidCallback onWallet;
 
@@ -114,10 +121,15 @@ class HomeTab extends StatelessWidget {
               for (final s in running) _swapCard(s),
             ],
             if (!walletExists || locked || !backupConfirmed) _walletCard(tt),
+            if (!walletExists || (swapsRead && !list.any((s) => s.state == 'completed'))) _firstSwap(tt, grey, running.isNotEmpty),
             _title(tt, 'Your coins'),
             _coins(context, tt, grey),
             _title(tt, 'Available now'),
             _available(tt, grey),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton(onPressed: () => onSetRate(null), child: const Text('Not the swap you want? Set my rate')),
+            ),
             if (mine.isNotEmpty) ...[
               _title(tt, 'Your offers'),
               MyOffersCard(offers: mine, locked: locked, balances: {for (final b in balances.entries) if (!busy.contains(b.key)) b.key: b.value}, icon: icon, onCancel: onCancel),
@@ -168,6 +180,48 @@ class HomeTab extends StatelessWidget {
             Text(text, style: tt.bodyMedium),
             const SizedBox(height: 12),
             FilledButton(onPressed: onWallet, style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(48)), child: Text(button)),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// Three steps for someone who has never swapped. Gone after the first finished swap.
+  Widget _firstSwap(TextTheme tt, TextStyle? grey, bool swapping) {
+    final steps = [
+      ('Add coins', 'Press Receive next to a coin below and send some to the address it shows. Network fees come out of it too.', coins.any((c) => _has(c.$1))),
+      ('Swap', 'Pick one under Available now, or use Set my rate and wait for someone to take it.', swapping),
+      ('Leave the phone on', 'Until the swap finishes. If it cannot finish, your coins come back to you.', false),
+    ];
+    return Card(
+      margin: const EdgeInsets.only(top: 16),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Semantics(header: true, child: Text('How to make your first swap', style: tt.titleSmall?.copyWith(fontWeight: FontWeight.w700))),
+            for (final (i, (title, text, done)) in steps.indexed)
+              Padding(
+                padding: const EdgeInsets.only(top: 12),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    SizedBox(
+                      width: 28,
+                      child: done
+                          ? Icon(Icons.check_circle, size: 20, color: Colors.green.shade600, semanticLabel: 'Done')
+                          : Text('${i + 1}.', style: tt.bodyMedium?.copyWith(fontWeight: FontWeight.w700)),
+                    ),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [Text(title, style: tt.bodyMedium?.copyWith(fontWeight: FontWeight.w700)), Text(text, style: grey)],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
           ],
         ),
       ),
@@ -234,10 +288,11 @@ class HomeTab extends StatelessWidget {
             padding: const EdgeInsets.only(left: 44),
             child: _Beside(
               left: Text(note, style: grey),
-              right: Row(
-                mainAxisSize: MainAxisSize.min,
+              right: Wrap(
+                alignment: WrapAlignment.end,
                 children: [
                   if (_has(ticker) && into.isNotEmpty) TextButton(style: _slim, onPressed: () => onSwap(ticker, into.first), child: Text('Swap', semanticsLabel: 'Swap $ticker')),
+                  if (_has(ticker) && into.isEmpty && !looking) TextButton(style: _slim, onPressed: () => onSetRate(ticker), child: Text('Set my rate', semanticsLabel: 'Set my rate for $ticker')),
                   TextButton(style: _slim, onPressed: () => onReceive(ticker), child: Text('Receive', semanticsLabel: 'Receive $ticker')),
                 ],
               ),
@@ -333,7 +388,16 @@ class _Beside extends StatelessWidget {
   @override
   Widget build(BuildContext context) => MediaQuery.textScalerOf(context).scale(10) > 12.5
       ? Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [left, Align(alignment: Alignment.centerRight, child: right)])
-      : Row(children: [Expanded(child: left), const SizedBox(width: 8), right]);
+      : LayoutBuilder(
+          builder: (_, box) => Row(
+            children: [
+              Expanded(child: left),
+              const SizedBox(width: 8),
+              // on a narrow phone the buttons go under each other instead of over the edge
+              ConstrainedBox(constraints: BoxConstraints(maxWidth: box.maxWidth * 0.62), child: right),
+            ],
+          ),
+        );
 }
 
 class _AllSwaps extends StatelessWidget {

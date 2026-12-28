@@ -105,6 +105,31 @@ fn utc_clock(t: u64) -> String {
     format!("{:02}:{:02} UTC", (t % 86_400) / 3600, (t % 3600) / 60)
 }
 
+/// What running swaps hold of one coin.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct InSwaps {
+    /// Agreed but not locked yet: still in the wallet, and spoken for (with the network fee of locking it).
+    pub to_lock: u64,
+    /// Locked: it has left the wallet, and it either pays for what we get or comes back.
+    pub locked: u64,
+}
+
+/// The coin we give in a swap, what we still have to lock of it, and what we have locked. Only one of the two is ever
+/// above zero, and neither is once the swap has ended, the other side has taken the coins, or our refund is in a block
+/// (the wallet counts it from then on).
+fn given(st: &dex_swap::SwapState) -> (CoinId, u64, u64) {
+    use dex_swap::Phase::*;
+    let p = &st.proposal;
+    let (coin, amount, contract) = if st.role == dex_swap::Role::Maker { (p.coin_a, p.amount_a, &st.a) } else { (p.coin_b, p.amount_b, &st.b) };
+    match st.phase {
+        // the locking payment is saved with the wallet's own payments as soon as it is signed: from then on it is not in the balance
+        Accepted | Proposed | WaitingForA | FundingA { tx: None } | FundingB { tx: None } => (coin, amount, 0),
+        ClaimingA { .. } | Completed | Refunded | Aborted | Failed => (coin, 0, 0),
+        _ if contract.as_ref().and_then(|c| c.spend.as_ref()).is_some_and(|s| s.confirmations > 0) => (coin, 0, 0),
+        _ => (coin, 0, amount),
+    }
+}
+
 /// A swap needs the unlocked wallet unless both its claim and its refund were signed ahead of time.
 fn needs_unlock(rec: &Record) -> bool {
     rec.presigned.len() < 2
@@ -479,6 +504,27 @@ impl Node {
         active.insert(swap.id(), Arc::new(Mutex::new(swap)));
         self.recount_swaps(active);
         info
+    }
+
+    /// What running swaps hold of each coin we give in them.
+    pub(crate) fn coins_in_swaps(&self) -> Result<HashMap<CoinId, InSwaps>, DexError> {
+        let mut out: HashMap<CoinId, InSwaps> = HashMap::new();
+        for (_, bytes) in self.store.list_swaps()? {
+            let Ok(rec) = decode_record(&bytes) else { continue };
+            let (coin, to_lock, locked) = given(&rec.state);
+            let sum = out.entry(coin).or_default();
+            if to_lock > 0 {
+                sum.to_lock = sum.to_lock.saturating_add(to_lock).saturating_add(self.fund_fee(coin));
+            }
+            sum.locked = sum.locked.saturating_add(locked);
+        }
+        Ok(out)
+    }
+
+    /// What the wallet can spend of `coin`, less what running swaps will still take from it. Every check that promises
+    /// coins to an offer or a swap starts from this, so the same coins are never promised to two swaps.
+    pub(crate) fn spendable_beside_swaps(&self, coin: CoinId) -> Result<u64, DexError> {
+        Ok(self.wallet_balance(Some(coin))?.first().map_or(0, |b| b.confirmed_units - b.for_swaps_units))
     }
 
     pub(crate) fn recount_swaps(&self, active: &HashMap<SwapId, Arc<Mutex<Swap>>>) {
@@ -1216,7 +1262,7 @@ mod steps_tests {
     #[test]
     fn a_lock_step_carries_its_confirmations_once_the_lock_has_been_seen() {
         let mut s = st(Role::Maker, Phase::WaitingForB);
-        s.a = Some(dex_swap::HtlcObs { txid: [1; 32], vout: 0, value: 900, confirmations: 7, spend: None });
+        s.a = Some(dex_swap::types::HtlcObs { txid: [1; 32], vout: 0, value: 900, confirmations: 7, spend: None });
         let v = steps_of(&s);
         assert_eq!((v[1].confirmations, v[1].required), (Some(7), Some(10)));
         assert_eq!((v[2].confirmations, v[2].required), (Some(0), Some(6)), "their lock has not appeared: counting from 0");
@@ -1225,8 +1271,8 @@ mod steps_tests {
 
     #[test]
     fn the_claim_step_counts_the_confirmations_of_your_own_claim() {
-        let obs = |value, spend| Some(dex_swap::HtlcObs { txid: [1; 32], vout: 0, value, confirmations: 11, spend });
-        let claim = |c| Some(dex_swap::SpendObs { confirmations: c, secret: Some([7; 32]) });
+        let obs = |value, spend| Some(dex_swap::types::HtlcObs { txid: [1; 32], vout: 0, value, confirmations: 11, spend });
+        let claim = |c| Some(dex_swap::types::SpendObs { confirmations: c, secret: Some([7; 32]) });
         // the maker claims coin B (RDD, 6 confirmations in these terms)
         let mut m = st(Role::Maker, Phase::ClaimingB { tx: None });
         m.b = obs(1053, claim(2));
@@ -1236,7 +1282,7 @@ mod steps_tests {
         m.b = obs(1053, None);
         assert_eq!((steps_of(&m)[3].confirmations, steps_of(&m)[3].required), (Some(0), Some(6)));
         // a refund by the other side is not our claim
-        m.b = obs(1053, Some(dex_swap::SpendObs { confirmations: 3, secret: None }));
+        m.b = obs(1053, Some(dex_swap::types::SpendObs { confirmations: 3, secret: None }));
         assert_eq!(steps_of(&m)[3].confirmations, Some(0));
         // the taker claims coin A (DIVI, 10)
         let mut t = st(Role::Taker, Phase::ClaimingA { secret: [7; 32], tx: None });
@@ -1331,5 +1377,36 @@ mod busy_tests {
         let accepted = accept.await.unwrap();
         other.await.unwrap();
         assert!(accepted.is_ok(), "{:?}", accepted.err().map(|e| e.message));
+        // what was agreed is spoken for from now on, with the fee of locking it, and nothing is once it has ended
+        let held = node.coins_in_swaps().unwrap();
+        assert_eq!(held, HashMap::from([(CoinId::Ltc, InSwaps { to_lock: 1_000_000 + node.fund_fee(CoinId::Ltc), locked: 0 })]));
+        node.swaps_abort(hex::encode([3; 32])).await.unwrap();
+        assert_eq!(node.coins_in_swaps().unwrap()[&CoinId::Ltc], InSwaps::default());
+
+        // and phase by phase
+        let mut st = decode_record(&node.store.load_swap(&[3; 32]).unwrap().unwrap()).unwrap().state;
+        let spent = |confirmations| Some(dex_swap::types::HtlcObs { txid: [1; 32], vout: 0, value: 1_000_000, confirmations: 3, spend: Some(dex_swap::types::SpendObs { confirmations, secret: None }) });
+        use dex_swap::Phase::*;
+        for (phase, seen, want) in [
+            (FundingA { tx: None }, None, (1_000_000, 0)),
+            (FundingA { tx: Some(vec![1]) }, None, (0, 1_000_000)),
+            (WaitingForB, None, (0, 1_000_000)),
+            (ClaimingB { tx: None }, None, (0, 1_000_000)),
+            (ClaimingB { tx: None }, spent(1), (0, 0)),
+            (RefundingA { tx: None }, spent(0), (0, 1_000_000)),
+            (RefundingA { tx: None }, spent(1), (0, 0)),
+            (Completed, None, (0, 0)),
+            (Refunded, None, (0, 0)),
+        ] {
+            (st.phase, st.a) = (phase, seen);
+            let (coin, to_lock, locked) = given(&st);
+            assert_eq!((coin, (to_lock, locked)), (CoinId::Ltc, want), "{:?}", st.phase);
+        }
+        st.role = dex_swap::Role::Taker;
+        for (phase, want) in [(Proposed, (5_000_000, 0)), (WaitingForA, (5_000_000, 0)), (WaitingForSecret, (0, 5_000_000)), (ClaimingA { secret: [0; 32], tx: None }, (0, 0))] {
+            st.phase = phase;
+            let (coin, to_lock, locked) = given(&st);
+            assert_eq!((coin, (to_lock, locked)), (CoinId::Rdd, want), "{:?}", st.phase);
+        }
     }
 }

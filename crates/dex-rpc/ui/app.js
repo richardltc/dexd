@@ -991,7 +991,8 @@ function coinCard(coin, redraw, panel) {
     const extra = [];
     if (b.unconfirmed_units > 0) extra.push(`${b.unconfirmed} waiting for confirmations`);
     if (b.immature_units > 0) extra.push(`${b.immature} not spendable yet`);
-    if (b.locked_in_swaps && !/^0(\.0+)?$/.test(b.locked_in_swaps)) extra.push(`${b.locked_in_swaps} locked in swaps`);
+    if (b.locked_in_swaps_units > 0) extra.push(`${b.locked_in_swaps} more locked in a running swap`);
+    const claimed = balanceParts(b);
     rescan.hidden = b.history_complete !== false;
     const state = coinState(status, b);
     // no payments until the coin is up to date and the wallet has been read: the balance is incomplete before that
@@ -1012,13 +1013,23 @@ function coinCard(coin, redraw, panel) {
         ? h("div", { class: state.ok ? "big num" : "big num pending" }, empty ? "0" : groupText(b.confirmed), h("span", { class: "unit" }, ` ${coin}`))
         : h("div", { class: "big checking" }, "Checking your coins…"),
       state.ok ? worthEl(b.confirmed_units, coin) : null,
-      h("div", { class: "muted" }, state.ok ? "ready to use" : empty ? "Balance not final yet" : "found so far, not final yet"),
+      state.ok && claimed ? claimed : h("div", { class: "muted" }, state.ok ? "ready to use" : empty ? "Balance not final yet" : "found so far, not final yet"),
       extra.map((t) => h("div", { class: "muted num" }, groupText(t))),
       // while the wallet is being read the pill says so (with a hover note that the balance may be incomplete)
       b.warnings.filter((w) => !(b.scanning && w.startsWith("Still reading blocks"))).map((w) => h("div", { class: "alert warn" }, w)),
     );
   }
   return { el, update, mark };
+}
+
+/** What of a balance is available and what offers and swaps have a claim on, or null when all of it is available. */
+function balanceParts(b) {
+  if (!(b.in_offers_units > 0 || b.for_swaps_units > 0)) return null;
+  const row = (label, amount, strong) => h("div", { class: strong ? "bal-part strong" : "bal-part" }, h("dt", {}, label), h("dd", { class: "num" }, groupText(amount)));
+  return h("dl", { class: "bal-parts" },
+    row("Available", b.available, true),
+    b.in_offers_units > 0 ? row(h("a", { href: "#/offers" }, "In your offers"), b.in_offers) : null,
+    b.for_swaps_units > 0 ? row("Set aside for a swap", b.for_swaps) : null);
 }
 
 /** Reads one coin's chain again from the day the wallet was first used, so coins received before dexd's usual starting
@@ -1119,7 +1130,8 @@ function sendForm(coin, redraw) {
         redraw();
       }
     });
-    result.replaceChildren(h("div", { class: "notice" }, preview.summary, preview.warnings.map((w) => h("span", { class: "fix" }, w))), h("div", { class: "actions" }, confirm));
+    if (preview.warnings.length) confirm.textContent = "Send anyway";
+    result.replaceChildren(h("div", { class: "notice" }, preview.summary), ...preview.warnings.map((w) => h("div", { class: "alert warn", role: "alert" }, w)), h("div", { class: "actions" }, confirm));
   });
   return form;
 }

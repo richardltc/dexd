@@ -482,6 +482,14 @@ fn in_a_block(h: &SyncHandle) -> impl Fn(&dex_chain::Tx) -> bool + '_ {
     move |t| seen.contains(&t.txid(h.params)) || t.inputs.iter().any(|i| h.value_of(&i.prev).is_some() && !h.is_unspent(&i.prev))
 }
 
+/// Splits what the wallet can spend into (available, in offers, for swaps). The three always add up to `confirmed`:
+/// swaps come first, then offers, and a promise the wallet cannot cover counts only as far as the coins go.
+fn split_balance(confirmed: u64, offered: u64, to_lock: u64) -> (u64, u64, u64) {
+    let for_swaps = to_lock.min(confirmed);
+    let in_offers = offered.min(confirmed - for_swaps);
+    (confirmed - for_swaps - in_offers, in_offers, for_swaps)
+}
+
 /// Has the wallet's scan read every verified block, right now?
 fn wallet_is_read(h: &SyncHandle) -> bool {
     let st = h.status();
@@ -963,6 +971,7 @@ impl Node {
             Some(c) => vec![self.handle(c)?],
             None => self.chains.get().map(|v| v.iter().collect()).unwrap_or_default(),
         };
+        let in_swaps = self.coins_in_swaps()?;
         Ok(handles
             .into_iter()
             .map(|h| {
@@ -998,15 +1007,24 @@ impl Node {
                 if st.warnings.iter().any(|w| w == dex_spv::sync::STALL_WARNING) {
                     warnings.push(dex_spv::sync::STALL_WARNING.into());
                 }
+                let swaps = in_swaps.get(&c).copied().unwrap_or_default();
+                let (available, in_offers, for_swaps) = split_balance(confirmed, self.committed(c), swaps.to_lock);
                 CoinBalance {
                     coin: c.ticker().into(),
+                    available: Amount(available).format(c.decimals()),
+                    available_units: available,
+                    in_offers: Amount(in_offers).format(c.decimals()),
+                    in_offers_units: in_offers,
+                    for_swaps: Amount(for_swaps).format(c.decimals()),
+                    for_swaps_units: for_swaps,
                     confirmed: Amount(confirmed).format(c.decimals()),
                     confirmed_units: confirmed,
                     immature: Amount(immature).format(c.decimals()),
                     immature_units: immature,
                     unconfirmed: Amount(unconfirmed).format(c.decimals()),
                     unconfirmed_units: unconfirmed,
-                    locked_in_swaps: Amount(0).format(c.decimals()),
+                    locked_in_swaps: Amount(swaps.locked).format(c.decimals()),
+                    locked_in_swaps_units: swaps.locked,
                     scanned_height: st.scanned_height,
                     verified_height: st.verified_height,
                     scan_from: st.scan_from,
@@ -1152,7 +1170,7 @@ impl Node {
             summary,
             dry_run,
             broadcast_peers: 0,
-            warnings: Vec::new(),
+            warnings: self.send_warnings(coin, input_total, change.0),
         };
         if dry_run {
             return Ok(result);
@@ -1459,7 +1477,18 @@ pub struct CoinBalance {
     pub immature_units: u64,
     pub unconfirmed: String,
     pub unconfirmed_units: u64,
+    /// The part of `confirmed` that nothing has a claim on. `available`, `in_offers` and `for_swaps` add up to `confirmed`.
+    pub available: String,
+    pub available_units: u64,
+    /// The part of `confirmed` that your offers promise (as far as the wallet covers them).
+    pub in_offers: String,
+    pub in_offers_units: u64,
+    /// The part of `confirmed` that running swaps are about to lock, with the network fee.
+    pub for_swaps: String,
+    pub for_swaps_units: u64,
+    /// Locked in running swaps. No longer in `confirmed`: it pays for what you get, or comes back.
     pub locked_in_swaps: String,
+    pub locked_in_swaps_units: u64,
     pub scanned_height: Option<u32>,
     pub verified_height: u32,
     /// The first block the scan reads: with `scanned_height` and `verified_height`, the scan's progress.
@@ -1523,5 +1552,22 @@ mod nearly_synced_tests {
         assert!(!status("syncing", 0, 101, 100).nearly_synced(), "no peers: nothing to go on");
         assert!(!status("connecting", 8, 101, 100).nearly_synced());
         assert!(!status("syncing", 8, 0, 100).nearly_synced(), "peer height unknown");
+    }
+}
+
+#[cfg(test)]
+mod balance_tests {
+    use super::split_balance;
+
+    #[test]
+    fn the_parts_of_a_balance_always_add_up_to_it() {
+        assert_eq!(split_balance(100, 0, 0), (100, 0, 0));
+        assert_eq!(split_balance(100, 60, 10), (30, 60, 10));
+        assert_eq!(split_balance(100, 95, 10), (0, 90, 10), "offers count only as far as the coins go");
+        assert_eq!(split_balance(100, 50, 200), (0, 0, 100), "swaps come first");
+        for (have, offered, to_lock) in [(0, 0, 0), (0, 5, 5), (7, u64::MAX, u64::MAX), (u64::MAX, u64::MAX, 1), (9, 3, 4)] {
+            let (a, o, s) = split_balance(have, offered, to_lock);
+            assert_eq!(a + o + s, have);
+        }
     }
 }

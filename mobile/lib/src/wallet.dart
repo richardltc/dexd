@@ -1,3 +1,5 @@
+import 'package:flutter/material.dart';
+
 import 'models.dart';
 import 'rate.dart';
 
@@ -13,6 +15,7 @@ class WalletView {
     required this.claimFees,
     required this.least,
     required this.returning,
+    required this.claims,
     required this.notes,
     required this.history,
   });
@@ -40,6 +43,9 @@ class WalletView {
 
   /// Change of payments not yet in a block.
   final Map<String, BigInt> returning;
+
+  /// Per coin, what offers and swaps have a claim on.
+  final Map<String, Claims> claims;
   final Map<String, String> notes;
 
   /// Newest first, with payments not yet in a block at the top.
@@ -53,6 +59,7 @@ class WalletView {
     final claimFees = <String, BigInt>{};
     final least = <String, BigInt>{};
     final returning = <String, BigInt>{};
+    final claims = <String, Claims>{};
     final notes = <String, String>{};
     for (final c in (state['coins'] as List).cast<Map<String, dynamic>>()) {
       final coin = c['coin'] as String;
@@ -73,6 +80,7 @@ class WalletView {
       BigInt units(String key) => BigInt.from(b[key] as int);
       balances[coin] = units('confirmed_units');
       returning[coin] = units('unconfirmed_units');
+      claims[coin] = Claims(available: units('available_units'), inOffers: units('in_offers_units'), forSwaps: units('for_swaps_units'), locked: units('locked_in_swaps_units'));
       notes[coin] = [
         notes[coin] ?? '',
         if (units('immature_units') > BigInt.zero) '${formatUnits(units('immature_units'))} $coin was mined or staked too recently to spend.',
@@ -105,8 +113,90 @@ class WalletView {
       claimFees: claimFees,
       least: least,
       returning: returning,
+      claims: claims,
       notes: notes,
       history: sorted(history),
+    );
+  }
+}
+
+/// How one coin's balance is divided. `available`, `inOffers` and `forSwaps` add up to the balance; `locked` has left the
+/// wallet for a running swap and is not in it.
+class Claims {
+  const Claims({required this.available, required this.inOffers, required this.forSwaps, required this.locked});
+
+  final BigInt available, inOffers, forSwaps, locked;
+
+  /// Under the amount of a payment: what can be sent without touching an offer or a swap, and what those have a claim on.
+  String sendHelp(String coin) {
+    final claimed = inOffers + forSwaps;
+    return 'Available: ${formatUnits(available)} $coin${claimed > BigInt.zero ? ', and ${formatUnits(claimed)} in your offers or a swap' : ''}';
+  }
+
+  /// The lines to show under a balance. None while all of it is available.
+  List<(String, BigInt)> get lines => [
+        if (inOffers > BigInt.zero || forSwaps > BigInt.zero) ('Available', available),
+        if (inOffers > BigInt.zero) ('In your offers', inOffers),
+        if (forSwaps > BigInt.zero) ('Set aside for a swap', forSwaps),
+        if (locked > BigInt.zero) ('Locked in a swap, not counted above', locked),
+      ];
+}
+
+/// The lines of [Claims] under a coin's balance: nothing while all of it is available.
+class ClaimLines extends StatelessWidget {
+  const ClaimLines({super.key, required this.coin, required this.claims});
+
+  final String coin;
+  final Claims claims;
+
+  @override
+  Widget build(BuildContext context) {
+    final style = Theme.of(context).textTheme.bodySmall;
+    return Column(
+      children: [
+        for (final (i, (label, units)) in claims.lines.indexed)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 2),
+            child: Row(
+              children: [
+                Expanded(child: Text(label, style: style)),
+                const SizedBox(width: 12),
+                Text(
+                  '${formatUnits(units)} $coin',
+                  style: style?.copyWith(fontWeight: i == 0 && label == 'Available' ? FontWeight.w700 : null, fontFeatures: const [FontFeature.tabularFigures()]),
+                ),
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+/// Something to know before a payment is sent.
+class SendWarning extends StatelessWidget {
+  const SendWarning(this.text, {super.key});
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Semantics(
+      liveRegion: true,
+      child: Container(
+        margin: const EdgeInsets.only(top: 10),
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(color: scheme.errorContainer, borderRadius: BorderRadius.circular(10)),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Icon(Icons.warning_amber_rounded, size: 20, color: scheme.onErrorContainer),
+            const SizedBox(width: 10),
+            Expanded(child: Text(text, style: TextStyle(color: scheme.onErrorContainer))),
+          ],
+        ),
+      ),
     );
   }
 }
@@ -137,7 +227,8 @@ class Payment {
         amountUnits = BigInt.from(json['amount_units'] as int),
         feeUnits = BigInt.from(json['fee_units'] as int),
         changeUnits = BigInt.from(json['change_units'] as int),
-        peers = (json['broadcast_peers'] as num).toInt();
+        peers = (json['broadcast_peers'] as num).toInt(),
+        warnings = [for (final w in json['warnings'] as List? ?? const []) w as String];
 
   final String txid;
   final BigInt amountUnits;
@@ -146,4 +237,7 @@ class Payment {
 
   /// How many of the coin's nodes took it. 0: it is saved, and sent when one can be reached.
   final int peers;
+
+  /// What to know before sending it, such as offers it would pause.
+  final List<String> warnings;
 }

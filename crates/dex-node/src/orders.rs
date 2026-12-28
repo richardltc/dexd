@@ -239,7 +239,7 @@ pub struct BookView {
     pub hidden_count: usize,
 }
 
-/// The most a new offer may give of a coin: what is spendable, less what other offers promise and the fee of locking the
+/// The most a new offer may give of a coin: what is spendable (beside running swaps), less what other offers promise and the fee of locking the
 /// coins (the same sum `orders_create` checks).
 pub fn offerable_units(spendable: u64, committed: u64, lock_fee: u64) -> u64 {
     spendable.saturating_sub(committed).saturating_sub(lock_fee)
@@ -749,7 +749,7 @@ impl Node {
             let Some(own) = lock(&self.orders.own).get(&id).cloned() else { continue };
             let Some((base, quote)) = coins_of(&own.order) else { continue };
             let give_coin = if own.order.body.side == Side::Sell { base } else { quote };
-            let have = self.wallet_balance(Some(give_coin)).ok().and_then(|b| b.first().map(|x| x.confirmed_units)).unwrap_or(0);
+            let have = self.spendable_beside_swaps(give_coin).unwrap_or(0);
             if self.require_wallet_read(give_coin).is_err() || !self.covered(give_coin, have).contains(&id) {
                 tracing::warn!("orders: not renewing order {}: the wallet does not (yet) hold enough {give_coin} for it and the offers before it", hex::encode(&id[..4]));
                 continue;
@@ -960,13 +960,13 @@ impl Node {
 
     /// The most of `coin` a new swap or offer can give (see `offerable_units`), or None while its balance is not known.
     pub fn offerable(&self, coin: CoinId) -> Option<u64> {
-        let spendable = self.wallet_balance(Some(coin)).ok()?.first()?.confirmed_units;
+        let spendable = self.spendable_beside_swaps(coin).ok()?;
         let lock_fee = self.fee_per_kb(coin).0.saturating_mul(quote::FUND_SIZE) / 1000;
         Some(offerable_units(spendable, self.committed(coin), lock_fee))
     }
 
     /// What one order commits of each coin (the coin the maker gives), for the balance check.
-    fn committed(&self, coin: CoinId) -> u64 {
+    pub(crate) fn committed(&self, coin: CoinId) -> u64 {
         lock(&self.orders.own).values().filter_map(|o| o.promises(coin)).fold(0u64, |a, b| a.saturating_add(b))
     }
 
@@ -977,6 +977,38 @@ impl Node {
         offers.sort_unstable();
         let mut left = have;
         offers.into_iter().map_while(|(_, units, _, id)| { left = left.checked_sub(units)?; Some(id) }).collect()
+    }
+
+    /// What a payment would do to our offers on `coin`, and to swaps that still have to lock some of it, in words for the
+    /// person about to send it. `spent` leaves the wallet at once; `change` comes back when the payment is in a block.
+    pub(crate) fn send_warnings(&self, coin: CoinId, spent: u64, change: u64) -> Vec<String> {
+        let Some(b) = self.wallet_balance(Some(coin)).ok().and_then(|mut v| v.pop()) else { return Vec::new() };
+        self.warnings_of(coin, b.confirmed_units, self.coins_in_swaps().ok().and_then(|m| m.get(&coin).copied()).unwrap_or_default().to_lock, spent, change)
+    }
+
+    fn warnings_of(&self, coin: CoinId, have: u64, to_lock: u64, spent: u64, change: u64) -> Vec<String> {
+        let mut out = Vec::new();
+        let at_first = have.saturating_sub(spent);
+        if to_lock > 0 && have >= to_lock && at_first < to_lock {
+            out.push(format!("You agreed to a swap that is about to lock {} {coin}, and this payment may leave too little for it. The swap would then be cancelled. Send this after your {coin} is locked, or send less.", Amount(to_lock).format(coin.decimals())));
+        }
+        // offers that can be paid now and could not be after the payment
+        let now = self.covered(coin, have.saturating_sub(to_lock));
+        let lost = |left: u64| {
+            let still = self.covered(coin, left.saturating_sub(to_lock));
+            now.iter().filter(|id| !still.contains(*id)).count()
+        };
+        let (brief, lasting) = (lost(at_first), lost(at_first.saturating_add(change)));
+        let offers = |n: usize| if n == 1 { "1 of your offers".to_string() } else { format!("{n} of your offers") };
+        let (verb, them) = if lasting == 1 { ("needs", "It") } else { ("need", "They") };
+        if lasting > 0 {
+            out.push(format!("{} {verb} these coins. {them} will be paused until your wallet holds enough {coin} again.", offers(lasting)));
+        }
+        if brief > lasting {
+            let more = if lasting > 0 { format!("{} more", brief - lasting) } else { offers(brief) };
+            out.push(format!("{more} may pause for a short time, until this payment is in a block and your change is back."));
+        }
+        out
     }
 
     /// Creates, signs and announces an order. The wallet must be unlocked and hold the coins the order gives.
@@ -1041,7 +1073,7 @@ impl Node {
             };
             crate::lock_first::check_size(self.settings.network, 0, (give_coin, give.0), get)?;
         }
-        let have = self.wallet_balance(Some(give_coin))?.first().map_or(0, |b| b.confirmed_units);
+        let have = self.spendable_beside_swaps(give_coin)?;
         // and the network fee of locking it, or a taker would start a swap that this side then cannot fund
         let lock_fee = self.fee_per_kb(give_coin).0.saturating_mul(quote::FUND_SIZE) / 1000;
         let need = self.committed(give_coin).saturating_add(give.0).saturating_add(lock_fee);
@@ -1134,7 +1166,7 @@ impl Node {
         // the taker must hold what it will give
         let give_coin = coin_b;
         let give = b;
-        let have = self.wallet_balance(Some(give_coin))?.first().map_or(0, |x| x.confirmed_units);
+        let have = self.spendable_beside_swaps(give_coin)?;
         let lock_fee = self.fund_fee(give_coin);
         if have < give.0.saturating_add(lock_fee) {
             return Err(DexError::new(ErrorCode::InsufficientFunds, format!("this swap needs {} {give_coin} plus network fees, but {} {give_coin} are spendable", give.format(give_coin.decimals()), Amount(have).format(give_coin.decimals()))));
@@ -1751,6 +1783,21 @@ mod tests {
         let timed = put(4, 60_000, false, 1);
         assert_eq!(up(67_000), HashSet::from([timed, new]));
         assert!(up(59_999).is_empty());
+        lock(&node.orders.own).remove(&timed);
+
+        // the same sums tell someone about to send coins which offers that pauses: the wallet holds 70,000 of the 64,000 promised
+        let said = |to_lock, spent, change| node.warnings_of(CoinId::Ltc, 70_000, to_lock, spent, change);
+        assert!(said(0, 6_000, 0).is_empty(), "what is available can be sent without a word");
+        assert_eq!(said(0, 6_001, 0), ["1 of your offers needs these coins. It will be paused until your wallet holds enough LTC again."]);
+        assert_eq!(said(0, 70_000, 0), ["3 of your offers need these coins. They will be paused until your wallet holds enough LTC again."]);
+        assert_eq!(said(0, 70_000, 65_000), ["3 of your offers may pause for a short time, until this payment is in a block and your change is back."]);
+        assert_eq!(said(0, 70_000, 20_000).len(), 2, "one for good, two for a while");
+        assert!(said(0, 70_000, 20_000)[1].starts_with("2 more may pause"));
+        let swap = said(5_000, 66_000, 0);
+        assert!(swap[0].starts_with("You agreed to a swap that is about to lock 0.00005 LTC"), "{swap:?}");
+        assert!(node.warnings_of(CoinId::Rdd, 70_000, 0, 70_000, 0).is_empty(), "offers on another coin do not matter");
+        // an offer that waits already is not lost by this payment
+        assert!(node.warnings_of(CoinId::Ltc, 14_000, 0, 0, 0).is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]

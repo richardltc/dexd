@@ -43,14 +43,16 @@ void main() {
     bool exists = true,
     bool locked = false,
     bool read = true,
+    bool swapsRead = true,
     List<MarketOrder>? on,
     List<MyOffer> mine = const [],
     Set<String> busy = const {},
     double textScale = 1,
+    double width = 1080,
     Brightness brightness = Brightness.light,
   }) async {
     asked.clear();
-    tester.view.physicalSize = const Size(1080, 3300);
+    tester.view.physicalSize = Size(width, 3300);
     tester.view.devicePixelRatio = 2.75;
     addTearDown(tester.view.reset);
     await tester.pumpWidget(MaterialApp(
@@ -86,6 +88,8 @@ void main() {
               icon: (c, s) => Image.asset('assets/coins/${c.toLowerCase()}.png', width: s, height: s),
               asOf: (_) => 'as of 14:05',
               onSwap: (a, b) => asked.add('swap $a $b'),
+              swapsRead: swapsRead,
+              onSetRate: (c) => asked.add('rate $c'),
               onReceive: (c) => asked.add('receive $c'),
               onWallet: () => asked.add('wallet'),
             ),
@@ -103,7 +107,7 @@ void main() {
   });
 
   testWidgets("offers read from the user's side and lead to the swap", (tester) async {
-    await show(tester);
+    await show(tester, swaps: [swap('1')]);
     // someone who gives DIVI for RDD is a chance to send RDD and get DIVI
     expect(find.text('Send RDD, get DIVI'), findsOneWidget);
     expect(find.text('Up to 15 DIVI, from 550 RDD'), findsOneWidget);
@@ -135,9 +139,33 @@ void main() {
     expect(asked, ['wallet']);
     await show(tester, exists: false, on: []);
     expect(find.text('Create or restore a wallet'), findsOneWidget);
-    expect(find.text('Nobody else is offering a swap right now.'), findsOneWidget);
+    await tester.scrollUntilVisible(find.text('Nobody else is offering a swap right now.'), 200);
     expect(find.widgetWithText(FilledButton, 'Swap'), findsNothing);
   });
+
+  testWidgets('the first swap has its steps, which go once one is done', (tester) async {
+    final title = find.text('How to make your first swap');
+    await show(tester);
+    expect(title, findsOneWidget);
+    expect(find.byIcon(Icons.check_circle), findsOneWidget, reason: 'there are coins, and no swap yet');
+    await show(tester, swaps: [swap('run', finished: false, progress: 40)]);
+    expect(find.byIcon(Icons.check_circle), findsNWidgets(2));
+    await show(tester, swaps: [swap('1')]);
+    expect(title, findsNothing);
+    await show(tester, swapsRead: false);
+    expect(title, findsNothing, reason: 'nobody is called new before their swaps are read');
+    await show(tester, exists: false, swapsRead: false);
+    expect(title, findsOneWidget);
+  });
+
+  testWidgets('a coin nobody wants now can be offered at a rate of your own', (tester) async {
+    await show(tester, swaps: [swap('1')]);
+    await tester.tap(find.widgetWithText(TextButton, 'Set my rate')); // LTC: RDD can be swapped, and there is no BTC or DIVI
+    await tester.tap(find.text('Not the swap you want? Set my rate'));
+    expect(asked, ['rate LTC', 'rate null']);
+  });
+
+  testWidgets('a narrow phone fits', (tester) async => show(tester, width: 880)); // 320 points wide
 
   testWidgets('large text fits', (tester) async => show(tester, textScale: 1.6, swaps: [swap('run', finished: false, progress: 40)]));
 

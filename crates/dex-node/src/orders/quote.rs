@@ -326,7 +326,7 @@ impl Node {
         if self.wallet_status().await.map(|s| !s.unlocked).unwrap_or(true) {
             warnings.push("Unlock your wallet before starting this swap.".into());
         }
-        let spendable = self.wallet_balance(Some(give_coin)).ok().and_then(|v| v.first().map(|b| b.confirmed_units));
+        let spendable = self.spendable_beside_swaps(give_coin).ok();
         if let Some(p) = self.wallet_scan_percent(give_coin) {
             // the balance is incomplete: say so instead of a low-balance warning that may be wrong
             warnings.push(format!("dexd is still reading blocks for your {give_coin} wallet ({p}% done). The swap can be started when that has finished."));
@@ -428,7 +428,7 @@ impl Node {
         }
         self.require_wallet_read(stored.give_coin)?;
         let fee = self.fee_per_kb(stored.give_coin).0.saturating_mul(FUND_SIZE).saturating_mul(stored.fills.len() as u64) / 1000;
-        let have = self.wallet_balance(Some(stored.give_coin))?.first().map_or(0, |b| b.confirmed_units);
+        let have = self.spendable_beside_swaps(stored.give_coin)?;
         if have < stored.give_units.saturating_add(fee) {
             let c = stored.give_coin;
             return Err(DexError::new(ErrorCode::InsufficientFunds, format!("this needs {} {c} plus fees, but {} {c} are spendable", Amount(stored.give_units).format(c.decimals()), Amount(have).format(c.decimals()))));

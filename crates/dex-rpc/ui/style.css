@@ -448,3 +448,7 @@ details.why p { margin: .35rem 0 0; }
 .mycode { display: inline-block; font-size: 1.3rem; font-weight: 700; letter-spacing: .04em; }
 .hm-route small button.small { padding: 0 .5rem; margin-left: .25rem; }
 .hm-route .pair { display: inline-flex; gap: .4rem; }
+.bal-parts { margin: .4rem 0 .2rem; }
+.bal-part { display: flex; justify-content: space-between; gap: .75rem; padding: .15rem 0; color: var(--muted); }
+.bal-part.strong { color: var(--text); font-weight: 600; }
+.bal-part dd { margin: 0; }
