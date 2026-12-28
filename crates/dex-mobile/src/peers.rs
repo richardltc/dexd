@@ -14,7 +14,7 @@ use std::time::Duration;
 use dex_node::PAIRS;
 use dex_node::{Node, NodeSettings};
 use dex_store::Store;
-use dex_types::{CoinId, Network};
+use dex_types::{CoinId, DexError, Network};
 use dex_wallet::{KdfParams, Keystore};
 use serde::Serialize;
 use tokio::runtime::Runtime;
@@ -43,6 +43,8 @@ pub struct PeerOffer {
     pub least_give_units: String,
     pub least_get_units: String,
     pub expires_at: u64,
+    /// Who made it.
+    pub person: dex_node::Person,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -52,6 +54,8 @@ pub struct PeersResult {
     /// How many of them relay connections to this phone.
     pub relays: usize,
     pub offers: Vec<PeerOffer>,
+    /// How many are left out because their makers are not saved (see `Node::people_only_saved`).
+    pub hidden: usize,
     /// Why there is no connection, in plain English, when there is none.
     pub problem: Option<String>,
 }
@@ -234,7 +238,7 @@ pub fn offers(dir: &Path, network: Network) -> Result<PeersResult, String> {
     let running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
     let r = running.as_ref().ok_or("not running")?;
     let info = r.runtime.block_on(r.node.net_info()).map_err(|e| e.message)?;
-    let mut result = PeersResult { peers: info.peers.len(), relays: info.relays.len(), offers: Vec::new(), problem: None };
+    let mut result = PeersResult { peers: info.peers.len(), relays: info.relays.len(), offers: Vec::new(), hidden: r.node.hidden_offers(), problem: None };
     if info.peers.is_empty() && r.started.elapsed() >= SETTLE {
         result.problem = Some(diagnose(network));
     }
@@ -250,9 +254,21 @@ pub fn offers(dir: &Path, network: Network) -> Result<PeersResult, String> {
             least_give_units: o.least_give_units.to_string(),
             least_get_units: o.least_get_units.to_string(),
             expires_at: o.expires_at,
+            person: r.node.person(&o.maker),
         }));
     }
     Ok(result)
+}
+
+/// Takes over the identity in a backup of a dexd ID (see `Node::id_restore`). The node ends with it; the next question starts
+/// it again under the new identity.
+pub fn restore_id(dir: &Path, network: Network, backup: String, password: String) -> Result<String, DexError> {
+    drop(node(dir, network).map_err(DexError::internal)?);
+    let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    let r = running.as_ref().ok_or_else(|| DexError::internal("not running"))?;
+    let code = r.runtime.block_on(r.node.id_restore(backup, password))?;
+    finish(running.take());
+    Ok(code)
 }
 
 /// Our own offers: how many other people can take now, and how many are hidden because the wallet is locked.

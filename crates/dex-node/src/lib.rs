@@ -64,6 +64,8 @@ mod watcher;
 mod lock_first;
 mod reach;
 mod stay_open;
+mod people;
+pub use people::{IdBackup, PeopleView, Person};
 pub use watcher::{WatchSettings, WatchStatus};
 pub use update::UpdateStatus;
 pub use takeover::Known;
@@ -110,6 +112,7 @@ pub struct Node {
     trades: trades::TradesHub,
     watch: watcher::WatchHub,
     lock_first: lock_first::LockFirstHub,
+    people: people::People,
     p2p: std::sync::OnceLock<Arc<dex_net::P2p>>,
     /// Fee rates set by the user in dexd.toml, per coin (per kB).
     fee_overrides: std::sync::OnceLock<HashMap<CoinId, Amount>>,
@@ -161,9 +164,11 @@ impl Node {
 
     pub fn new(settings: NodeSettings, keystore: Keystore, store: Arc<Store>) -> Arc<Self> {
         let (shutdown, _) = watch::channel(false);
+        let people = people::People::load(&store);
         Arc::new(Self {
             settings,
             keystore,
+            people,
             store,
             wallet: Mutex::new(WalletSlot::default()),
             started: Instant::now(),

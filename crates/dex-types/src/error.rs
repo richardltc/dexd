@@ -80,7 +80,7 @@ impl ErrorCode {
             ErrorCode::ChainUnavailable => "dexd cannot reach this coin's network right now. Check your internet connection; dexd keeps retrying by itself.",
             ErrorCode::WalletScanning => "dexd is still reading the blockchain for this wallet's coins, so the balance is not complete yet. Wait until wallet.balance shows scanning: false (the message says how far it is), then try again.",
             ErrorCode::TradeTooSmall => "Network fees would take more than a tenth of this trade. Make the amount larger (the message says how much is the least), or trade a coin with lower fees.",
-            ErrorCode::SwapsActive => "A swap is still running, and dexd needs the wallet to finish it safely. Wait until swaps.list shows it as finished (or refunded), then lock the wallet.",
+            ErrorCode::SwapsActive => "A swap is still running, and dexd needs the wallet to finish it safely. Wait until swaps.list shows it as finished (or refunded), then try again.",
             ErrorCode::SwapNotFound => "Check the swap id against swaps.list.",
             ErrorCode::InvalidSwapMessage => "The swap message is damaged or not for this dexd. Ask the other side to send it again.",
             ErrorCode::SwapNotPossible => "This swap cannot be started or continued right now. The message says why; fix that and try again.",

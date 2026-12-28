@@ -136,6 +136,8 @@ fn least_give(taken: Side, orders: &[Candidate]) -> Option<u64> {
 pub struct QuoteFill {
     pub order_id: String,
     pub maker: String,
+    /// Who `maker` is to you.
+    pub person: Option<crate::Person>,
     /// Plain English, such as "1.5 LTC for 7.5 RDD at 5 RDD per LTC".
     pub summary: String,
 }
@@ -253,7 +255,7 @@ impl Node {
         let me = self.p2p.get().map(|p| p.peer_id());
         let mut orders: Vec<SignedOrder> = {
             let own = lock(&self.orders.own);
-            lock(&self.orders.book).by_pair(&pair, 1000).into_iter().filter(|o| o.body.side == taken && !own.contains_key(&o.id()) && o.maker_id().ok() != me).collect()
+            lock(&self.orders.book).by_pair(&pair, 1000).into_iter().filter(|o| o.body.side == taken && !own.contains_key(&o.id()) && o.maker_id().ok() != me && o.maker_id().is_ok_and(|m| self.is_wanted(&m))).collect()
         };
         orders.sort_by(by_price);
         if taken == Side::Buy {
@@ -278,7 +280,7 @@ impl Node {
             };
             return Err(DexError::new(ErrorCode::NotEnoughLiquidity, match least {
                 Some(l) => format!("{give} is too little for the offers there are now: the smallest takes {} {give_coin}", Amount(l).format(give_coin.decimals())),
-                None => format!("no orders can fill {give} for {get} right now"),
+                None => format!("no orders can fill {give} for {get} right now{}", if self.only_saved() { " (only offers from people you saved are used)" } else { "" }),
             }));
         }
         if lock_first {
@@ -347,6 +349,7 @@ impl Node {
             fills.push(QuoteFill {
                 order_id: hex::encode(order.id()),
                 maker: order.maker_id().map(|m| m.to_string()).unwrap_or_default(),
+                person: order.maker_id().ok().map(|m| self.person(&m)),
                 summary: format!("{} for {} at {} {quote_coin} per {base}", Amount(f.give).format(give_coin.decimals()) + " " + give_coin.ticker(), Amount(f.get).format(get_coin.decimals()) + " " + get_coin.ticker(), price_dec(order)),
             });
             stored.push((order.id(), f.base));

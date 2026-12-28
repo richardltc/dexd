@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'src/home.dart';
 import 'src/models.dart';
 import 'src/offers.dart';
+import 'src/people.dart';
 import 'src/rate.dart';
 import 'src/rust_bridge.dart';
 import 'src/shares.dart';
@@ -103,6 +104,9 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
   Timer? _lookingForOffers;
   /// Why there are none, as the core reports it.
   String? _peersProblem;
+
+  /// Offers left out because their makers are not saved.
+  int _hiddenOffers = 0;
   Timer? _peersTimer;
 
   /// After opening the app the other dexds send their offers within seconds: asked for more often until they are here.
@@ -347,6 +351,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
       setState(() {
         _dexPeers = peers;
         _peersProblem = result['problem'] as String?;
+        _hiddenOffers = (result['hidden'] as num?)?.toInt() ?? 0;
         _offers = [
           for (final o in (result['offers'] as List<dynamic>).cast<Map<String, dynamic>>())
             MarketOrder(
@@ -359,6 +364,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
               expiresAt: (o['expires_at'] as num).toInt(),
               leastGiveUnits: BigInt.parse(o['least_give_units'] as String),
               leastGetUnits: BigInt.parse(o['least_get_units'] as String),
+              person: Person.maybe(o['person']),
             ),
         ];
       });
@@ -509,6 +515,11 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
     } catch (_) {
       if (mounted) _say('The test computer cannot be reached. Is this phone on the same Wi-Fi?');
     }
+  }
+
+  Future<void> _openPeople() async {
+    await Navigator.push(context, MaterialPageRoute<void>(builder: (_) => const PeoplePage()));
+    await _askPeers();
   }
 
   void _say(String text) => ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
@@ -1158,6 +1169,9 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
         networkConnected: _dexPeers > 0,
         looking: looking,
         offers: _offers,
+        hidden: _hiddenOffers,
+        onPeople: _openPeople,
+        onSaved: _askPeers,
         balances: _confirmedBalances,
         free: _free,
         claimFees: _claimFees,
@@ -1172,7 +1186,7 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
         onTestCoins: _getTestCoins,
       ),
       _wallet(),
-      const _SettingsTab(),
+      _SettingsTab(onPeople: _openPeople),
     ];
     final connected = _dexPeers > 0;
     final statusColor = connected ? Colors.green.shade600 : Theme.of(context).colorScheme.outline;
@@ -1274,6 +1288,9 @@ class _SwapTab extends StatefulWidget {
     required this.networkConnected,
     required this.looking,
     required this.offers,
+    required this.hidden,
+    required this.onPeople,
+    required this.onSaved,
     required this.balances,
     required this.free,
     required this.claimFees,
@@ -1295,6 +1312,13 @@ class _SwapTab extends StatefulWidget {
   /// No offer has been heard yet, and it is too soon to say that there are none.
   final bool looking;
   final List<MarketOrder> offers;
+
+  /// Offers left out because their makers are not saved.
+  final int hidden;
+  final VoidCallback onPeople;
+
+  /// Someone was saved: the offers have a name to show.
+  final Future<void> Function() onSaved;
   final Map<String, BigInt> balances;
 
   /// The most of each coin that can be sent, for the share buttons and slider.
@@ -1652,6 +1676,21 @@ class _SwapTabState extends State<_SwapTab> {
     );
   }
 
+  /// Who an offer is from, and a way to save them.
+  Widget _who(Person p, TextStyle? small) => Row(
+        children: [
+          Flexible(child: Text('From ${p.text}', semanticsLabel: 'From ${p.spoken}', style: small)),
+          if (p.name == null)
+            TextButton(
+              style: TextButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 8), minimumSize: const Size(48, 32)),
+              onPressed: () async {
+                if (await askName(context, p.code) != null) await widget.onSaved();
+              },
+              child: Text('Save', style: small?.copyWith(color: Theme.of(context).colorScheme.primary, fontWeight: FontWeight.w600)),
+            ),
+        ],
+      );
+
   /// "Swap now": each offer for the coins chosen, with what it takes, to pick one.
   Widget _toTake(List<MarketOrder> list, TextTheme text, TextStyle? small) {
     final picked = _pickedNow();
@@ -1680,6 +1719,7 @@ class _SwapTabState extends State<_SwapTab> {
                             '${rateWords(o.giveUnits, o.getUnits, _fromCoin, _toCoin)} · ${o.whole ? 'all of it, in one swap' : 'or part of it, from ${formatUnits(o.leastGetUnits)} $_fromCoin'}',
                             style: small,
                           ),
+                          if (o.person case final p?) _who(p, small),
                         ],
                       ),
                     ),
@@ -2099,6 +2139,18 @@ class _SwapTabState extends State<_SwapTab> {
           child: Text(_mode == _SwapMode.offer ? 'Create offer' : nobody ? 'No offers to take' : 'Review swap'),
         ),
         const SizedBox(height: 16),
+        if (widget.hidden > 0) ...[
+          Card(
+            margin: EdgeInsets.zero,
+            child: ListTile(
+              leading: const Icon(Icons.visibility_off_outlined),
+              title: Text('${widget.hidden} ${widget.hidden == 1 ? 'offer is' : 'offers are'} hidden'),
+              subtitle: const Text('You only want offers from people you saved. Tap to change that.'),
+              onTap: widget.onPeople,
+            ),
+          ),
+          const SizedBox(height: 12),
+        ],
         if (_mode == _SwapMode.now && matching.isNotEmpty) ...[_toTake(matching, textTheme, smallStyle), const SizedBox(height: 12)],
         _mode == _SwapMode.now ? _options(textTheme, smallStyle) : _others(textTheme, smallStyle),
       ],
@@ -3279,7 +3331,9 @@ class _AwaitPaymentState extends State<_AwaitPayment> {
 }
 
 class _SettingsTab extends StatelessWidget {
-  const _SettingsTab();
+  const _SettingsTab({required this.onPeople});
+
+  final VoidCallback onPeople;
 
   static final String _core = DexRustCore.tryOpen()?.coreVersion() ?? 'not available on this device';
 
@@ -3296,6 +3350,16 @@ class _SettingsTab extends StatelessWidget {
           style: textTheme.bodyMedium?.copyWith(color: Theme.of(context).colorScheme.onSurfaceVariant),
         ),
         const SizedBox(height: 16),
+        Card(
+          child: ListTile(
+            leading: const Icon(Icons.people_outline_rounded),
+            title: const Text('People'),
+            subtitle: const Text('Your code, the people you know, and a backup of your ID'),
+            trailing: const Icon(Icons.chevron_right_rounded),
+            onTap: onPeople,
+          ),
+        ),
+        const SizedBox(height: 8),
         Card(
           child: Column(
             children: [

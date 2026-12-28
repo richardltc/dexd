@@ -34,6 +34,12 @@ struct Params {
     give: String,
     get: String,
     quote_id: String,
+    code: String,
+    name: String,
+    enabled: bool,
+    backup: String,
+    #[serde(deserialize_with = "wiped")]
+    password: Zeroizing<String>,
     backup_confirmed: bool,
     address: String,
     dry_run: bool,
@@ -77,7 +83,7 @@ async fn state(node: &Arc<Node>) -> Result<Value, DexError> {
         let offerable = if shown { node.offerable(id) } else { None };
         coins.push(json!({ "coin": c.coin, "offerable_units": offerable, "claim_fee_units": node.claim_fee(id), "least_units": node.least_trade(id), "state": c.state, "height": c.verified_height, "time": time(c.verified_height), "reading_percent": read, "peers_disagree": c.swaps_paused }));
     }
-    Ok(json!({ "unlocked": unlocked, "balances": balances, "coins": coins, "transactions": transactions, "swaps": node.swaps_list()?, "offers": node.orders_list() }))
+    Ok(json!({ "unlocked": unlocked, "balances": balances, "coins": coins, "transactions": transactions, "swaps": node.swaps_list()?, "offers": node.orders_list(), "only_saved": node.only_saved() }))
 }
 
 /// The app has locked its wallet while a swap still needed the keys: locked here as soon as it no longer does.
@@ -152,6 +158,12 @@ async fn answer(node: Arc<Node>, method: String, p: Params) -> Result<Value, Dex
         "offers.plan" => value(node.offer_plan(&p.give, &p.get, p.parts)?),
         "offers.make" => value(node.offer_make(&p.give, &p.get, p.parts).await?),
         "offers.cancel" => value(node.orders_cancel(p.order_id).await?),
+        // the people behind the offers
+        "people.list" => value(node.people_list()?),
+        "people.save" => value(node.people_save(&p.code, &p.name)?),
+        "people.remove" => value(node.people_remove(&p.code)?),
+        "people.only_saved" => value(node.people_only_saved(p.enabled)?),
+        "people.id_backup" => value(node.id_backup(p.password.to_string()).await?),
         "swaps.take" => value(node.swaps_take_as(p.order_id, p.amount, true).await?),
         "swaps.list" => value(node.swaps_list()?),
         "swaps.get" => value(node.swaps_get(p.swap_id)?),
@@ -164,6 +176,9 @@ async fn answer(node: Arc<Node>, method: String, p: Params) -> Result<Value, Dex
 fn run(dir: &Path, network: Network, request: &str) -> Result<Value, DexError> {
     // nothing of the request is repeated in the error: it may hold the words
     let Request { method, params } = serde_json::from_str(request).map_err(|_| DexError::new(ErrorCode::InvalidParams, "the request is not valid"))?;
+    if method == "people.id_restore" {
+        return value(crate::peers::restore_id(dir, network, params.backup, params.password.to_string())?);
+    }
     let (node, on) = crate::peers::node(dir, network).map_err(DexError::internal)?;
     let (tell, told) = std::sync::mpsc::channel();
     on.spawn(async move {

@@ -171,6 +171,23 @@ The peer network listens on `[p2p] listen` in `dexd.toml` (default `/ip4/0.0.0.0
 
 When swaps are sent over the network, only messages from a swap's own counterparty are accepted. Messages are acknowledged by the peer; sending retries for 2 minutes in the background.
 
+## people.* (who is behind an offer)
+
+Every dexd has an identity of its own (`p2p.key` in the data folder), which signs each offer it makes. Its **code**, such as `K7QF-2M9X-4TRB-8WHC`, is a short form of that identity: nobody else can make offers under it. People tell each other their codes and save them under names of their own.
+
+Names stay on your computer. A dexd never tells others a name for itself, because anyone could call themselves anything. **A known person changes nothing about how a swap is checked**: the swap protects your coins from a stranger and a friend alike.
+
+- `people.list` — `code` (your own, or `null` with the peer network off), `only_saved`, and `people`: those you saved, by name, then the others you have completed swaps with (`name` is `null`). Each has `code`, `name` and `swaps_done`, counted from your own swaps.
+- `people.save code name` — names a code, or renames it. Small letters, missing dashes and O for 0 are fine; most typing mistakes are noticed. A whole peer id will do too. Two people cannot have the same name.
+- `people.remove code` — forgets the name.
+- `people.only_saved enabled` — with `true`, `book.get` and `swap.quote` leave out offers from everyone you have not saved (`hidden_count` in `book.get` says how many; the suggested price still comes from everyone's offers). Anyone can still take your own offers.
+- `people.id_backup password` — the identity as one line of text that starts with `dexd-id:`, encrypted with the password (argon2id and XChaCha20-Poly1305, as the wallet file is). Your recovery words do not bring the identity back. It holds no coins, but whoever has it and its password can pass for you.
+- `people.id_restore backup password` — takes over the identity in a backup and restarts dexd. Refused while a swap runs or you have offers. The identity there was is kept as `p2p.key.<its code>`. **Never use one identity on two running dexds**: other people could then reach only one of them.
+
+The same three fields are in `person` of every offer in `book.get`, every fill of `swap.quote` and every swap (`null` on your own offer, and for a swap that did not run over the peer network).
+
+A paired phone may call `people.list` with any role, and save, remove and `only_saved` with the trade role; the two `id_*` calls work only on the computer itself.
+
 ## watch.*
 
 In a swap, whoever locks second must be running to finish it. Before its coins leave (or yours, if you took an offer locking first), dexd hands the claim and the refund, already signed, to two other dexds. See `[watch]` in `dexd.toml` and [the design](spec/10-swap-watchers.md).

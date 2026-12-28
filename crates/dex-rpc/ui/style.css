@@ -25,8 +25,8 @@ body { margin: 0; background: var(--bg); color: var(--text); font-family: system
 .logo { width: 1.3rem; height: 1.3rem; border-radius: 5px; background: var(--accent); display: inline-block; }
 .ver { font: 400 .7rem ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--muted); margin-left: -.2rem; }
 .badge { font-size: .75rem; font-weight: 600; padding: .1rem .5rem; border-radius: 99px; background: var(--warn-bg); color: var(--warn); }
-nav { display: flex; gap: .25rem; flex: 1; flex-wrap: wrap; }
-nav a { padding: .45rem .9rem; border-radius: 8px; text-decoration: none; color: var(--muted); font-weight: 600; }
+nav { display: flex; gap: .1rem; flex: 1; flex-wrap: wrap; }
+nav a { padding: .45rem .55rem; border-radius: 8px; text-decoration: none; color: var(--muted); font-weight: 600; }
 nav a:hover { background: var(--info-bg); color: var(--text); }
 nav a[aria-current="page"] { background: var(--accent); color: var(--accent-text); }
 /* the menu button only exists on phones (see the small-screen rules below) */
@@ -441,3 +441,10 @@ details.why p { margin: .35rem 0 0; }
 .qs-offers { list-style: none; margin: 0; padding: 0; font-size: .92rem; }
 .qs-offers li { display: flex; justify-content: space-between; gap: .75rem; padding: .35rem 0; }
 .qs-offers li + li { border-top: 1px solid var(--line); }
+
+/* people: who an offer is from */
+.who code { font-size: .85em; white-space: nowrap; }
+.who .known { color: var(--ok); }
+.mycode { display: inline-block; font-size: 1.3rem; font-weight: 700; letter-spacing: .04em; }
+.hm-route small button.small { padding: 0 .5rem; margin-left: .25rem; }
+.hm-route .pair { display: inline-flex; gap: .4rem; }

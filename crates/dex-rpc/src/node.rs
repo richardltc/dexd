@@ -9,7 +9,7 @@ use dex_types::DexError;
 use jsonrpsee::core::{RpcResult, async_trait};
 use jsonrpsee::types::ErrorObjectOwned;
 
-use crate::api::{UpdateRpcServer, UpdateStatus, PricesRpcServer, PricesView, TradesRpcServer, TradesView, DeviceInfo, DevicesRpcServer, PairOffer, PairRpcServer, PendingPair, EventsRpcServer, BookPair, BookRpcServer, BookView, OrderInfo, OrdersRpcServer, ProposalInfo, NetInfoDto, NetRpcServer, OutMessage, ReceiveResult, Quote, StartResult, SwapEvents, SwapInfo, SwapRpcServer, SwapsRpcServer, BackupChallenge, CoinBalance, CoinStatus, NewAddress, SendResult, WalletTx, CoinsRpcServer, CreatedWallet, NodeInfo, NodeRpcServer, WalletRpcServer, WalletStatus, WatchRpcServer, WatchStatus};
+use crate::api::{IdBackup, PeopleRpcServer, PeopleView, Person, UpdateRpcServer, UpdateStatus, PricesRpcServer, PricesView, TradesRpcServer, TradesView, DeviceInfo, DevicesRpcServer, PairOffer, PairRpcServer, PendingPair, EventsRpcServer, BookPair, BookRpcServer, BookView, OrderInfo, OrdersRpcServer, ProposalInfo, NetInfoDto, NetRpcServer, OutMessage, ReceiveResult, Quote, StartResult, SwapEvents, SwapInfo, SwapRpcServer, SwapsRpcServer, BackupChallenge, CoinBalance, CoinStatus, NewAddress, SendResult, WalletTx, CoinsRpcServer, CreatedWallet, NodeInfo, NodeRpcServer, WalletRpcServer, WalletStatus, WatchRpcServer, WatchStatus};
 
 /// What the RPC methods run against: the node plus the list of method names (for `node.methods`).
 pub struct RpcApi {
@@ -268,6 +268,35 @@ impl NetRpcServer for Arc<RpcApi> {
 
     async fn unban(&self, peer_id: String) -> RpcResult<String> {
         self.node.net_unban(peer_id).await.map_err(rpc_err)
+    }
+}
+
+#[async_trait]
+impl PeopleRpcServer for Arc<RpcApi> {
+    async fn list(&self) -> RpcResult<PeopleView> {
+        self.node.people_list().map_err(rpc_err)
+    }
+
+    async fn save(&self, code: String, name: String) -> RpcResult<Person> {
+        self.node.people_save(&code, &name).map_err(rpc_err)
+    }
+
+    async fn remove(&self, code: String) -> RpcResult<bool> {
+        self.node.people_remove(&code).map_err(rpc_err)
+    }
+
+    async fn only_saved(&self, enabled: bool) -> RpcResult<PeopleView> {
+        self.node.people_only_saved(enabled).map_err(rpc_err)
+    }
+
+    async fn id_backup(&self, password: String) -> RpcResult<IdBackup> {
+        self.node.id_backup(password).await.map_err(rpc_err)
+    }
+
+    async fn id_restore(&self, backup: String, password: String) -> RpcResult<String> {
+        let code = self.node.id_restore(backup, password).await.map_err(rpc_err)?;
+        self.node.restart_now().map_err(rpc_err)?;
+        Ok(code)
     }
 }
 

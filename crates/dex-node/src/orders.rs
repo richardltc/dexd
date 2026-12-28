@@ -112,6 +112,8 @@ impl Default for BookPushes {
 pub struct OrderInfo {
     pub order_id: String,
     pub maker: String,
+    /// Who `maker` is to you: their short code, the name you gave them and your swaps with them. `null` on your own order.
+    pub person: Option<crate::Person>,
     pub pair: String,
     /// `sell` or `buy`, of the pair's first coin.
     pub side: String,
@@ -162,6 +164,8 @@ pub struct LiveOffer {
     pub least_give_units: u64,
     pub least_get_units: u64,
     pub expires_at: u64,
+    /// Who made it.
+    pub maker: PeerId,
 }
 
 /// `least`: the least of the pair's first coin that may be taken (`Node::least_take`).
@@ -179,7 +183,7 @@ fn live_offer(o: &SignedOrder, least: u64, now: u64) -> Option<LiveOffer> {
         })
     };
     let ((give_units, get_units), (least_give_units, least_get_units)) = (amounts(o.body.base_amount)?, amounts(least)?);
-    Some(LiveOffer { order_id: hex::encode(o.id()), pair: o.body.pair.clone(), give, give_units, get, get_units, least_give_units, least_get_units, expires_at: o.body.expires_at })
+    Some(LiveOffer { order_id: hex::encode(o.id()), pair: o.body.pair.clone(), give, give_units, get, get_units, least_give_units, least_get_units, expires_at: o.body.expires_at, maker: o.maker_id().ok()? })
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -230,6 +234,9 @@ pub struct BookView {
     /// you get: ask for this much more to have a round amount arrive.
     pub claim_fee_base_units: u64,
     pub claim_fee_quote_units: u64,
+    /// How many live offers are left out of everything above but the suggested price, because their makers are not among
+    /// the people you saved (see `people.only_saved`).
+    pub hidden_count: usize,
 }
 
 /// The most a new offer may give of a coin: what is spendable, less what other offers promise and the fee of locking the
@@ -271,6 +278,7 @@ fn info_of(o: &SignedOrder, own: bool, remaining: Option<u64>) -> Option<OrderIn
     Some(OrderInfo {
         order_id: hex::encode(o.id()),
         maker: o.maker_id().map(|m| m.to_string()).unwrap_or_default(),
+        person: None,
         pair: o.body.pair.clone(),
         side: side.into(),
         base_amount_units: amount,
@@ -855,11 +863,23 @@ impl Node {
         Ok(format!("No longer watching {pair}."))
     }
 
-    /// Every live offer on a pair that can be taken, heard from peers (not ones only remembered from an earlier run).
+    /// Every live offer on a pair that can be taken, heard from peers (not ones only remembered from an earlier run), and
+    /// wanted (see `people_only_saved`).
     pub fn live_offers(&self, pair: &str) -> Vec<LiveOffer> {
         let book = lock(&self.orders.book);
         let (restored, now) = (book.restored_ids(), unix_now());
-        book.by_pair(pair, 1000).iter().filter(|o| !restored.contains(&o.id())).filter_map(|o| live_offer(o, self.least_take(o)?, now)).collect()
+        book.by_pair(pair, 1000).iter().filter(|o| !restored.contains(&o.id()) && o.maker_id().is_ok_and(|m| self.is_wanted(&m))).filter_map(|o| live_offer(o, self.least_take(o)?, now)).collect()
+    }
+
+    /// How many live offers `live_offers` leaves out, on every pair, because their makers are not saved.
+    pub fn hidden_offers(&self) -> usize {
+        if !self.only_saved() {
+            return 0;
+        }
+        let me = self.p2p.get().map(|p| p.peer_id());
+        let (book, now) = (lock(&self.orders.book), unix_now());
+        let hidden = |o: &SignedOrder| o.body.expires_at > now && o.maker_id().is_ok_and(|m| Some(m) != me && !self.is_wanted(&m));
+        PAIRS.iter().map(|p| book.by_pair(p, 1000).iter().filter(|o| hidden(o)).count()).sum()
     }
 
     pub fn book_pairs(&self) -> Vec<BookPair> {
@@ -878,12 +898,11 @@ impl Node {
             let mut i = info_of(o, o.maker_id().ok() == me && me.is_some(), rem)?;
             i.until_cancelled = own.get(&o.id()).is_some_and(|x| x.renew);
             i.unconfirmed = restored.contains(&o.id());
+            i.person = if i.own { None } else { o.maker_id().ok().map(|m| self.person(&m)) };
             Some(i)
         };
         let mut all = lock(&self.orders.book).by_pair(&pair, 1000);
         all.sort_by(by_price);
-        let asks = all.iter().filter(|o| o.body.side == Side::Sell).take(depth).filter_map(info).collect();
-        let bids = all.iter().rev().filter(|o| o.body.side == Side::Buy).take(depth).filter_map(info).collect();
         // the suggestion ignores your own offers: they would only echo your own price back
         let (bd, qd) = parse_pair(&pair).map(|(b, q)| (u32::from(b.decimals()), u32::from(q.decimals()))).unwrap_or((8, 8));
         let theirs = |o: &&SignedOrder| !(o.maker_id().ok() == me && me.is_some());
@@ -899,7 +918,14 @@ impl Node {
             },
         };
         let (least_base_units, least_quote_units) = parse_pair(&pair).map_or((0, 0), |(b, q)| (self.least_trade(b), self.least_trade(q)));
+        // the usual price is what everyone offers; what is listed and counted is only what the user wants to see
         let now = unix_now();
+        let live = |v: &[SignedOrder]| v.iter().filter(|o| o.body.expires_at > now).count();
+        let before = live(&all);
+        all.retain(|o| !theirs(&o) || o.maker_id().is_ok_and(|m| self.is_wanted(&m)));
+        let hidden_count = before - live(&all);
+        let asks = all.iter().filter(|o| o.body.side == Side::Sell).take(depth).filter_map(info).collect();
+        let bids = all.iter().rev().filter(|o| o.body.side == Side::Buy).take(depth).filter_map(info).collect();
         let alive: Vec<&SignedOrder> = all.iter().filter(|o| o.body.expires_at > now).collect();
         let ask_count = alive.iter().filter(|o| o.body.side == Side::Sell).count();
         let bid_count = alive.len() - ask_count;
@@ -923,7 +949,7 @@ impl Node {
             .fold(0u64, |t, a| t.saturating_add(a.0));
         let (offerable_base_units, offerable_quote_units) = parse_pair(&pair).map_or((None, None), |(b, q)| (self.offerable(b), self.offerable(q)));
         let (claim_fee_base_units, claim_fee_quote_units) = parse_pair(&pair).map_or((0, 0), |(b, q)| (self.claim_fee(b), self.claim_fee(q)));
-        Ok(BookView { pair, asks, bids, suggested_price, suggested_basis, suggested_source, least_base_units, least_quote_units, ask_count, bid_count, yours_ask_count, yours_bid_count, offered_base_units, offered_quote_units, yours_base_units, yours_quote_units, offerable_base_units, offerable_quote_units, claim_fee_base_units, claim_fee_quote_units })
+        Ok(BookView { pair, asks, bids, suggested_price, suggested_basis, suggested_source, least_base_units, least_quote_units, ask_count, bid_count, yours_ask_count, yours_bid_count, offered_base_units, offered_quote_units, yours_base_units, yours_quote_units, offerable_base_units, offerable_quote_units, claim_fee_base_units, claim_fee_quote_units, hidden_count })
     }
 
     pub fn orders_list(&self) -> Vec<OrderInfo> {
@@ -1451,6 +1477,43 @@ mod tests {
         assert_eq!((v.yours_base_units, v.yours_quote_units), (700_000_000, 0), "your 7 LTC is counted on its own, so the two add up to everything on offer");
         // no wallet is unlocked here, so nothing is known about what could be offered
         assert_eq!((v.offerable_base_units, v.offerable_quote_units), (None, None));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn offers_name_their_makers_and_only_those_of_saved_people_can_be_asked_for() {
+        let ((a, _d1), (kay, _d2), (other, _d3)) = (node(), node(), node());
+        for (n, maker) in [&kay, &other].into_iter().enumerate() {
+            let o = order(maker, 100_000_000 * (n as u64 + 1), 1, 600);
+            lock(&a.orders.book).insert(o, unix_now()).unwrap();
+        }
+        let mine = order(&a, 500_000_000, 1, 600);
+        lock(&a.orders.book).insert(mine, unix_now()).unwrap();
+        lock(&a.orders.watched).insert("LTC-RDD".into());
+        let code = |n: &Arc<Node>| n.people_list().unwrap().code.unwrap();
+        a.people_save(&code(&kay), "Kay").unwrap();
+        let shown = |v: &BookView| v.asks.iter().map(|o| o.person.as_ref().map(|p| (p.code.clone(), p.name.clone()))).collect::<Vec<_>>();
+        let all = a.book_get("LTC-RDD".into(), None).unwrap();
+        let mut got = shown(&all);
+        got.sort();
+        let mut want = vec![None, Some((code(&kay), Some("Kay".to_string()))), Some((code(&other), None))];
+        want.sort();
+        assert_eq!(got, want);
+        assert_eq!((all.ask_count, all.hidden_count, a.live_offers("LTC-RDD").len()), (3, 0, 3));
+
+        a.people_only_saved(true).unwrap();
+        let some = a.book_get("LTC-RDD".into(), None).unwrap();
+        assert_eq!(shown(&some).into_iter().flatten().collect::<Vec<_>>(), vec![(code(&kay), Some("Kay".to_string()))]);
+        assert_eq!((some.ask_count, some.yours_ask_count, some.hidden_count, some.offered_base_units), (2, 1, 1, 100_000_000));
+        assert_eq!(some.suggested_price, all.suggested_price, "the usual price is still everyone's");
+        assert_eq!(a.hidden_offers(), 1);
+        assert!(a.live_offers("LTC-RDD").iter().all(|o| o.maker != other.p2p().unwrap().peer_id()));
+        a.people_remove(&code(&kay)).unwrap();
+        a.start_chains(&[CoinId::Ltc, CoinId::Rdd], &HashMap::from([(CoinId::Ltc, vec![([127, 0, 0, 1], 9).into()]), (CoinId::Rdd, vec![([127, 0, 0, 1], 9).into()])]));
+        let e = a.swap_quote("RDD".into(), "1 LTC".into()).await.unwrap_err();
+        assert!(e.message.contains("people you saved"), "{}", e.message);
+        a.people_only_saved(false).unwrap();
+        let q = a.swap_quote("RDD".into(), "1 LTC".into()).await.unwrap();
+        assert!(q.fills[0].person.as_ref().is_some_and(|p| p.name.is_none() && p.swaps_done == 0));
     }
 
     fn mainnet_node() -> (Arc<Node>, tempfile::TempDir) {

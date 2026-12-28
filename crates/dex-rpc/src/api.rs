@@ -2,7 +2,7 @@
 
 use jsonrpsee::core::RpcResult;
 use jsonrpsee::proc_macros::rpc;
-pub use dex_node::{UpdateStatus, PricesView, TradesView, DeviceInfo, PairOffer, PendingPair, ChangeNotice, BookPair, BookPush, BookView, OrderInfo, ProposalInfo, NetInfoDto, OutMessage, ReceiveResult, Quote, StartResult, SwapEvents, SwapInfo, SwapPush, BackupChallenge, CoinBalance, CoinStatus, NewAddress, SendResult, WalletTx, CreatedWallet, NodeInfo, WalletStatus, WatchStatus};
+pub use dex_node::{IdBackup, PeopleView, Person, UpdateStatus, PricesView, TradesView, DeviceInfo, PairOffer, PendingPair, ChangeNotice, BookPair, BookPush, BookView, OrderInfo, ProposalInfo, NetInfoDto, OutMessage, ReceiveResult, Quote, StartResult, SwapEvents, SwapInfo, SwapPush, BackupChallenge, CoinBalance, CoinStatus, NewAddress, SendResult, WalletTx, CreatedWallet, NodeInfo, WalletStatus, WatchStatus};
 
 #[rpc(server, namespace = "wallet", namespace_separator = ".")]
 pub trait WalletRpc {
@@ -291,6 +291,41 @@ pub trait NetRpc {
     /// Lifts a ban.
     #[method(name = "unban")]
     async fn unban(&self, peer_id: String) -> RpcResult<String>;
+}
+
+#[rpc(server, namespace = "people", namespace_separator = ".")]
+pub trait PeopleRpc {
+    /// Your own code, the people you saved, and the others you have completed swaps with. A code is made from a dexd's
+    /// identity, which signs every offer it makes, so nobody else can make offers under it. Names are yours alone: they are
+    /// kept on this computer and never sent. A known person changes nothing about how a swap is checked.
+    #[method(name = "list")]
+    async fn list(&self) -> RpcResult<PeopleView>;
+
+    /// Gives the dexd with this `code` a `name`, or another one. Ask the person for their code by a way you trust. A whole
+    /// peer id will do as well.
+    #[method(name = "save")]
+    async fn save(&self, code: String, name: String) -> RpcResult<Person>;
+
+    /// Forgets the name of a code. True when there was one.
+    #[method(name = "remove")]
+    async fn remove(&self, code: String) -> RpcResult<bool>;
+
+    /// With `enabled`, `book.get` and `swap.quote` leave out offers from everyone you have not saved. Your own offers can
+    /// still be taken by anyone. Returns the same as `people.list`.
+    #[method(name = "only_saved")]
+    async fn only_saved(&self, enabled: bool) -> RpcResult<PeopleView>;
+
+    /// This dexd's identity as one line of text, encrypted with `password` (at least 8 characters; it need not be the
+    /// wallet's). Your recovery words do not bring the identity back: with this, people still know you after dexd was
+    /// installed again. It holds no coins.
+    #[method(name = "id_backup")]
+    async fn id_backup(&self, password: String) -> RpcResult<IdBackup>;
+
+    /// Takes over the identity in `backup` (from `people.id_backup`) and restarts dexd. Not while a swap runs or you have
+    /// offers. Never use one identity on two running dexds. The identity there was is kept in the data folder. Returns
+    /// your new code.
+    #[method(name = "id_restore")]
+    async fn id_restore(&self, backup: String, password: String) -> RpcResult<String>;
 }
 
 #[rpc(server, namespace = "watch", namespace_separator = ".")]

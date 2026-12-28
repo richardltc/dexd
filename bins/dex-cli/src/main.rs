@@ -78,7 +78,7 @@ fn run(args: Args) -> Result<(), String> {
     for p in &args.params {
         let (k, v) = p.split_once('=').ok_or_else(|| format!("parameter `{p}` must look like name=value"))?;
         // Amounts, addresses and secrets are text: `amount=1.5` must never become a floating-point number.
-        let text_only = matches!(k, "amount" | "fee_per_kb" | "address" | "coin" | "password" | "words");
+        let text_only = matches!(k, "amount" | "fee_per_kb" | "address" | "coin" | "password" | "words" | "name" | "code" | "backup");
         let value = if text_only { Value::String(v.to_owned()) } else { serde_json::from_str(v).unwrap_or_else(|_| Value::String(v.to_owned())) };
         params.insert(k.to_owned(), value);
     }
@@ -104,13 +104,13 @@ fn run(args: Args) -> Result<(), String> {
 /// Asks for passwords and recovery words without echoing them, so they never land in shell history.
 fn prompt_for_secrets(method: &str, params: &mut Map<String, Value>) -> Result<(), String> {
     let ask = |prompt: &str| rpassword::prompt_password(prompt).map_err(|e| format!("cannot read from terminal: {e}"));
-    let needs_password = matches!(method, "wallet.create" | "wallet.restore" | "wallet.unlock" | "wallet.auto_unlock_on");
+    let needs_password = matches!(method, "wallet.create" | "wallet.restore" | "wallet.unlock" | "wallet.auto_unlock_on" | "people.id_backup" | "people.id_restore");
     if method == "wallet.restore" && !params.contains_key("words") {
         params.insert("words".into(), Value::String(ask("Recovery words (hidden, separated by spaces): ")?));
     }
     if needs_password && !params.contains_key("password") {
-        let password = ask("Wallet password: ")?;
-        if method != "wallet.unlock" {
+        let password = ask(if method.starts_with("people.") { "Password of the ID backup: " } else { "Wallet password: " })?;
+        if !matches!(method, "wallet.unlock" | "people.id_restore") {
             let mut again = ask("Repeat the password: ")?;
             let same = again == password;
             again.zeroize();

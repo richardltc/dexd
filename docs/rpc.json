@@ -615,6 +615,138 @@
       }
     },
     {
+      "name": "people.id_backup",
+      "summary": "This dexd's identity as one line of text, encrypted with `password` (at least 8 characters; it need not be the wallet's).",
+      "description": "This dexd's identity as one line of text, encrypted with `password` (at least 8 characters; it need not be the wallet's). Your recovery words do not bring the identity back: with this, people still know you after dexd was installed again. It holds no coins.",
+      "paramStructure": "either",
+      "params": [
+        {
+          "name": "password",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/IdBackup"
+        }
+      }
+    },
+    {
+      "name": "people.id_restore",
+      "summary": "Takes over the identity in `backup` (from `people.id_backup`) and restarts dexd.",
+      "description": "Takes over the identity in `backup` (from `people.id_backup`) and restarts dexd. Not while a swap runs or you have offers. Never use one identity on two running dexds. The identity there was is kept in the data folder. Returns your new code.",
+      "paramStructure": "either",
+      "params": [
+        {
+          "name": "backup",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "password",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "string"
+        }
+      }
+    },
+    {
+      "name": "people.list",
+      "summary": "Your own code, the people you saved, and the others you have completed swaps with.",
+      "description": "Your own code, the people you saved, and the others you have completed swaps with. A code is made from a dexd's identity, which signs every offer it makes, so nobody else can make offers under it. Names are yours alone: they are kept on this computer and never sent. A known person changes nothing about how a swap is checked.",
+      "paramStructure": "either",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/PeopleView"
+        }
+      }
+    },
+    {
+      "name": "people.only_saved",
+      "summary": "With `enabled`, `book.get` and `swap.quote` leave out offers from everyone you have not saved.",
+      "description": "With `enabled`, `book.get` and `swap.quote` leave out offers from everyone you have not saved. Your own offers can still be taken by anyone. Returns the same as `people.list`.",
+      "paramStructure": "either",
+      "params": [
+        {
+          "name": "enabled",
+          "required": true,
+          "schema": {
+            "type": "boolean"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/PeopleView"
+        }
+      }
+    },
+    {
+      "name": "people.remove",
+      "summary": "Forgets the name of a code.",
+      "description": "Forgets the name of a code. True when there was one.",
+      "paramStructure": "either",
+      "params": [
+        {
+          "name": "code",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "boolean"
+        }
+      }
+    },
+    {
+      "name": "people.save",
+      "summary": "Gives the dexd with this `code` a `name`, or another one.",
+      "description": "Gives the dexd with this `code` a `name`, or another one. Ask the person for their code by a way you trust. A whole peer id will do as well.",
+      "paramStructure": "either",
+      "params": [
+        {
+          "name": "code",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "name",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/Person"
+        }
+      }
+    },
+    {
       "name": "prices.enable",
       "summary": "Switches the outside price services (api.coingecko.com and api.coinpaprika.com) on or off.",
       "description": "Switches the outside price services (api.coingecko.com and api.coinpaprika.com) on or off. Saved; it beats `[prices]` in dexd.toml from then on. While on, those sites see this computer's internet address and the names of the coins dexd follows, nothing about the wallet, offers or amounts. Returns the same as `prices.get`.",
@@ -1877,6 +2009,10 @@
           },
           "claim_fee_quote_units": {
             "type": "integer"
+          },
+          "hidden_count": {
+            "type": "integer",
+            "description": "How many live offers are left out of everything above but the suggested price, because their makers are not among the people you saved (see `people.only_saved`)."
           }
         },
         "required": [
@@ -1894,7 +2030,8 @@
           "yours_base_units",
           "yours_quote_units",
           "claim_fee_base_units",
-          "claim_fee_quote_units"
+          "claim_fee_quote_units",
+          "hidden_count"
         ]
       },
       "ChangeNotice": {
@@ -2132,6 +2269,23 @@
           "text"
         ]
       },
+      "IdBackup": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "backup": {
+            "type": "string",
+            "description": "The identity, encrypted with the password: one line of text to keep in a file or a password manager."
+          }
+        },
+        "required": [
+          "code",
+          "backup"
+        ]
+      },
       "NetInfoDto": {
         "type": "object",
         "description": "",
@@ -2307,6 +2461,17 @@
           },
           "maker": {
             "type": "string"
+          },
+          "person": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Person"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Who `maker` is to you: their short code, the name you gave them and your swaps with them. `null` on your own order."
           },
           "pair": {
             "type": "string"
@@ -2501,6 +2666,67 @@
           "expires_in_secs"
         ]
       },
+      "PeopleView": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Your own code, for others to save. `null` when the peer network is switched off."
+          },
+          "only_saved": {
+            "type": "boolean",
+            "description": "Only offers from people you saved are listed and used."
+          },
+          "people": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Person"
+            },
+            "description": "Those you saved, by name, then the others you have completed swaps with (`name` is `null`), most swaps first."
+          }
+        },
+        "required": [
+          "only_saved",
+          "people"
+        ]
+      },
+      "Person": {
+        "type": "object",
+        "description": "The dexd behind an offer or a swap.",
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "The short code of its identity, such as `K7QF-2M9X-4TRB-8WHC`. Only the dexd that holds the identity can make offers under it."
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The name you gave it with `people.save`. Never one it chose itself."
+          },
+          "swaps_done": {
+            "type": "integer",
+            "description": "How many swaps you have completed with it."
+          }
+        },
+        "required": [
+          "code",
+          "swaps_done"
+        ]
+      },
       "PriceDto": {
         "type": "object",
         "description": "One coin's approximate price for display.",
@@ -2673,6 +2899,17 @@
           },
           "maker": {
             "type": "string"
+          },
+          "person": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Person"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Who `maker` is to you."
           },
           "summary": {
             "type": "string",
@@ -2973,6 +3210,17 @@
               }
             ],
             "description": "How many other dexds are watching this swap for you, ready to finish it if yours is off. Only while it matters: when you lock second and your coins are about to be, or are, locked."
+          },
+          "person": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Person"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The other side. `null` when the swap did not run over the peer network."
           },
           "steps": {
             "type": "array",
@@ -3576,7 +3824,7 @@
         "code": 1300,
         "message": "SwapsActive",
         "data": {
-          "hint": "A swap is still running, and dexd needs the wallet to finish it safely. Wait until swaps.list shows it as finished (or refunded), then lock the wallet."
+          "hint": "A swap is still running, and dexd needs the wallet to finish it safely. Wait until swaps.list shows it as finished (or refunded), then try again."
         }
       },
       "SwapNotFound": {

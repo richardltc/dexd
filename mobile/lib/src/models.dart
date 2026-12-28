@@ -1,6 +1,8 @@
 /// What the screens show. Amounts are always whole numbers of the smallest unit.
 library;
 
+import 'people.dart';
+
 /// The newest block of a coin that the phone has checked.
 class ChainTip {
   const ChainTip({required this.height, required this.time});
@@ -38,6 +40,7 @@ class MarketOrder {
     required this.getCoin,
     required this.getUnits,
     required this.expiresAt,
+    this.person,
     BigInt? leastGiveUnits,
     BigInt? leastGetUnits,
   })  : leastGiveUnits = leastGiveUnits ?? giveUnits,
@@ -50,6 +53,9 @@ class MarketOrder {
   final String getCoin;
   final BigInt getUnits;
   final int expiresAt;
+
+  /// Who made it.
+  final Person? person;
 
   /// The least of it that can be taken.
   final BigInt leastGiveUnits;

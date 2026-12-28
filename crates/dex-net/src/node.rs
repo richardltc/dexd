@@ -216,6 +216,7 @@ pub struct P2p {
     cmd: mpsc::Sender<Cmd>,
     peer_id: PeerId,
     identity: libp2p::identity::Keypair,
+    key_path: std::path::PathBuf,
     channels: std::sync::Mutex<Option<Channels>>,
 }
 
@@ -334,7 +335,7 @@ impl P2p {
         });
         let disc = Discovery { map_port: map_port.filter(|_| cfg.upnp), declared: cfg.external_addrs.clone(), bans_path: cfg.bans_path.clone(), target: cfg.target_peers, peers_path: cfg.peers_path.clone(), allow_local, seeds, pinned };
         tokio::spawn(run(swarm, cmd_rx, out, id_proto, known, disc, gate));
-        Ok(P2p { cmd: cmd_tx, peer_id, identity, channels: std::sync::Mutex::new(Some(Channels { swap: swap_rx, book: book_rx, gossip: gossip_rx, peers: peer_rx })) })
+        Ok(P2p { cmd: cmd_tx, peer_id, identity, key_path: cfg.key_path, channels: std::sync::Mutex::new(Some(Channels { swap: swap_rx, book: book_rx, gossip: gossip_rx, peers: peer_rx })) })
     }
 
     pub fn peer_id(&self) -> PeerId {
@@ -344,6 +345,11 @@ impl P2p {
     /// The network identity key, used to sign this dexd's orders.
     pub fn identity(&self) -> &libp2p::identity::Keypair {
         &self.identity
+    }
+
+    /// The file the identity is kept in.
+    pub fn key_path(&self) -> &std::path::Path {
+        &self.key_path
     }
 
     /// The channels of incoming messages. There is only one set: the first caller gets it.

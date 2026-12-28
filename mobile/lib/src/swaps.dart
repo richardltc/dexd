@@ -9,6 +9,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
+import 'people.dart';
 import 'rust_bridge.dart';
 
 /// A build for trying things with coins that are worth nothing. With real coins the core keeps swaps small for now.
@@ -72,6 +73,7 @@ class Swap {
         progress = (j['progress_percent'] as num).toInt(),
         deadline = (j['deadline'] as num?)?.toInt(),
         finished = j['finished'] as bool,
+        person = Person.maybe(j['person']),
         watchers = (j['watchers'] as num?)?.toInt(),
         sendCoin = j[j['locks_first'] == true ? 'coin_a' : 'coin_b'] as String,
         getCoin = j[j['locks_first'] == true ? 'coin_b' : 'coin_a'] as String,
@@ -89,6 +91,9 @@ class Swap {
   final int? deadline;
   final bool finished;
   final int? watchers;
+
+  /// The other side.
+  final Person? person;
   final String sendCoin;
   final String getCoin;
   final BigInt sendUnits;
@@ -254,6 +259,11 @@ class _ReviewSheetState extends State<_ReviewSheet> {
               for (final (i, f) in (q['fees'] as List).cast<Map<String, dynamic>>().indexed)
                 row(i == 0 ? 'Network fee on top' : 'Network fee out of what you get', '${f['text']}'),
               row('Arrives in your wallet', '${q['receive']}', strong: true),
+              for (final p in {
+                for (final f in (q['fills'] as List? ?? const []).cast<Map<String, dynamic>>())
+                  if (Person.maybe(f['person']) case final p?) p.code: p,
+              }.values)
+                row('From', p.text),
               row('Usually takes', roughly((q['estimated_duration_secs'] as num).toInt())),
               for (final w in q['warnings'] as List)
                 Padding(padding: const EdgeInsets.only(top: 6), child: Text('$w', style: tt.bodySmall?.copyWith(color: sc.error))),
@@ -359,6 +369,13 @@ class SwapScreen extends StatelessWidget {
                 Text('${amount(s.sendUnits)} ${s.sendCoin} → ${amount(s.getUnits)} ${s.getCoin}', style: tt.headlineSmall?.copyWith(fontWeight: FontWeight.w700)),
                 const SizedBox(height: 6),
                 Text(s.headline, style: tt.bodyLarge),
+                if (s.person case final p?)
+                  Row(
+                    children: [
+                      Flexible(child: Text('With ${p.text}', semanticsLabel: 'With ${p.spoken}', style: tt.bodyMedium?.copyWith(color: sc.onSurfaceVariant))),
+                      if (p.name == null) TextButton(onPressed: () => askName(context, p.code, call: call), child: const Text('Save')),
+                    ],
+                  ),
                 if (!s.finished) ...[const SizedBox(height: 12), LinearProgressIndicator(value: s.progress / 100, minHeight: 6)],
                 const SizedBox(height: 16),
                 if (s.steps.isNotEmpty)

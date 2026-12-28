@@ -193,8 +193,60 @@ function swapItem(s) {
       h("span", { class: "swaphead" },
         h("span", { class: "swappair" }, h("span", { class: "amt" }, h("span", { class: "num" }, fmtUnits(s.amount_a_units, s.coin_a)), coinLabel(s.coin_a)), h("span", { class: "arrows", "aria-label": "for" }, "⇄"), h("span", { class: "amt" }, h("span", { class: "num" }, fmtUnits(s.amount_b_units, s.coin_b)), coinLabel(s.coin_b))),
         stateTag(s)),
-      h("span", { class: "swapstatus" }, s.role === "maker" ? "Someone took your offer. " : "You took an offer. ", s.status),
+      h("span", { class: "swapstatus" }, s.role === "maker" ? `${s.person?.name ?? "Someone"} took your offer. ` : `You took ${s.person?.name ? `an offer from ${s.person.name}` : "an offer"}. `, s.status),
     ));
+}
+
+/** Who an offer or a swap is with: the name you gave them, or the code of their dexd. Never a name they chose. */
+function who(p) {
+  if (!p) return null;
+  const done = p.swaps_done ? ` · ${p.swaps_done} ${p.swaps_done === 1 ? "swap" : "swaps"} with you` : "";
+  return h("span", { class: "who" }, p.name
+    ? h("strong", { title: `You saved this person. Their code is ${p.code}` }, p.name, h("span", { class: "known", "aria-hidden": "true" }, " ✓"), h("span", { class: "sr-only" }, " (saved)"))
+    : h("code", {}, p.code), done);
+}
+
+/** Asks for a name for the dexd with this code, and saves it. The person as saved, or null. */
+function askName(code, name = "") {
+  return new Promise((done) => {
+    const error = h("div");
+    const input = h("input", { id: "who-name", autocomplete: "off", maxlength: "40", required: true, value: name });
+    const save = h("button", { type: "submit" }, "Save");
+    const no = h("button", { type: "button", class: "secondary" }, "Cancel");
+    const form = h("form", { autocomplete: "off" },
+      h("h2", { id: "who-title" }, name ? `Rename ${name}` : "Save this person"),
+      h("p", {}, "Their code is ", h("code", {}, code), ". ", name ? "" : "Save it only if they gave you this code themselves, so that you know it is really them."),
+      h("label", { for: "who-name" }, "Name ", h("span", { class: "hint" }, "(only you see it)")), input, error,
+      h("div", { class: "actions" }, save, no));
+    const dlg = h("dialog", { class: "modal", "aria-labelledby": "who-title" }, form);
+    let saved = null;
+    form.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      saved = await guarded(error, save, () => rpc("people.save", { code, name: input.value })) ?? null;
+      if (saved) { say(`${saved.name} is saved.`); dlg.close(); }
+    });
+    no.addEventListener("click", () => dlg.close());
+    dlg.addEventListener("click", (e) => { if (e.target === dlg) dlg.close(); });
+    dlg.addEventListener("close", () => { dlg.remove(); done(saved); });
+    document.body.append(dlg);
+    dlg.showModal();
+    input.select();
+  });
+}
+
+/** Copies text, or selects it in `el` where the browser does not allow that. */
+async function copyText(text, el, button) {
+  try {
+    await navigator.clipboard.writeText(text);
+    say("Copied.");
+    button.textContent = "Copied";
+  } catch {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    getSelection().removeAllRanges();
+    getSelection().addRange(range);
+    button.textContent = "Press Ctrl+C";
+  }
 }
 
 function stateTag(info) {
@@ -778,6 +830,11 @@ async function viewProgress(id) {
   sessionStorage.removeItem("dexd.notes");
   let last = "";
   let reading = new Set(); // coins whose wallet is still reading blocks (after a start or a restore), so what it shows may lag
+  const saveBtn = (code) => {
+    const b = h("button", { type: "button", class: "secondary small" }, "Save this person");
+    b.addEventListener("click", async () => { if (await askName(code)) await poll(); });
+    return b;
+  };
   function draw(info) {
     const sig = info.status + info.progress_percent + info.state + (info.user_action ?? "");
     if (sig !== last) {
@@ -790,6 +847,7 @@ async function viewProgress(id) {
         h("div", { class: "coin" }, h("span", { class: "name swappair" }, h("span", { class: "amt" }, h("span", { class: "num" }, fmtUnits(info.amount_a_units, info.coin_a)), coinLabel(info.coin_a)), h("span", { class: "arrows", "aria-label": "for" }, "⇄"), h("span", { class: "amt" }, h("span", { class: "num" }, fmtUnits(info.amount_b_units, info.coin_b)), coinLabel(info.coin_b))), stateTag(info)),
         h("p", { class: "status-line" }, info.status),
         info.steps?.length ? stepList(info.steps) : h("progress", { max: 100, value: info.progress_percent, "aria-label": "Progress" }),
+        info.person ? h("p", { class: "status-line" }, "With ", who(info.person), " ", info.person.name ? null : saveBtn(info.person.code)) : null,
         h("p", { class: "muted" }, info.steps?.length ? `You are the ${info.role === "taker" ? "one who asked for the swap" : "one who made the offer"}.` : `${info.progress_percent}% · you are the ${info.role === "taker" ? "one who asked for the swap" : "one who made the offer"}`),
         info.sides?.length ? h("div", { class: "sides" }, info.sides.map((sd) => sideCard(sd, Boolean(info.steps?.length), reading))) : null,
         info.user_action ? h("div", { class: "alert warn", role: "alert" }, info.user_action) : null,
@@ -902,19 +960,7 @@ function coinCard(coin, redraw, panel) {
     }
     const copy = h("button", { type: "button", class: "secondary" }, "Copy");
     const addr = h("div", { class: "addr", id: `addr-${coin}` }, a.address);
-    copy.addEventListener("click", async () => {
-      try {
-        await navigator.clipboard.writeText(a.address);
-        say("Address copied.");
-        copy.textContent = "Copied";
-      } catch {
-        const range = document.createRange();
-        range.selectNodeContents(addr);
-        getSelection().removeAllRanges();
-        getSelection().addRange(range);
-        copy.textContent = "Press Ctrl+C";
-      }
-    });
+    copy.addEventListener("click", () => copyText(a.address, addr, copy));
     const qr = a.qr ? h("div", { class: "addr-qr" }, qrSvg(a.qr, `QR code for the ${coin} address`, 200)) : null;
     area.replaceChildren(
       h("p", {}, `Send only ${coin} to this address:`),
@@ -1433,6 +1479,113 @@ async function viewSettings() {
   const redraw = serial(draw);
   onChange(["coins", "network", "wallet"], () => redraw().catch(() => {}));
   every(2000, () => { if (due(lastDraw, 10000)) redraw().catch(() => {}); }); // "running for" counts minutes
+}
+
+// ---- people: who is behind an offer, and your own ID
+
+async function viewPeople() {
+  const mine = h("div", { class: "card" });
+  const error = h("div");
+  const list = h("div");
+  const only = h("input", { type: "checkbox", id: "only-saved" });
+  const add = h("form", { autocomplete: "off" },
+    h("div", { class: "row" }, field("who-code", "Their code", { required: true, spellcheck: "false", placeholder: "K7QF-2M9X-4TRB-8WHC" }), field("who-new", "Name", { required: true, maxlength: "40" }, "(only you see it)")),
+    h("div", { class: "actions" }, h("button", { type: "submit" }, "Save this person")));
+  page("People", h("h1", {}, "People"),
+    h("p", { class: "lead" }, "Every offer is signed by the dexd that made it. Save the codes of people you know, and you will see when an offer is theirs."),
+    mine,
+    h("div", { class: "card" }, h("h2", {}, "People you know"), list, h("h3", {}, "Save someone"),
+      h("p", { class: "muted" }, "Ask for their code in a way you trust, such as a message from them. A name that someone gives themselves proves nothing, so dexd never shows you one."),
+      add, error,
+      h("label", { class: "check", for: "only-saved" }, only, h("span", {}, "Only show and use offers from people I saved")),
+      h("p", { class: "muted" }, "Anyone can still take the offers you make. Your coins are protected in every swap, with a stranger or a friend.")),
+    isDevice ? null : idCard());
+  let view = null;
+  function draw() {
+    const copy = h("button", { type: "button", class: "secondary" }, "Copy");
+    const code = h("div", { class: "addr mycode", id: "my-code" }, view.code ?? "");
+    copy.addEventListener("click", () => copyText(view.code, code, copy));
+    mine.replaceChildren(h("h2", {}, "Your code"), ...(view.code
+      ? [code, h("div", { class: "actions" }, copy), h("p", { class: "muted" }, "Give it to people who swap with you. It says which offers are yours, and holds no secret. A dexd on another computer or phone has a code of its own.")]
+      : [h("p", { class: "muted" }, "The peer network is switched off in dexd.toml, so this dexd has none.")]));
+    only.checked = view.only_saved;
+    list.replaceChildren(view.people.length === 0 ? h("p", { class: "muted" }, "You have not saved anyone yet.") : h("ul", { class: "hm-list" }, view.people.map((p) => {
+      const name = h("button", { type: "button", class: "secondary small" }, p.name ? "Rename" : "Save");
+      name.addEventListener("click", async () => { if (await askName(p.code, p.name ?? "")) await load(); });
+      const rm = p.name ? h("button", { type: "button", class: "secondary small", "aria-label": `Remove ${p.name}` }, "Remove") : null;
+      rm?.addEventListener("click", async () => { await guarded(error, rm, () => rpc("people.remove", { code: p.code })); await load(); });
+      return h("li", { class: "hm-route" },
+        h("span", { class: "hm-route-text" }, who(p), p.name ? h("small", { class: "muted" }, h("code", {}, p.code)) : h("small", { class: "muted" }, "Not saved")), h("span", { class: "pair" }, name, rm));
+    })));
+  }
+  async function load() {
+    try {
+      view = await rpc("people.list");
+      draw();
+    } catch (e) {
+      list.replaceChildren(errorBox(e));
+    }
+  }
+  add.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const [code, name] = [add.querySelector("#who-code"), add.querySelector("#who-new")];
+    const saved = await guarded(error, add.querySelector("button"), () => rpc("people.save", { code: code.value, name: name.value }));
+    if (saved) { say(`${saved.name} is saved.`); code.value = name.value = ""; await load(); }
+  });
+  only.addEventListener("change", async () => { await guarded(error, only, () => rpc("people.only_saved", { enabled: only.checked })); await load(); });
+  onChange(["swaps"], () => load());
+  await load();
+}
+
+/** A backup of this dexd's ID, and taking one back. */
+function idCard() {
+  const error = h("div");
+  const made = h("div");
+  const save = h("form", { autocomplete: "off" },
+    field("id-pw", "Password for the backup", { type: "password", required: true, minlength: "8", autocomplete: "new-password" }, "(at least 8 characters)"),
+    field("id-pw2", "The same password again", { type: "password", required: true, autocomplete: "new-password" }),
+    h("div", { class: "actions" }, h("button", { type: "submit" }, "Make the backup")));
+  save.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const [a, b] = [save.querySelector("#id-pw"), save.querySelector("#id-pw2")];
+    made.replaceChildren();
+    if (a.value !== b.value) return error.replaceChildren(h("div", { class: "alert bad", role: "alert" }, "The two passwords are not the same."));
+    const r = await guarded(error, save.querySelector("button"), () => rpc("people.id_backup", { password: a.value }));
+    if (!r) return;
+    a.value = b.value = "";
+    const text = `The dexd ID ${r.code}, encrypted with the password you chose. This is not your wallet: keep your recovery words too.\n${r.backup}\n`;
+    const link = h("a", { class: "button", href: URL.createObjectURL(new Blob([text], { type: "text/plain" })), download: `dexd-id-${r.code}.txt` }, "Save the file");
+    const shown = h("div", { class: "addr" }, r.backup);
+    const copy = h("button", { type: "button", class: "secondary" }, "Copy it instead");
+    copy.addEventListener("click", () => copyText(r.backup, shown, copy));
+    made.replaceChildren(h("div", { class: "alert ok" }, "Your backup is ready. Keep it, and its password, somewhere other than this computer."), shown, h("div", { class: "actions" }, link, copy));
+    say("Your backup is ready.");
+  });
+  const error2 = h("div");
+  const text = h("textarea", { id: "id-text", rows: "4", required: true, spellcheck: "false" });
+  const file = h("input", { type: "file", id: "id-file", accept: ".txt,text/plain" });
+  file.addEventListener("change", async () => { if (file.files[0] && file.files[0].size < 100000) text.value = await file.files[0].text(); });
+  const back = h("form", { autocomplete: "off" },
+    h("div", { class: "alert warn" }, "Never use one ID on two computers at the same time: other people would reach only one of them. dexd restarts, and the ID you have now is kept in its data folder."),
+    h("label", { for: "id-file" }, "The file with the backup"), file,
+    h("label", { for: "id-text" }, "Or paste it here"), text,
+    field("id-back-pw", "The backup's password", { type: "password", required: true, autocomplete: "off" }), error2,
+    h("div", { class: "actions" }, h("button", { type: "submit" }, "Use this ID and restart dexd")));
+  const card = h("div", { class: "card" }, h("h2", {}, "Keep your ID"),
+    h("p", { class: "muted" }, "Your recovery words bring back your coins, but not your ID. Without this backup you are a stranger to everyone after dexd is installed again. The backup holds no coins."),
+    save, error, made,
+    h("details", {}, h("summary", {}, "Use an ID from a backup"), back));
+  back.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const pw = back.querySelector("#id-back-pw");
+    const code = await guarded(error2, back.querySelector("button"), () => rpc("people.id_restore", { backup: text.value, password: pw.value }));
+    pw.value = "";
+    if (code) {
+      card.replaceChildren(h("div", { class: "alert ok" }, h("strong", {}, `Your ID is ${code}. dexd is restarting. `), "This page stops working now. If dexd was started from a terminal on this computer a new page opens by itself; otherwise run ", h("code", {}, "dex-cli ui"), "."));
+      say("Your ID was restored. dexd is restarting.");
+    }
+  });
+  return card;
 }
 
 // ---- offers (the maker side)
@@ -2653,6 +2806,7 @@ async function viewQuickSwap() {
   const dirText = h("strong", {}, `${fromCoin} → ${toCoin}`);
   const modeHint = h("span", { class: "muted" }, "Takes best available offers");
   const cta = h("button", { type: "button", class: "qs-cta" }, "Review swap");
+  const hiddenBox = h("div", { role: "status" }); // offers left out because their makers are not saved
   const noneBox = h("div", { role: "status" }); // "nobody offers this right now", where it cannot be missed
   const optionsBox = h("section", { class: "card qs-more" }); // Swap now: what else can be had for the coin being sent
   const takeBox = h("section", { class: "card qs-more", hidden: true }); // Swap now: each offer for the coins chosen, to pick one
@@ -2849,7 +3003,7 @@ async function viewQuickSwap() {
     if (small > all) return null;
     const isBase = x.from === x.base;
     const cost = (b) => (isBase ? b : (b * price + ONE - 1n) / ONE), gain = (b) => (isBase ? (b * price) / ONE : b);
-    return { id: o.order_id, send: cost(all), get: gain(all), least: cost(small), leastGet: gain(small), whole: small === all, price };
+    return { id: o.order_id, send: cost(all), get: gain(all), least: cost(small), leastGet: gain(small), whole: small === all, price, person: o.person };
   }
   /** Other people's offers for the chosen swap that can be taken, best first. */
   function takeable() {
@@ -2909,13 +3063,16 @@ async function viewQuickSwap() {
     const amount = (n, c) => `${groupText(fmtScaled(n))} ${c}`;
     redrawIn(takeBox, [h("h2", {}, `${toCoin} you can get for ${fromCoin}`), h("ul", { class: "hm-list" }, all.slice(0, 8).map((t) => h("li", { class: "hm-route" },
       h("span", { class: "hm-route-text num" }, h("strong", {}, `${amount(t.get, toCoin)} for ${amount(t.send, fromCoin)}`),
-        h("small", { class: "muted" }, `${rateWords(t.price, x.base, x.quoteCoin)} · ${t.whole ? "all of it, in one swap" : `or part of it, from ${amount(t.least, fromCoin)}`}`)),
+        h("small", { class: "muted" }, `${rateWords(t.price, x.base, x.quoteCoin)} · ${t.whole ? "all of it, in one swap" : `or part of it, from ${amount(t.least, fromCoin)}`}`),
+        t.person ? h("small", { class: "muted" }, "From ", who(t.person), " ", t.person.name ? null : h("button", { type: "button", class: "secondary small", "data-save": t.person.code }, "Save")) : null),
       mine?.id === t.id ? h("span", { class: "tag ok" }, "Picked")
         : h("button", { type: "button", class: "secondary small", "data-offer": t.id, "aria-label": `Pick ${amount(t.get, toCoin)} for ${amount(t.send, fromCoin)}` }, "Pick")))),
       all.length > 8 ? h("p", { class: "muted" }, `and ${all.length - 8} more`) : null].filter(Boolean));
   }
   // on the box, as redrawIn may keep the buttons that are there
   takeBox.addEventListener("click", (e) => {
+    const code = e.target.dataset?.save;
+    if (code) return void askName(code).then((saved) => saved && refreshData()).catch(() => {});
     const t = takeable().find((o) => o.id === e.target.dataset?.offer);
     if (t) pick(t);
   });
@@ -2947,6 +3104,15 @@ async function viewQuickSwap() {
     drawQuote();
     refreshData().catch(() => {});
   }
+  function drawHidden() {
+    const n = books.get(pairOf(fromCoin, toCoin))?.hidden_count ?? 0;
+    redrawIn(hiddenBox, n ? [h("div", { class: "notice" }, `${n === 1 ? "1 offer on these coins is" : `${n} offers on these coins are`} hidden, because you only want offers from people you saved. `,
+      h("button", { type: "button", class: "secondary small" }, "Show everyone's"))] : []);
+  }
+  hiddenBox.addEventListener("click", async (e) => {
+    if (e.target.tagName !== "BUTTON") return;
+    if (await guarded(errorBoxSlot, e.target, () => rpc("people.only_saved", { enabled: false }))) await refreshData();
+  });
   function drawNone(yours) {
     const show = mode === "now" && nobody();
     redrawIn(noneBox, show ? [h("div", { class: "alert warn" },
@@ -3085,6 +3251,7 @@ async function viewQuickSwap() {
   function drawAll() {
     syncIcons();
     drawMeta();
+    drawHidden();
     fillGet(false);
     showShares();
     drawLeast();
@@ -3121,7 +3288,8 @@ async function viewQuickSwap() {
         h("dt", {}, "You get"), h("dd", { class: "num" }, quote.get),
         h("dt", {}, "Network fee out of it"), h("dd", { class: "num" }, quote.fees?.[1]?.text ?? "—"),
         h("dt", {}, "Arrives in your wallet"), h("dd", { class: "num qs-arrives" }, quote.receive),
-        h("dt", {}, "Rate"), h("dd", { class: "num" }, quote.price)),
+        h("dt", {}, "Rate"), h("dd", { class: "num" }, quote.price),
+        quote.fills?.some((f) => f.person) ? [h("dt", {}, "From"), h("dd", {}, [...new Map(quote.fills.filter((f) => f.person).map((f) => [f.person.code, f.person])).values()].map((p) => h("div", {}, who(p))))] : null),
       ...(quote.warnings ?? []).map((w) => h("div", { class: "alert warn" }, w)),
       startBtn));
   }
@@ -3254,6 +3422,7 @@ async function viewQuickSwap() {
         fillNote,
         arrives,
         toMeta)),
+    hiddenBox,
     noneBox,
     rateBox,
     partsBox,
@@ -3302,6 +3471,7 @@ async function route() {
   if (!S.wallet.exists) return isDevice ? viewNoWalletHere() : viewSetup();
   if (name === "backup" && S.wallet.unlocked) return viewBackup();
   if (name === "settings") return viewSettings();
+  if (name === "people") return viewPeople();
   if (!S.wallet.unlocked) return viewUnlock();
   if (name === "wallet") return viewWallet();
   if (name === "history") return viewHistory();

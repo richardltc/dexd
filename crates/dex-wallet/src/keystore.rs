@@ -79,30 +79,7 @@ impl Keystore {
         if self.exists() {
             return Err(already_exists());
         }
-        let password = normalise_password(password)?;
-        let mut salt = [0u8; SALT_LEN];
-        let mut nonce = [0u8; NONCE_LEN];
-        getrandom::fill(&mut salt).map_err(|e| DexError::internal(format!("no OS randomness: {e}")))?;
-        getrandom::fill(&mut nonce).map_err(|e| DexError::internal(format!("no OS randomness: {e}")))?;
-
-        let mut header = Vec::with_capacity(HEADER_LEN);
-        header.extend_from_slice(MAGIC);
-        header.push(VERSION);
-        header.extend_from_slice(&self.params.m_cost.to_le_bytes());
-        header.extend_from_slice(&self.params.t_cost.to_le_bytes());
-        header.extend_from_slice(&self.params.p_cost.to_le_bytes());
-        header.extend_from_slice(&salt);
-        header.extend_from_slice(&nonce);
-
-        let key = derive_key(&password, &salt, self.params)?;
-        let cipher = cipher(&key);
-        let entropy = wallet.entropy();
-        let ciphertext = cipher
-            .encrypt(&XNonce::from(nonce), Payload { msg: &entropy, aad: &header })
-            .map_err(|_| DexError::internal("encryption failed"))?;
-
-        let mut file = header;
-        file.extend_from_slice(&ciphertext);
+        let file = seal(MAGIC, &wallet.entropy(), password, self.params)?;
         fsutil::write_new_file(&self.path, &file).map_err(|e| match e.kind() {
             std::io::ErrorKind::AlreadyExists => already_exists(),
             _ => DexError::new(ErrorCode::Storage, format!("cannot write wallet file {}: {e}", self.path.display())),
@@ -116,27 +93,68 @@ impl Keystore {
             _ => DexError::new(ErrorCode::Storage, format!("cannot read wallet file {}: {e}", self.path.display())),
         })?;
         let corrupt = |why: &str| DexError::new(ErrorCode::WalletFileCorrupt, format!("wallet file is not readable: {why}"));
-        if bytes.len() < HEADER_LEN + 16 || &bytes[..4] != MAGIC {
-            return Err(corrupt("not a dexd wallet file"));
-        }
-        if bytes[4] != VERSION {
-            return Err(corrupt("unsupported wallet file version; upgrade dexd"));
-        }
-        let u32_at = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().expect("4 bytes"));
-        let params = KdfParams { m_cost: u32_at(5), t_cost: u32_at(9), p_cost: u32_at(13) };
-        let salt = &bytes[17..17 + SALT_LEN];
-        let nonce = &bytes[17 + SALT_LEN..HEADER_LEN];
-        let (header, ciphertext) = bytes.split_at(HEADER_LEN);
-
-        let password = normalise_password(password).map_err(|_| wrong_password())?;
-        let key = derive_key(&password, salt, params).map_err(|_| corrupt("bad key-derivation parameters"))?;
-        let entropy = Zeroizing::new(
-            cipher(&key)
-                .decrypt(&XNonce::try_from(nonce).expect("24 bytes"), Payload { msg: ciphertext, aad: header })
-                .map_err(|_| wrong_password())?,
-        );
+        let entropy = unseal(MAGIC, &bytes, password).map_err(|e| match e {
+            Unsealed::NotOurs => corrupt("not a dexd wallet file"),
+            Unsealed::Newer => corrupt("unsupported wallet file version; upgrade dexd"),
+            Unsealed::BadParams => corrupt("bad key-derivation parameters"),
+            Unsealed::WrongPassword => wrong_password(),
+        })?;
         Wallet::from_entropy(&entropy).map_err(|_| corrupt("decrypted data is not valid"))
     }
+}
+
+/// Encrypts `secret` with `password`, in the format above with `magic` in place of "DEXW".
+pub fn seal(magic: &[u8; 4], secret: &[u8], password: &str, params: KdfParams) -> Result<Vec<u8>, DexError> {
+    let password = normalise_password(password)?;
+    let mut salt = [0u8; SALT_LEN];
+    let mut nonce = [0u8; NONCE_LEN];
+    getrandom::fill(&mut salt).map_err(|e| DexError::internal(format!("no OS randomness: {e}")))?;
+    getrandom::fill(&mut nonce).map_err(|e| DexError::internal(format!("no OS randomness: {e}")))?;
+
+    let mut out = Vec::with_capacity(HEADER_LEN + secret.len() + 16);
+    out.extend_from_slice(magic);
+    out.push(VERSION);
+    out.extend_from_slice(&params.m_cost.to_le_bytes());
+    out.extend_from_slice(&params.t_cost.to_le_bytes());
+    out.extend_from_slice(&params.p_cost.to_le_bytes());
+    out.extend_from_slice(&salt);
+    out.extend_from_slice(&nonce);
+
+    let key = derive_key(&password, &salt, params)?;
+    let ciphertext = cipher(&key).encrypt(&XNonce::from(nonce), Payload { msg: secret, aad: &out }).map_err(|_| DexError::internal("encryption failed"))?;
+    out.extend_from_slice(&ciphertext);
+    Ok(out)
+}
+
+/// Why `unseal` gave nothing.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Unsealed {
+    NotOurs,
+    Newer,
+    BadParams,
+    WrongPassword,
+}
+
+/// Decrypts what `seal` made.
+pub fn unseal(magic: &[u8; 4], bytes: &[u8], password: &str) -> Result<Zeroizing<Vec<u8>>, Unsealed> {
+    if bytes.len() < HEADER_LEN + 16 || &bytes[..4] != magic {
+        return Err(Unsealed::NotOurs);
+    }
+    if bytes[4] != VERSION {
+        return Err(Unsealed::Newer);
+    }
+    let u32_at = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().expect("4 bytes"));
+    let params = KdfParams { m_cost: u32_at(5), t_cost: u32_at(9), p_cost: u32_at(13) };
+    // the numbers may come from someone else: none may ask for more memory or time than there is
+    if params.m_cost > 1024 * 1024 || params.t_cost > 64 || params.p_cost > 16 {
+        return Err(Unsealed::BadParams);
+    }
+    let (header, ciphertext) = bytes.split_at(HEADER_LEN);
+    let salt = &header[17..17 + SALT_LEN];
+    let nonce = &header[17 + SALT_LEN..];
+    let password = normalise_password(password).map_err(|_| Unsealed::WrongPassword)?;
+    let key = derive_key(&password, salt, params).map_err(|_| Unsealed::BadParams)?;
+    cipher(&key).decrypt(&XNonce::try_from(nonce).expect("24 bytes"), Payload { msg: ciphertext, aad: header }).map(Zeroizing::new).map_err(|_| Unsealed::WrongPassword)
 }
 
 /// Normalises a password to Unicode NFKD, so the same password typed on different systems
@@ -223,6 +241,29 @@ mod tests {
         let ks = keystore(&dir);
         ks.save_new(&Wallet::generate(12).unwrap(), "caf\u{e9} au lait").unwrap(); // precomposed é
         ks.unlock("cafe\u{301} au lait").unwrap(); // e + combining accent
+    }
+
+    #[test]
+    fn a_wallet_file_from_before_still_opens() {
+        // made by dexd 0.2.4: the words are "abandon" eleven times and "about"
+        let dir = tempfile::tempdir().unwrap();
+        let ks = keystore(&dir);
+        std::fs::write(ks.path(), hex("4445585701400000000100000001000000d1962e30025df783e9d30703af809f7a9901a4a6c757c31eacef46153b3b649518613063e21c673acb2542cc6679b626cacd66e3aa32e68fdd0b081952e9fc835ee8b044f11765d0")).unwrap();
+        assert!(ks.unlock("correct horse").unwrap().recovery_words().ends_with("abandon about"));
+    }
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    #[test]
+    fn sealed_text_that_asks_for_too_much_memory_is_refused() {
+        let mut bytes = seal(b"TEST", b"secret", "correct horse", KdfParams::insecure_for_tests()).unwrap();
+        assert_eq!(&**unseal(b"TEST", &bytes, "correct horse").unwrap(), b"secret");
+        assert_eq!(unseal(b"DEXW", &bytes, "correct horse").unwrap_err(), Unsealed::NotOurs);
+        assert_eq!(unseal(b"TEST", &bytes, "wrong horse!").unwrap_err(), Unsealed::WrongPassword);
+        bytes[5..9].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(unseal(b"TEST", &bytes, "correct horse").unwrap_err(), Unsealed::BadParams);
     }
 
     #[test]

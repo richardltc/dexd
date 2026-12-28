@@ -200,6 +200,7 @@ async fn run_swap(over_p2p: bool, from_order: bool, restart: bool, stay_locked: 
         taker.swaps_propose(CoinId::Ltc, CoinId::Rdd, "1".into(), "5".into(), maker_addr.clone()).await.unwrap()
     };
     println!("proposed: {}", started.status);
+    assert_eq!(started.person.is_some(), over_p2p, "who the other side is, from the start");
     let id = started.swap_id.clone();
 
     let deadline = Instant::now() + Duration::from_secs(150);
@@ -324,6 +325,13 @@ async fn run_swap(over_p2p: bool, from_order: bool, restart: bool, stay_locked: 
     assert!(got_ltc > 99_000_000 / 2 * 2 - 1_000_000 && got_ltc <= 100_000_000);
     if over_p2p {
         assert!(taker.swaps_outbox().is_empty() && maker.swaps_outbox().is_empty(), "nothing was carried by hand");
+        // each knows the other now, and has one completed swap with them
+        for (me, other) in [(&maker, &taker), (&taker, &maker)] {
+            let code = other.people_list().unwrap().code;
+            let person = me.swaps_get(id.clone()).unwrap().person.unwrap();
+            assert_eq!((Some(person.code), person.swaps_done), (code.clone(), 1));
+            assert_eq!(me.people_list().unwrap().people.iter().map(|p| Some(p.code.clone())).collect::<Vec<_>>(), vec![code]);
+        }
     }
     if restart {
         assert!(maker_restarted && taker_restarted, "the restarts never happened");

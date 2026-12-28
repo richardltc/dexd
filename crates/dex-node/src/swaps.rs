@@ -59,6 +59,13 @@ pub struct SwapHub {
     warned: std::sync::Mutex<std::collections::HashSet<(SwapId, u8)>>,
 }
 
+impl SwapHub {
+    /// Where the other side of a swap is kept in the store.
+    pub(crate) fn peer_key(id: &SwapId) -> String {
+        format!("swap.peer.{}", hex::encode(id))
+    }
+}
+
 struct Pushes(tokio::sync::broadcast::Sender<SwapPush>);
 
 impl Default for Pushes {
@@ -136,6 +143,8 @@ pub struct SwapInfo {
     /// How many other dexds are watching this swap for you, ready to finish it if yours is off. Only while it matters: when
     /// you lock second and your coins are about to be, or are, locked.
     pub watchers: Option<u32>,
+    /// The other side. `null` when the swap did not run over the peer network.
+    pub person: Option<crate::Person>,
     /// The stages of this swap for a step display. Empty when there is nothing to show (a swap that never locked coins).
     pub steps: Vec<SwapStep>,
 }
@@ -212,6 +221,7 @@ fn info_of(rec: &dex_swap::exec::Record) -> SwapInfo {
         reason: st.reason.clone(),
         sides: sides_of(st),
         watchers: None,
+        person: None,
         steps: steps_of(st),
     }
 }
@@ -465,7 +475,7 @@ impl Node {
 
     /// Adds a swap that has just begun to the running ones.
     pub(crate) fn list_swap(&self, active: &mut HashMap<SwapId, Arc<Mutex<Swap>>>, swap: Swap) -> SwapInfo {
-        let info = info_of(&swap.rec);
+        let info = self.with_lock_notice(info_of(&swap.rec), needs_unlock(&swap.rec));
         active.insert(swap.id(), Arc::new(Mutex::new(swap)));
         self.recount_swaps(active);
         info
@@ -473,6 +483,7 @@ impl Node {
 
     pub(crate) fn recount_swaps(&self, active: &HashMap<SwapId, Arc<Mutex<Swap>>>) {
         self.swaps.unfinished.store(active.len(), std::sync::atomic::Ordering::SeqCst);
+        self.people.count_again();
     }
 
     /// Loads unfinished swaps from disk and starts the loop that moves them forward. Call once, inside the runtime,
@@ -629,7 +640,7 @@ impl Node {
             return Err(e);
         }
         let swap = when_wallet_free(|| Swap::propose(env.clone(), swap_id, order_id, coin_a, coin_b, a.0, b.0)).await?;
-        let info = info_of(&swap.rec);
+        let info = self.with_lock_notice(info_of(&swap.rec), needs_unlock(&swap.rec));
         let mut active = self.swaps.active.lock().await;
         active.insert(swap.id(), Arc::new(Mutex::new(swap)));
         self.recount_swaps(&active);
@@ -638,7 +649,7 @@ impl Node {
 
     pub(crate) fn set_swap_peer(&self, swap_id: &SwapId, peer: PeerId, addr: Option<&Multiaddr>) -> Result<(), DexError> {
         let hexid = hex::encode(swap_id);
-        self.store.set_meta(&format!("swap.peer.{hexid}"), peer.to_string().as_bytes())?;
+        self.store.set_meta(&SwapHub::peer_key(swap_id), peer.to_string().as_bytes())?;
         if let Some(a) = addr {
             self.store.set_meta(&format!("swap.addr.{hexid}"), a.to_string().as_bytes())?;
         }
@@ -723,7 +734,7 @@ impl Node {
         let swap = self.swaps.active.lock().await.get(&id).cloned().ok_or_else(not_found)?;
         let mut s = swap.lock().await;
         s.on_message(m).await?;
-        Ok(ReceiveResult { swap_id: hex::encode(id), kind: "swap".into(), info: Some(info_of(&s.rec)), proposal: None })
+        Ok(ReceiveResult { swap_id: hex::encode(id), kind: "swap".into(), info: Some(self.with_lock_notice(info_of(&s.rec), needs_unlock(&s.rec))), proposal: None })
     }
 
     /// The user accepts a waiting proposal: this dexd becomes the maker and will lock its own coins once the
@@ -750,7 +761,7 @@ impl Node {
         }
         let swap = when_wallet_free(|| Swap::accept(env.clone(), p.clone(), na.min_confirmations, nb.min_confirmations)).await?;
         self.swaps.proposals.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
-        let info = info_of(&swap.rec);
+        let info = self.with_lock_notice(info_of(&swap.rec), needs_unlock(&swap.rec));
         let mut active = self.swaps.active.lock().await;
         active.insert(id, Arc::new(Mutex::new(swap)));
         self.recount_swaps(&active);
@@ -808,6 +819,7 @@ impl Node {
 
     /// Unfinished swaps without pre-signed spends cannot claim or refund while the wallet is locked: say so.
     fn with_lock_notice(&self, mut info: SwapInfo, needs_unlock: bool) -> SwapInfo {
+        info.person = parse_id(&info.swap_id).ok().and_then(|id| self.swap_peer(&id)).map(|p| self.person(&p));
         if !info.finished {
             info.watchers = parse_id(&info.swap_id).ok().and_then(|id| self.watchers_of(&id));
         }
@@ -843,7 +855,7 @@ impl Node {
         let swap = self.swaps.active.lock().await.get(&id).cloned().ok_or_else(not_found)?;
         let mut s = swap.lock().await;
         s.abort().await?;
-        Ok(info_of(&s.rec))
+        Ok(self.with_lock_notice(info_of(&s.rec), needs_unlock(&s.rec)))
     }
 
     /// Checks the swap right now (instead of at the next 5-second round). Refunds happen by themselves as soon
@@ -853,7 +865,7 @@ impl Node {
         let swap = self.swaps.active.lock().await.get(&id).cloned().ok_or_else(not_found)?;
         let mut s = swap.lock().await;
         s.tick().await?;
-        Ok(info_of(&s.rec))
+        Ok(self.with_lock_notice(info_of(&s.rec), needs_unlock(&s.rec)))
     }
 
     /// Live notifications about swaps (steps and deadline warnings). Each receiver sees what happens after it subscribes.
@@ -885,7 +897,7 @@ impl Node {
         for id in ids {
             let Ok(Some(bytes)) = self.store.load_swap(id) else { continue };
             let Ok(rec) = decode_record(&bytes) else { continue };
-            let info = info_of(&rec);
+            let info = self.with_lock_notice(info_of(&rec), needs_unlock(&rec));
             let last = self.swaps.announced.lock().unwrap_or_else(|e| e.into_inner()).get(id).copied().unwrap_or(0);
             let Ok(journal) = self.store.swap_journal(id) else { continue };
             for (seq, entry) in journal.into_iter().filter(|(seq, _)| *seq > last) {
@@ -1044,7 +1056,7 @@ impl Node {
         for id in ids {
             let hexid = hex::encode(id);
             let get = |key: String| self.store.get_meta(&key).ok().flatten().and_then(|b| String::from_utf8(b).ok());
-            if let Some(peer) = get(format!("swap.peer.{hexid}")).and_then(|s| s.parse::<PeerId>().ok()) {
+            if let Some(peer) = self.swap_peer(&id) {
                 self.swaps.peers.lock().unwrap_or_else(|e| e.into_inner()).insert(id, peer);
             }
             if let (Some(p2p), Some(addr)) = (self.p2p.get(), get(format!("swap.addr.{hexid}")).and_then(|s| s.parse::<Multiaddr>().ok())) {
