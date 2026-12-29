@@ -52,7 +52,7 @@ void main() {
     Brightness brightness = Brightness.light,
   }) async {
     asked.clear();
-    tester.view.physicalSize = Size(width, 3300);
+    tester.view.physicalSize = Size(width, 5000);
     tester.view.devicePixelRatio = 2.75;
     addTearDown(tester.view.reset);
     await tester.pumpWidget(MaterialApp(
