@@ -930,6 +930,13 @@ The user asked to check once more that nobody can lose coins. Both faults were i
 - **An old secret could be brought back.** The secret came from the wallet's key for that swap number and the swap's id. The one who takes an offer chooses the id, and a wallet restored from its words (or the same words on a second device) counts from zero again. Someone who had swapped with that wallet before could make it use a secret they already knew, and take its coins without locking any. 32 random bytes of our own now go into every secret. They are saved with the swap before the first message. The keys come from the words as before, and swaps under way go on with the secret they have.
 - **What no program can rule out** is as listed in `docs/spec/09-phone-swaps.md`.
 
+## 2026-12-29: a desktop's refund is held by watchers too
+
+- **What was missing:** when someone takes a desktop's offer, the desktop locks first. If its disk died during the swap, the recovery words did not bring those coins back, because they do not describe the contract. Only phones left their refund with watchers.
+- **Now every swap is watched**, whoever locks first. The size limit of phone swaps and the refusal without watchers stay with the phone.
+- **Without two watchers a desktop warns and goes on (user, 2026-12-29).** Only two public dexds watch today, so refusing would stop every swap when one of them is down. The search takes at most three minutes and goes on during the swap. `[watch] require = true` refuses, now also for swaps from your own offers.
+- **Tested on real nodes:** a desktop with the settings dexd comes with locked its LTC and was wiped; the watchers sent the refund after its time, and a new dexd with the words had the coins.
+
 ## 2026-12-28: what is available, and what offers and swaps have a claim on
 
 The user asked to tell available coins from those allocated to a possible swap.

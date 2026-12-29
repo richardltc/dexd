@@ -2,8 +2,8 @@
 //!
 //! - **For others** (off unless `[watch] serve = true`): this dexd takes signed claims and refunds from other dexds, and
 //!   sends them when their owner does not. It needs no wallet and learns no key.
-//! - **For our own swaps**: before our coins leave, if we lock second or took the offer locking first, the claim and refund
-//!   are left with two other dexds. The one we are swapping with is never asked.
+//! - **For our own swaps**: before our coins leave, the claim and refund are left with two other dexds. The one we are
+//!   swapping with is never asked.
 
 use crate::{Node, unix_now};
 use async_trait::async_trait;
@@ -59,10 +59,10 @@ pub struct WatchSettings {
     pub max_swaps: usize,
     /// Watchers to ask first (your own other dexd, for example).
     pub peers: Vec<Multiaddr>,
-    /// Refuse to lock coins (second, or first as the taker of an offer) unless `WANTED` watchers have the swap.
+    /// Refuse to lock coins unless `WANTED` watchers have the swap.
     pub require: bool,
-    /// The same for swaps that began with our own offer, kept as small as those a phone takes. For a device that can be
-    /// lost for good: the phone app sets it.
+    /// Keep swaps that began with our own offer as small as those a phone takes, and refuse at once what cannot be watched.
+    /// The phone app sets it, together with `require`.
     pub always: bool,
 }
 
@@ -89,6 +89,8 @@ struct Cover {
     /// When the last search ended.
     searched: Option<Instant>,
     busy: bool,
+    /// Has it been said (in the log) that coins go out with too few watchers?
+    warned: bool,
 }
 
 #[derive(Default)]
@@ -152,9 +154,10 @@ impl Node {
         WatchStatus { serving: s.serve, swaps: lock(&self.watch.jobs).len(), max_swaps: s.max_swaps, required: s.require, wanted: WANTED }
     }
 
-    /// How many other dexds are watching one of our own swaps, while it needs it.
+    /// How many other dexds are watching one of our own swaps, while it needs it. `None` while they are first looked for,
+    /// also after a restart.
     pub(crate) fn watchers_of(&self, swap_id: &Key) -> Option<u32> {
-        lock(&self.watch.covers).get(swap_id).map(|c| c.have.len() as u32)
+        lock(&self.watch.covers).get(swap_id).filter(|c| c.searched.is_some() || c.have.len() >= WANTED || c.began.elapsed() >= PATIENCE).map(|c| c.have.len() as u32)
     }
 
     pub(crate) fn forget_cover(&self, swap_id: &Key) {
@@ -489,7 +492,7 @@ impl SwapGuard for Guard {
         let Some(job) = job else { return !require };
         let mark = fingerprint(job);
         let mut covers = lock(&node.watch.covers);
-        let c = covers.entry(*swap_id).or_insert_with(|| Cover { job: mark, have: HashMap::new(), began: Instant::now(), searched: None, busy: false });
+        let c = covers.entry(*swap_id).or_insert_with(|| Cover { job: mark, have: HashMap::new(), began: Instant::now(), searched: None, busy: false, warned: false });
         if c.job != mark {
             // a new refund: everyone needs it
             c.job = mark;
@@ -501,10 +504,17 @@ impl SwapGuard for Guard {
             c.busy = true;
             tokio::spawn(node.clone().seek_watchers(*swap_id, job.to_vec()));
         }
-        enough || (!require && (c.searched.is_some() || c.began.elapsed() >= PATIENCE))
+        let go_on = !require && (c.searched.is_some() || c.began.elapsed() >= PATIENCE);
+        if go_on && !enough && !c.warned {
+            c.warned = true;
+            tracing::warn!("swap {}: {} of {WANTED} watchers found. It goes on, and dexd keeps looking: until then, keep this computer safe and dexd running", short(swap_id), c.have.len());
+        }
+        enough || go_on
     }
 
+    /// Every swap, also one that began with our own offer and in which we lock first: a computer can be lost for good too,
+    /// and the recovery words alone do not describe a swap's contract.
     fn always(&self) -> bool {
-        self.0.watch_settings().always
+        true
     }
 }

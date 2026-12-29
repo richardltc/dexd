@@ -71,11 +71,11 @@ external = []
 taker_locks_first = false
 
 [watch]
-# In a swap, whoever locks their coins second must be running to finish it, or can lose them. So before your coins are
-# locked second, dexd leaves the finishing transactions, already signed, with two other dexds that stay on. They hold no
-# key, and those transactions can only pay you.
-# Set require = true to never lock second without two of them. While false, dexd goes on when it cannot find any, and it
-# is up to you to keep it running until the swap ends.
+# If dexd is off for too long during a swap, or this computer is lost, your coins in it could be lost too. So before your
+# coins are locked, dexd leaves your refund and what finishes the swap, already signed, with two other dexds that stay
+# on. They hold no key, and those transactions can only pay you.
+# Set require = true to never lock coins without two of them. While false, dexd warns and goes on when it cannot find
+# them, and it is up to you to keep it running until the swap ends.
 require = false
 # Dexds to ask first, such as another one of your own that is always on: full addresses ending in /p2p/<peer id>.
 peers = []

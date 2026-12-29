@@ -194,7 +194,7 @@ A paired phone may call `people.list` with any role, and save, remove and `only_
 
 ## watch.*
 
-In a swap, whoever locks second must be running to finish it. Before its coins leave (or yours, if you took an offer locking first), dexd hands the claim and the refund, already signed, to two other dexds. See `[watch]` in `dexd.toml` and [the design](spec/10-swap-watchers.md).
+If dexd is off for too long during a swap, or its computer is lost, your coins in it could be lost too. So before your coins leave, in every swap, dexd hands the refund and what finishes the swap, already signed, to two other dexds. If two cannot be found it goes on after a search of at most three minutes, warns (in the log and on the swap's page) and keeps looking. See `[watch]` in `dexd.toml` and [the design](spec/10-swap-watchers.md).
 
 | Method | Params | Result |
 |---|---|---|

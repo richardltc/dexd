@@ -1222,8 +1222,8 @@ impl Node {
                 }
                 if e.code == ErrorCode::WalletLocked {
                     self.missed_take();
-                } else if self.watch_settings().always {
-                    // nobody is there to accept it by hand: let the other side go on at once
+                } else if self.watch_settings().always || (self.watch_settings().require && e.code == ErrorCode::SwapNotPossible) {
+                    // nobody is there to accept it by hand, or its watchers are missing: let the other side go on at once
                     let _ = self.swaps_reject(hex::encode(p.swap_id)).await;
                 }
             }

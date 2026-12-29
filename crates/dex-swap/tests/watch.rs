@@ -502,14 +502,33 @@ async fn held_until_watched(mut w: World) {
 }
 
 #[tokio::test]
-async fn an_ordinary_first_locker_waits_for_nobody() {
-    // its guard is never asked: the order of steps on a desktop is unchanged
+async fn a_first_locker_without_a_guard_waits_for_nobody() {
     let mut w = World::new("p-plain").await;
     w.step(true, true).await;
     w.step(true, true).await;
     w.step(true, true).await;
     assert_eq!(w.a.sends(), 1);
     assert!(w.maker.rec.watch_job.is_none());
+}
+
+/// A swap that an older dexd began without asking for watchers gets them once a newer one goes on with it.
+#[tokio::test]
+async fn a_swap_begun_without_watchers_gets_them_after_an_update() {
+    let mut w = World::phones_offer("p-older").await;
+    w.until_phone_held().await;
+    w.guard.ready.store(true, Ordering::SeqCst);
+    w.step(true, false).await;
+    // as an older dexd would have left it
+    w.maker.rec.watch_job = None;
+    *w.guard.job.lock().unwrap() = None;
+    w.pass(150);
+    w.step(true, false).await;
+    w.step(true, false).await;
+    let fund = w.maker.rec.fund_a.clone().unwrap();
+    assert!(fund.confirmations > 0);
+    let job = WatchJob::decode(w.guard.job.lock().unwrap().as_ref().expect("signed for the coins that are locked")).unwrap();
+    job.check(Network::Regtest, w.now()).unwrap();
+    assert_eq!((job.first, job.txid_a.as_slice(), job.vout_a, job.refunds.len()), (true, &fund.txid[..], fund.vout, 4));
 }
 
 /// The phone is destroyed right after its `alive`-th round with its coins sent. Whatever it had done by then, watchers

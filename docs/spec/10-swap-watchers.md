@@ -41,8 +41,11 @@ Order: sign the funding, the refund and the claims; save; hand out; get the answ
 
 ## Whoever locks first
 
-A taker who locks first (a phone, [09-phone-swaps.md](09-phone-swaps.md)) can be lost for good, so it leaves a job too
-(`first`, version 2 of the job). An ordinary first locker, a desktop maker, does not: nothing changes for it.
+Whoever locks first can be lost for good, a phone ([09-phone-swaps.md](09-phone-swaps.md)) or a computer whose disk
+fails, and the recovery words alone do not describe a swap's contract. So it leaves a job too (`first`, version 2 of the
+job). Until 0.2.6 a desktop that locked first did not; now every swap is watched (user, 2026-12-29). A swap an older dexd
+began gets its watchers once its coins are in a block and the wallet is unlocked. The same dexd may watch both sides
+of one swap: two jobs, each counted in its limits.
 
 - **Before its coins leave:** the refund of coin A. The watcher cannot see the coins yet, so it takes the job unseen. To
   keep out swaps that do not exist, such jobs may fill only half of all places, 5 for one peer, and one whose coins are

@@ -821,6 +821,15 @@ function coinNames() {
 
 // ---- one swap's progress
 
+/** Who holds your refund when you lock first: if this computer is lost during the swap, that is what brings the coins back. */
+function refundNote(info) {
+  if (info.finished || info.state === "accepted") return null;
+  const n = info.watchers;
+  if (n >= 2) return h("p", { class: "muted" }, `${n} other dexds hold your signed refund. If this computer breaks or is lost, you still get your ${info.coin_a} back, or the ${info.coin_b} if the swap was already finishing. Your recovery words are enough to reach the coins. They hold no key and can only pay you.`);
+  if (n == null) return h("p", { class: "muted" }, "Asking two other dexds to hold your signed refund. This takes up to three minutes.");
+  return h("div", { class: "alert warn", role: "status" }, h("strong", {}, n === 1 ? "Only one other dexd holds your refund. " : "No other dexd holds your refund. "), `If this computer breaks or is lost before the swap ends, ${n === 1 ? `getting your ${info.coin_a} back depends on that one` : `your ${info.coin_a} could be lost`}. Keep dexd running until it is done; it keeps looking for more.`);
+}
+
 async function viewProgress(id) {
   const box = h("div");
   const errorSlot = h("div");
@@ -852,7 +861,7 @@ async function viewProgress(id) {
         info.sides?.length ? h("div", { class: "sides" }, info.sides.map((sd) => sideCard(sd, Boolean(info.steps?.length), reading))) : null,
         info.user_action ? h("div", { class: "alert warn", role: "alert" }, info.user_action) : null,
         info.deadline && !info.finished ? h("div", { class: "notice" }, `Keep dexd running until the swap is done. That is normally well before ${when(info.deadline)}, the latest your coins could stay locked: if the other side disappears, dexd needs to be running until then to give your coins back.`) : null,
-        !info.finished && info.watchers != null ? h("p", { class: "muted" }, info.watchers > 0
+        info.locks_first ? refundNote(info) : !info.finished && info.watchers != null ? h("p", { class: "muted" }, info.watchers > 0
           ? `${info.watchers === 1 ? "One other dexd is" : `${info.watchers} other dexds are`} watching this swap for you, ready to finish it if yours is off. They hold no key and can only pay you.`
           : "No other dexd is watching this swap, so keep yours running until it is done.") : null,
         info.finished && info.state === "completed" ? h("div", { class: "alert ok" }, "Done. The coins you got are in your wallet.") : null,

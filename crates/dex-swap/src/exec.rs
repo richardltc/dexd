@@ -55,8 +55,7 @@ pub trait SwapGuard: Send + Sync {
     /// answer at once: the asking goes on in the background.
     async fn cover(&self, swap_id: &[u8; 32], job: Option<&[u8]>) -> bool;
 
-    /// Must every swap of ours be watched, also one that began with our own offer and in which we lock first? True on a
-    /// phone, which can be lost for good while its coins are locked.
+    /// Must every swap of ours be watched, also one that began with our own offer and in which we lock first?
     fn always(&self) -> bool {
         false
     }
@@ -584,7 +583,7 @@ impl Swap {
     }
 
     /// Does this swap want other dexds to watch it? Whoever locks second always does. Whoever locks first does when it
-    /// took the offer that way, or when it says so (`SwapGuard::always`): it may be a phone, which can be lost for good.
+    /// took the offer that way, or when it says so (`SwapGuard::always`, as dexd does): its device can be lost for good.
     fn watched(&self) -> bool {
         self.env.guard.as_ref().is_some_and(|g| self.rec.state.role == Role::Taker || self.rec.taker_first || g.always())
     }
@@ -659,6 +658,13 @@ impl Swap {
         (refund_lost || claim_missing).then(|| at(own))
     }
 
+    /// Our funding, if it is in a block and nothing was ever signed for watchers: the swap began under an older dexd, which
+    /// did not ask for this kind of swap to be watched.
+    fn watch_job_missing(&self) -> Option<(OutPoint, Amount)> {
+        let own = if self.rec.state.role == Role::Maker { &self.rec.fund_a } else { &self.rec.fund_b };
+        own.as_ref().filter(|f| self.rec.watch_job.is_none() && f.confirmations > 0).map(|f| (OutPoint { txid: Txid(f.txid), vout: f.vout }, Amount(f.value)))
+    }
+
     /// Once our funding is signed, sees to it that other dexds watch this swap, and notes whether it may be sent.
     async fn keep_watched(&mut self) {
         let Some(guard) = self.env.guard.clone() else { return };
@@ -666,7 +672,7 @@ impl Swap {
             return;
         }
         // (with the wallet locked nothing can be signed: the next round tries again)
-        if let Some(own) = self.watch_job_outdated()
+        if let Some(own) = self.watch_job_outdated().or_else(|| self.watch_job_missing())
             && let Some(new) = self.sign_watch_job(own)
         {
             let before = self.rec.watch_job.replace(new);

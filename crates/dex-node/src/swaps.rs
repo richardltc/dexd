@@ -165,8 +165,8 @@ pub struct SwapInfo {
     pub reason: Option<String>,
     /// What each side has put on its chain, as this dexd last saw it: coin A first, then coin B.
     pub sides: Vec<SwapSide>,
-    /// How many other dexds are watching this swap for you, ready to finish it if yours is off. Only while it matters: when
-    /// you lock second and your coins are about to be, or are, locked.
+    /// How many other dexds are watching this swap for you, ready to finish it, or to send your refund, if yours is off or
+    /// lost. Only while it matters: when your coins are about to be, or are, locked. `null` also while they are first looked for.
     pub watchers: Option<u32>,
     /// The other side. `null` when the swap did not run over the peer network.
     pub person: Option<crate::Person>,
@@ -793,9 +793,12 @@ impl Node {
             forget_stale(&mut props);
             props.get(&id).map(|(p, from, _)| (p.clone(), *from)).ok_or_else(not_found)?
         };
-        if self.watch_settings().always {
-            // our coins go first and this device can be lost: nothing begins that its watchers could not finish
+        let watch = self.watch_settings();
+        if watch.always {
             self.check_lock_first_size((p.coin_a, p.amount_a), (p.coin_b, p.amount_b))?;
+        }
+        if watch.require {
+            // our coins go first and this device can be lost: nothing begins that its watchers could not finish
             let found = self.check_watchers(p.coin_a, p.coin_b, from);
             tokio::time::timeout(crate::lock_first::ANSWER_WITHIN, found).await.map_err(|_| DexError::new(ErrorCode::SwapNotPossible, "no watchers were found in time"))??;
         }
