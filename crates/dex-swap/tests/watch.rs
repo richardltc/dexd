@@ -234,7 +234,7 @@ async fn what_is_handed_out_holds_no_key_and_no_secret_and_pays_only_the_owner()
             assert!(!holds(&wallet(who).swap_key(coin, 0).unwrap()[..]));
         }
     }
-    assert!(!holds(&wallet(1).swap_secret(CoinId::Ltc, 0, &w.taker.id()).unwrap()[..]));
+    assert!(!holds(&wallet(1).swap_secret(CoinId::Ltc, 0, &w.maker.rec.secret_id()).unwrap()[..]));
     assert!(bytes.len() < 6000, "{}", bytes.len());
     assert_eq!((job.claims.len(), job.refunds.len()), (4, 4));
     let mut last = 0;

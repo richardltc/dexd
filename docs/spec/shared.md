@@ -61,7 +61,7 @@ OP_CHECKSIG
 
 - BIP44 paths: `m/44'/coin_type'/0'/change/index`. The coin types come from `docs/chains/<coin>.md`. PEC's is undecided, so ask the user.
 - **Swap keys:** each swap uses fresh keys from a dedicated account, `m/44'/coin_type'/1'/0/swap_index` **[default]**. `swap_index` comes from a persistent counter and is never reused. That way the recovery words alone can re-derive every swap key and secret. Rebuilding an HTLC also needs its public parameters (the counterparty key, the locktime and the hash). M4 keeps those in the database, in a second copy on disk, and (if adopted) in rescue data on the chain; see [04-swap-engine.md](04-swap-engine.md), "Persistence and recovery".
-- **Swap secret:** `HMAC-SHA256(key = swap private key bytes, msg = "dex/swap-secret/v1" || swap_id)`. Deriving the secret this way means a crash cannot lose it either. Record this in `docs/protocol.md`.
+- **Swap secret:** `HMAC-SHA256(key = swap private key bytes, msg = "dex/swap-secret/v1" || swap_id)`. Deriving the secret this way means a crash cannot lose it either. **Since 2026-12-29** what stands in the place of `swap_id` is `SHA256("dex/swap-secret-id/v1" || swap_id || salt)`, with 32 random bytes `salt` made by whoever holds the secret and saved with the swap before anything is sent (`Record::secret_salt`; swaps saved without one keep the old form). Record this in `docs/protocol.md`.
 
 ## Wire encoding (peer-to-peer messages)
 

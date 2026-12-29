@@ -922,6 +922,14 @@ Follows `docs/pairing-proposal.md` and the choices of the same day. What exists 
 - **Each offer says what it takes (reported by Kay, tester: the rate said 105 RDD for 1 DIVI, yet 200 and 220 RDD got nothing and 230 got 2 DIVI at 114):** the best rate was shown without saying that those offers were for 6 and 10 DIVI and could only be taken whole. "Swap now" on the phone and the desktop now lists each offer with its amounts, its rate and whether it can be split, always says the minimum under "You send" (so does "Set my rate", where it is what network fees allow at that rate; also asked for by Kay), and lets one be picked (`swap.quote` takes `order_id`; without it the best offers are used, as before). An offer that is renewed keeps its place by its terms, as its id changes. Error 1305 says that the amount is too little, and the least.
 - **Unlocking no longer interrupts a swap on the phone (Kay):** pressing "Review swap" or "Create offer" with a locked wallet sent people to the Wallet tab and lost what they had typed. The phone now asks for the fingerprint or password there and goes on.
 
+## 2026-12-29: two ways to lose coins to a dishonest trader, found and closed
+
+The user asked to check once more that nobody can lose coins. Both faults were in every dexd up to 0.2.5; both need somebody to run a changed dexd on purpose. No loss is known.
+
+- **A claim in an unusual form hid the secret.** Whoever claims a contract says which way it is spent with a value the signature does not cover. dexd writes 1, but the networks take any value that is not zero (tried on real nodes of all four coins), and dexd read the secret only from a claim with exactly 1. The one who locked second would have taken such a claim for a refund and never collected its own side. The secret is now read as the contract's script reads it, in dexd, for watchers and in the gateway.
+- **An old secret could be brought back.** The secret came from the wallet's key for that swap number and the swap's id. The one who takes an offer chooses the id, and a wallet restored from its words (or the same words on a second device) counts from zero again. Someone who had swapped with that wallet before could make it use a secret they already knew, and take its coins without locking any. 32 random bytes of our own now go into every secret. They are saved with the swap before the first message. The keys come from the words as before, and swaps under way go on with the secret they have.
+- **What no program can rule out** is as listed in `docs/spec/09-phone-swaps.md`.
+
 ## 2026-12-28: what is available, and what offers and swaps have a claim on
 
 The user asked to tell available coins from those allocated to a possible swap.

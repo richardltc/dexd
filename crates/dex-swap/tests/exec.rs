@@ -330,7 +330,7 @@ async fn the_second_copy_and_export_hold_no_secret_and_the_refund_can_be_broadca
     assert_eq!(json["phase"], "refunded");
     assert_eq!(json["role"], "maker");
     // never a secret or key
-    let secret: String = w.wallets[0].swap_secret(CoinId::Ltc, 0, &maker.id()).unwrap().iter().map(|b| format!("{b:02x}")).collect();
+    let secret: String = w.wallets[0].swap_secret(CoinId::Ltc, 0, &maker.rec.secret_id()).unwrap().iter().map(|b| format!("{b:02x}")).collect();
     let key: String = w.wallets[0].swap_key(CoinId::Ltc, 0).unwrap().iter().map(|b| format!("{b:02x}")).collect();
     assert!(!text.contains(&secret) && !text.contains(&key), "the copy must hold no secret or key");
     // the refund transaction is whole, spends the funding output and is locked until the contract's refund time
@@ -697,6 +697,70 @@ async fn a_claim_that_never_left_the_device_does_not_cost_the_first_locker_its_c
         assert_eq!((&maker.rec.state.phase, &taker.rec.state.phase), (&end, &end), "{hours} h without a connection: {:?} / {:?}", maker.rec.state.reason, taker.rec.state.reason);
         let _ = std::fs::remove_dir_all(&w.dir);
     }
+}
+
+/// A dishonest first locker claims B itself, in a form the contract allows but dexd never makes. The other side must read
+/// the secret from it all the same and get coin A.
+#[tokio::test]
+async fn a_claim_in_an_unusual_form_does_not_cost_the_second_locker_its_coins() {
+    // OP_2, OP_16, OP_1NEGATE, a pushed byte; and items the contract never looks at in front (only a miner can do that)
+    for (n, (front, selector)) in [(&[][..], &[0x52][..]), (&[], &[0x60]), (&[], &[0x4f]), (&[], &[0x01, 0x20]), (&[0x51, 0x00, 0x02, 0xaa, 0xbb], &[0x51])].into_iter().enumerate() {
+        let w = world(&format!("unusual{n}"));
+        let mut taker = Swap::propose(w.taker.clone(), new_swap_id().unwrap(), [5; 32], CoinId::Ltc, CoinId::Rdd, AMOUNT_A, AMOUNT_B).await.unwrap();
+        let SwapMessage::Propose(prop) = drain(&w.maker_inbox)[0].clone() else { panic!() };
+        let mut maker = Swap::accept(w.maker.clone(), prop.clone(), w.a.params().min_confirmations, w.b.params().min_confirmations).await.unwrap();
+        let mut claimed = false;
+        for _ in 0..2000 {
+            for m in drain(&w.maker_inbox) {
+                maker.on_message(m).await.unwrap();
+            }
+            for m in drain(&w.taker_inbox) {
+                taker.on_message(m).await.unwrap();
+            }
+            taker.tick().await.unwrap();
+            if !claimed && taker.rec.state.phase == Phase::WaitingForSecret {
+                let (p, t, fund) = (w.b.params(), maker.rec.state.terms.clone().unwrap(), taker.rec.fund_b.clone().unwrap());
+                let pk = |k: &Key33| bitcoin::secp256k1::PublicKey::from_slice(&k.0).unwrap();
+                let h = dex_chain::htlc::HtlcParams { secret_hash: t.secret_hash, recipient: pk(&t.maker_recipient_pk_b), refund: pk(&prop.taker_refund_pk_b), locktime: t.t2 };
+                let key = bitcoin::secp256k1::SecretKey::from_slice(&w.wallets[0].swap_key(CoinId::Rdd, 0).unwrap()[..]).unwrap();
+                let secret = w.wallets[0].swap_secret(CoinId::Ltc, 0, &maker.rec.secret_id()).unwrap();
+                let at = (OutPoint { txid: Txid(fund.txid), vout: fund.vout }, Amount(fund.value));
+                let mut claim = dex_chain::htlc::build_claim(p, at, &h, &secret, &key, &p2pkh_script(&[1; 20]), Amount(1000), T0, Default::default()).unwrap();
+                let mut bytes = front.to_vec();
+                bytes.extend(claim.inputs[0].script_sig.to_bytes());
+                let sel = bytes.len() - dex_chain::htlc::redeem_script(&h).len() - 3;
+                bytes.splice(sel..=sel, selector.iter().copied());
+                claim.inputs[0].script_sig = ScriptBuf::from_bytes(bytes);
+                w.b.broadcast(&claim).await.unwrap();
+                claimed = true;
+            } else if !claimed {
+                maker.tick().await.unwrap();
+            }
+            if taker.rec.state.phase.is_final() {
+                break;
+            }
+            w.pass(300);
+        }
+        assert!(claimed);
+        assert_eq!(taker.rec.state.phase, Phase::Completed, "form {n}: {:?}", taker.rec.state.reason);
+        let _ = std::fs::remove_dir_all(&w.dir);
+    }
+}
+
+/// A wallet restored from its words counts its swaps from the start again, and the other side chooses the swap's id. It
+/// must not be able to bring an old secret back that way: it would take our coins without locking its own.
+#[tokio::test]
+async fn an_old_swap_id_never_brings_back_an_old_secret() {
+    let w = world("again");
+    let _taker = Swap::propose(w.taker.clone(), new_swap_id().unwrap(), [5; 32], CoinId::Ltc, CoinId::Rdd, AMOUNT_A, AMOUNT_B).await.unwrap();
+    let SwapMessage::Propose(p) = drain(&w.maker_inbox)[0].clone() else { panic!() };
+    let first = Swap::accept(w.maker.clone(), p.clone(), 6, 30).await.unwrap();
+    // the same words on a new computer: a new database, the counter at zero
+    let again = env(&w.dir.join("copies1"), 9, Arc::new(FakeWallet::new(1)), &w.a, &w.b, &w.clock, w.taker_inbox.clone());
+    let second = Swap::accept(again, p, 6, 30).await.unwrap();
+    let hash = |s: &Swap| s.rec.state.terms.as_ref().unwrap().secret_hash;
+    assert_ne!(hash(&first), hash(&second));
+    let _ = std::fs::remove_dir_all(&w.dir);
 }
 
 fn hex_to_bytes(s: &str) -> Vec<u8> {

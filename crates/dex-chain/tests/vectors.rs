@@ -185,6 +185,34 @@ fn parse_rejects_every_structural_mutation_and_extract_secret_checks_the_hash() 
     assert_eq!(htlc::extract_secret(params(CoinId::Ltc, Network::Regtest).unwrap(), &claim, &wrong_outpoint, &c.h), None, "wrong outpoint");
 }
 
+/// The secret is read from whatever the contract itself takes as a claim, and from nothing else.
+#[test]
+fn the_secret_is_read_from_every_form_of_claim_the_network_takes() {
+    for (coin, name) in each_coin() {
+        let p = params(coin, Network::Regtest).unwrap();
+        let (c, v) = case(coin, name);
+        let claim = tx(coin, s(&v["claim"]["hex"]));
+        let sig = claim.inputs[0].script_sig.to_bytes();
+        let at = sig.len() - htlc::redeem_script(&c.h).len() - 3;
+        assert_eq!(sig[at], 0x51);
+        let read = |front: &[u8], selector: &[u8]| {
+            let mut t = claim.clone();
+            t.inputs[0].script_sig = bitcoin::ScriptBuf::from_bytes([front, &sig[..at], selector, &sig[at + 1..]].concat());
+            htlc::extract_secret(p, &t, &c.funding_out, &c.h)
+        };
+        let mut yes: Vec<Vec<u8>> = (0x51..=0x60).map(|op| vec![op]).collect();
+        yes.extend([vec![0x4f], vec![1, 1], vec![1, 0x81], vec![2, 0, 1], vec![2, 0x80, 0], vec![0x4c, 1, 7], vec![0x4d, 1, 0, 7]]);
+        for y in &yes {
+            assert_eq!(read(&[], y), Some(c.secret), "{name}: {y:02x?}");
+            assert_eq!(read(&[0x00, 0x52, 2, 9, 9], y), Some(c.secret), "{name}: {y:02x?} with items below that nobody looks at");
+        }
+        // zero in any form opens the refund instead; something that is no push cannot be in a claim at all
+        for no in [vec![0x00], vec![1, 0], vec![1, 0x80], vec![2, 0, 0x80], vec![0x50], vec![0x61], vec![]] {
+            assert_eq!(read(&[], &no), None, "{name}: {no:02x?}");
+        }
+    }
+}
+
 #[test]
 fn locktime_is_minimally_encoded() {
     let (mut c, _) = case(CoinId::Ltc, "ltc");

@@ -115,6 +115,27 @@ pub struct Record {
     /// (`Role::Maker`), so in such a swap they are not about who made the offer.
     #[serde(default)]
     pub taker_first: bool,
+    /// Random bytes of our own that go into the swap's secret (only for whoever holds it). The other side may choose the
+    /// swap's id, and a wallet restored from its words counts its swaps from the start again: without this it could make
+    /// us use a secret it already knows. No secret by itself: the key is needed too. `None` in records saved before this.
+    #[serde(default)]
+    pub secret_salt: Option<Vec<u8>>,
+}
+
+/// What stands for the swap in the making of its secret (`SwapWallet::swap_secret`): its id, mixed with our own random
+/// bytes. Records without those used the id itself.
+pub fn secret_id(swap_id: &[u8; 32], salt: Option<&[u8]>) -> [u8; 32] {
+    let Some(salt) = salt else { return *swap_id };
+    let mut data = b"dex/swap-secret-id/v1".to_vec();
+    data.extend_from_slice(swap_id);
+    data.extend_from_slice(salt);
+    sha256::Hash::hash(&data).to_byte_array()
+}
+
+impl Record {
+    pub fn secret_id(&self) -> [u8; 32] {
+        secret_id(&self.state.swap_id(), self.secret_salt.as_deref())
+    }
 }
 
 /// A claim or refund signed in advance. The signature does not cover the unlock script, so for a claim the secret
@@ -186,6 +207,8 @@ pub fn export_json(rec: &Record) -> serde_json::Value {
         "reason": st.reason,
         "created_at": st.created_at,
         "swap_index": rec.swap_index,
+        // needed, with the recovery words, to work out the secret by hand
+        "secret_salt": rec.secret_salt.as_deref().map(hex),
         "secret_hash": st.terms.as_ref().map(|t| hex(&t.secret_hash)),
         "confirmations_required": st.terms.as_ref().map(|t| json!({"a": t.n_a, "b": t.n_b})),
         "a": side_json(Side::A, &rec.fund_a),
@@ -333,7 +356,8 @@ impl Swap {
     /// `accept`, saying whether it is the one who took the offer that locks first (see `Record::taker_first`).
     pub async fn accept_as(env: Arc<Env>, proposal: Proposal, n_a: u32, n_b: u32, taker_first: bool) -> Result<Swap, DexError> {
         let idx = env.wallet.next_swap_index()?;
-        let secret = env.wallet.swap_secret(proposal.coin_a, idx, &proposal.swap_id)?;
+        let salt = new_swap_id()?;
+        let secret = env.wallet.swap_secret(proposal.coin_a, idx, &secret_id(&proposal.swap_id, Some(&salt)))?;
         let secret_hash = sha256::Hash::hash(&secret[..]).to_byte_array();
         let kb = env.wallet.swap_key(proposal.coin_b, idx)?;
         let ka = env.wallet.swap_key(proposal.coin_a, idx)?;
@@ -345,7 +369,7 @@ impl Swap {
         let terms = Terms { secret_hash, maker_refund_pk_a: pubkey(&ka)?, maker_recipient_pk_b: pubkey(&kb)?, t1, t2, n_a, n_b };
         let now = (env.clock)();
         let (state, actions) = SwapState::new_maker(proposal, terms, now);
-        let rec = Record { state, swap_index: idx, network: env.network, fund_a: None, fund_b: None, watch_from: [ta.height.saturating_sub(6), tb.height.saturating_sub(6)], presigned: BTreeMap::new(), payout: BTreeMap::new(), watch_job: None, taker_first };
+        let rec = Record { state, swap_index: idx, network: env.network, fund_a: None, fund_b: None, watch_from: [ta.height.saturating_sub(6), tb.height.saturating_sub(6)], presigned: BTreeMap::new(), payout: BTreeMap::new(), watch_job: None, taker_first, secret_salt: Some(salt.to_vec()) };
         let mut swap = Swap { env, rec, caught_up: [false; 2], sent: HashSet::new(), may_lock: false };
         swap.save("created")?;
         swap.run_actions(actions).await?;
@@ -365,7 +389,7 @@ impl Swap {
         let proposal = Proposal { swap_id, order_id, coin_a, coin_b, amount_a, amount_b, taker_recipient_pk_a: pubkey(&ka)?, taker_refund_pk_b: pubkey(&kb)? };
         let (ta, tb) = (env.a.tip().await.map_err(chain_err)?, env.b.tip().await.map_err(chain_err)?);
         let (state, actions) = SwapState::new_taker(proposal, (env.clock)());
-        let rec = Record { state, swap_index: idx, network: env.network, fund_a: None, fund_b: None, watch_from: [ta.height.saturating_sub(6), tb.height.saturating_sub(6)], presigned: BTreeMap::new(), payout: BTreeMap::new(), watch_job: None, taker_first };
+        let rec = Record { state, swap_index: idx, network: env.network, fund_a: None, fund_b: None, watch_from: [ta.height.saturating_sub(6), tb.height.saturating_sub(6)], presigned: BTreeMap::new(), payout: BTreeMap::new(), watch_job: None, taker_first, secret_salt: None };
         let mut swap = Swap { env, rec, caught_up: [false; 2], sent: HashSet::new(), may_lock: false };
         swap.save("created")?;
         swap.run_actions(actions).await?;
@@ -545,7 +569,7 @@ impl Swap {
             }
         };
         let secret = if purpose == BuildPurpose::ClaimB {
-            match self.env.wallet.swap_secret(self.coin(Side::A), self.rec.swap_index, &self.id()) {
+            match self.env.wallet.swap_secret(self.coin(Side::A), self.rec.swap_index, &self.rec.secret_id()) {
                 Ok(s) => Some(s.to_vec()),
                 Err(_) => return false,
             }
@@ -895,7 +919,7 @@ impl Swap {
                     let s = match secret {
                         Some(s) => s,
                         None => {
-                            let d = self.env.wallet.swap_secret(self.rec.state.proposal.coin_a, self.rec.swap_index, &self.id()).map_err(soft)?;
+                            let d = self.env.wallet.swap_secret(self.rec.state.proposal.coin_a, self.rec.swap_index, &self.rec.secret_id()).map_err(soft)?;
                             *d
                         }
                     };
@@ -916,4 +940,17 @@ pub fn decode_record(bytes: &[u8]) -> Result<Record, DexError> {
 
 fn hex_short(id: &[u8; 32]) -> String {
     id[..4].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_id_a_secret_is_made_from() {
+        // a swap saved by an older dexd must go on with the secret it began with
+        assert_eq!(secret_id(&[7; 32], None), [7; 32]);
+        // sha256("dex/swap-secret-id/v1" || 07 x 32 || 09 x 32), worked out with Python's hashlib
+        assert_eq!(hex(&secret_id(&[7; 32], Some(&[9; 32]))), "4eb4932bf00b0f3e6d32f60e3acbe4d2ac306e81d233973ee75be0e716db214e");
+    }
 }

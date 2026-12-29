@@ -260,25 +260,31 @@ pub fn extract_secret(p: &ChainParams, spend: &Tx, htlc_outpoint: &OutPoint, h: 
         let secret: [u8; 32] = secret.as_slice().try_into().ok()?;
         return (sha256::Hash::hash(&secret).to_byte_array() == h.secret_hash).then_some(secret);
     }
-    let mut it = input.script_sig.instructions();
-    let _sig = match it.next()?.ok()? {
-        Instruction::PushBytes(b) if !b.is_empty() => b,
-        _ => return None,
-    };
-    let secret: [u8; 32] = match it.next()?.ok()? {
-        Instruction::PushBytes(b) => b.as_bytes().try_into().ok()?,
-        _ => return None,
-    };
-    match it.next()?.ok()? {
-        Instruction::Op(OP_PUSHNUM_1) => {}
-        _ => return None,
+    // What counts is what the contract's script sees, not the form in which dexd itself writes a claim: whoever claims can
+    // choose another form that the network takes just as well (the signature does not cover it), and a secret that was not
+    // read would cost the other side its coins. P2SH allows only pushes here, so the stack is simply their list.
+    let mut stack: Vec<Vec<u8>> = Vec::new();
+    for item in input.script_sig.instructions() {
+        stack.push(match item.ok()? {
+            Instruction::PushBytes(b) => b.as_bytes().to_vec(),
+            Instruction::Op(OP_PUSHNUM_NEG1) => vec![0x81],
+            Instruction::Op(op) if (OP_PUSHNUM_1.to_u8()..=OP_PUSHNUM_16.to_u8()).contains(&op.to_u8()) => vec![op.to_u8() - OP_PUSHNUM_1.to_u8() + 1],
+            Instruction::Op(_) => return None,
+        });
     }
-    match it.next()?.ok()? {
-        Instruction::PushBytes(b) if b.as_bytes() == redeem_script(h).as_bytes() => {}
-        _ => return None,
-    }
-    if it.next().is_some() {
+    // from the top: the script, which way it is spent, the secret, the signature; anything below is never looked at
+    let [.., _sig, secret, claims, script] = stack.as_slice() else { return None };
+    if script.as_slice() != redeem_script(h).as_bytes() || !is_true(claims) {
         return None;
     }
+    let secret: [u8; 32] = secret.as_slice().try_into().ok()?;
     (sha256::Hash::hash(&secret).to_byte_array() == h.secret_hash).then_some(secret)
+}
+
+/// Does OP_IF take this as true? Everything but zero, however long, and "minus zero".
+fn is_true(v: &[u8]) -> bool {
+    match v.split_last() {
+        Some((last, rest)) => rest.iter().any(|b| *b != 0) || (*last != 0 && *last != 0x80),
+        None => false,
+    }
 }

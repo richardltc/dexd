@@ -22,6 +22,38 @@ fn now() -> u32 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as u32
 }
 
+/// The same claim with another value that also means "yes" where the contract asks which way it is spent. The signature
+/// does not cover it, so the one who claims, or anyone who passes the claim on, can choose it.
+fn with_selector(claim: &Tx, h: &HtlcParams, selector: &[u8]) -> Tx {
+    let mut out = claim.clone();
+    let mut bytes = claim.inputs[0].script_sig.to_bytes();
+    let at = bytes.len() - (htlc::redeem_script(h).len() + 2) - 1; // the script is pushed with two bytes in front
+    assert_eq!(bytes[at], 0x51, "OP_1");
+    bytes.splice(at..=at, selector.iter().copied());
+    out.inputs[0].script_sig = bitcoin::ScriptBuf::from_bytes(bytes);
+    out
+}
+
+/// OP_2, OP_16, OP_1NEGATE and a pushed byte.
+const OTHER_YES: [&[u8]; 4] = [&[0x52], &[0x60], &[0x4f], &[0x01, 0x20]];
+
+/// Real nodes take claims in these forms, so the secret must be readable from every one of them: otherwise whoever locked
+/// second would lose their coins to it.
+fn claims_in_other_forms(node: &Node, coin: CoinId, ftxid: Txid, first_vout: u32, amount: Amount, cases: &[(HtlcParams, bitcoin::secp256k1::SecretKey, [u8; 32])], time: u32, mine: &dyn Fn()) {
+    let p = params(coin, Network::Regtest).unwrap();
+    for (i, (h, key, secret)) in cases.iter().enumerate() {
+        let op = OutPoint { txid: ftxid, vout: first_vout + i as u32 };
+        let plain = htlc::build_claim(p, (op, amount), h, secret, key, &p2pkh_script(&[0x43; 20]), Amount(p.default_fee_per_kb.0 * 3), time, SpendOptions::default()).unwrap();
+        let other = with_selector(&plain, h, OTHER_YES[i]);
+        let id = node.try_rpc("sendrawtransaction", json!([hex::encode(other.serialize(p))]));
+        eprintln!("{coin}: a claim with {:02x?}: {id:?}", OTHER_YES[i]);
+        let id = id.unwrap();
+        mine();
+        assert!(node.rpc("getrawtransaction", json!([id, 1]))["confirmations"].as_u64().unwrap() >= 1, "{coin}: it confirmed");
+        assert_eq!(htlc::extract_secret(p, &other, &op, h), Some(*secret), "{coin}: the secret is read from a claim with {:02x?}", OTHER_YES[i]);
+    }
+}
+
 fn run(coin: CoinId, env: &str, port: u16, extra: &[&str], mine_before: u64) {
     let Ok(binary) = std::env::var(env) else {
         eprintln!("{env} is not set: skipping");
@@ -65,8 +97,10 @@ fn run(coin: CoinId, env: &str, port: u16, extra: &[&str], mine_before: u64) {
     let (h_claim, rk_claim, _, secret_claim) = mk_htlc(0, b"claim-swap");
     let (h_refund, _, fk_refund, _) = mk_htlc(1, b"refund-swap");
 
-    let amount = Amount(1_000_000_000_000_u64.min(cb.outputs[0].value.0 / 4));
-    let outputs = vec![(htlc::p2sh_script_pubkey(&h_claim), amount), (htlc::p2sh_script_pubkey(&h_refund), amount)];
+    let amount = Amount(1_000_000_000_000_u64.min(cb.outputs[0].value.0 / 8));
+    let others: Vec<_> = (2..6).map(|i| mk_htlc(i, b"other-form")).map(|(h, rk, _, secret)| (h, rk, secret)).collect();
+    let mut outputs = vec![(htlc::p2sh_script_pubkey(&h_claim), amount), (htlc::p2sh_script_pubkey(&h_refund), amount)];
+    outputs.extend(others.iter().map(|(h, _, _)| (htlc::p2sh_script_pubkey(h), amount)));
     let funding = build_payment(p, &[coin_utxo], &outputs, &my_script, p.default_fee_per_kb, &ring, now(), SpendOptions::default()).unwrap();
     let id = node.rpc("sendrawtransaction", json!([hex::encode(funding.serialize(p))]));
     assert_eq!(id.as_str().unwrap(), funding.txid(p).to_string(), "the node computes the same txid");
@@ -81,6 +115,10 @@ fn run(coin: CoinId, env: &str, port: u16, extra: &[&str], mine_before: u64) {
     let conf = node.rpc("getrawtransaction", json!([cid, 1]))["confirmations"].as_u64().unwrap();
     assert!(conf >= 1, "{coin}: the claim confirmed");
     assert_eq!(htlc::extract_secret(p, &claim, &OutPoint { txid: ftxid, vout: 0 }, &h_claim), Some(secret_claim));
+
+    claims_in_other_forms(&node, coin, ftxid, 2, amount, &others, now(), &|| {
+        node.rpc("generatetoaddress", json!([1, my_addr]));
+    });
 
     // refund before the locktime is refused by the node, after it is accepted
     let refund_fee = Amount(p.default_fee_per_kb.0 * 3);
@@ -149,7 +187,9 @@ fn run_divi(binary: &str) {
     let (h_claim, rk_claim, _, secret_claim) = mk(0, b"claim-swap");
     let (h_refund, _, fk_refund, _) = mk(1, b"refund-swap");
     let amount = Amount(10_000_000_000);
-    let outputs = vec![(htlc::p2sh_script_pubkey(&h_claim), amount), (htlc::p2sh_script_pubkey(&h_refund), amount)];
+    let others: Vec<_> = (2..6).map(|i| mk(i, b"other-form")).map(|(h, rk, _, secret)| (h, rk, secret)).collect();
+    let mut outputs = vec![(htlc::p2sh_script_pubkey(&h_claim), amount), (htlc::p2sh_script_pubkey(&h_refund), amount)];
+    outputs.extend(others.iter().map(|(h, _, _)| (htlc::p2sh_script_pubkey(h), amount)));
     let funding = build_payment(p, &[coin_utxo], &outputs, &my_script, p.default_fee_per_kb, &ring, 0, SpendOptions::default()).unwrap();
     let id = node.rpc("sendrawtransaction", json!([hex::encode(funding.serialize(p))]));
     assert_eq!(id.as_str().unwrap(), funding.txid(p).to_string());
@@ -163,6 +203,10 @@ fn run_divi(binary: &str) {
     node.rpc("setgenerate", json!([1]));
     assert!(node.rpc("getrawtransaction", json!([cid, 1]))["confirmations"].as_u64().unwrap() >= 1, "the claim confirmed");
     assert_eq!(htlc::extract_secret(p, &claim, &OutPoint { txid: ftxid, vout: 0 }, &h_claim), Some(secret_claim));
+
+    claims_in_other_forms(&node, coin, ftxid, 2, amount, &others, 0, &|| {
+        node.rpc("setgenerate", json!([1]));
+    });
 
     let early = htlc::build_refund(p, (OutPoint { txid: ftxid, vout: 1 }, amount), &h_refund, &fk_refund, &to, fee, 0, SpendOptions::default()).unwrap();
     let err = node.try_rpc("sendrawtransaction", json!([hex::encode(early.serialize(p))])).unwrap_err();
