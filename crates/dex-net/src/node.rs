@@ -54,11 +54,13 @@ pub struct NetConfig {
     /// Most connections of any kind (also counts the ones we open). Leave room above `max_inbound` so dexd can
     /// always reach the peer it swaps with.
     pub max_connections: usize,
+    /// How old a second connection to a peer must be before it is closed. Whatever it was opened for is long done by then.
+    pub extra_after: Duration,
 }
 
 impl NetConfig {
     pub fn new(network: Network, listen: Vec<Multiaddr>, key_path: PathBuf) -> NetConfig {
-        NetConfig { network, listen, key_path, bootstrap: vec![], peers_path: None, mdns: false, target_peers: 8, dht: true, upnp: false, relay_server: true, external_addrs: vec![], bans_path: None, max_inbound: DEFAULT_MAX_INBOUND, max_connections: DEFAULT_MAX_CONNECTIONS }
+        NetConfig { network, listen, key_path, bootstrap: vec![], peers_path: None, mdns: false, extra_after: Duration::from_secs(60), target_peers: 8, dht: true, upnp: false, relay_server: true, external_addrs: vec![], bans_path: None, max_inbound: DEFAULT_MAX_INBOUND, max_connections: DEFAULT_MAX_CONNECTIONS }
     }
 }
 
@@ -126,6 +128,8 @@ pub struct PeerInfo {
     pub outbound: bool,
     /// What it calls itself (`dexd/0.1.28`), known once it has said so; `None` before that.
     pub version: Option<String>,
+    /// Open connections to it, relayed ones included.
+    pub connections: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -333,7 +337,7 @@ impl P2p {
             (Some(Protocol::Ip4(ip)), Some(Protocol::Tcp(p))) if !ip.is_loopback() && p != 0 => Some(p),
             _ => None,
         });
-        let disc = Discovery { map_port: map_port.filter(|_| cfg.upnp), declared: cfg.external_addrs.clone(), bans_path: cfg.bans_path.clone(), target: cfg.target_peers, peers_path: cfg.peers_path.clone(), allow_local, seeds, pinned };
+        let disc = Discovery { extra_after: cfg.extra_after, map_port: map_port.filter(|_| cfg.upnp), declared: cfg.external_addrs.clone(), bans_path: cfg.bans_path.clone(), target: cfg.target_peers, peers_path: cfg.peers_path.clone(), allow_local, seeds, pinned };
         tokio::spawn(run(swarm, cmd_rx, out, id_proto, known, disc, gate));
         Ok(P2p { cmd: cmd_tx, peer_id, identity, key_path: cfg.key_path, channels: std::sync::Mutex::new(Some(Channels { swap: swap_rx, book: book_rx, gossip: gossip_rx, peers: peer_rx })) })
     }
@@ -582,6 +586,8 @@ struct State {
     relay_backoff: HashMap<PeerId, (u32, Instant)>,
     /// Open connections that run through a relay (ours or someone else's).
     relayed_conns: HashSet<ConnectionId>,
+    /// Every open connection, oldest first (see `extra_connection`).
+    conns: HashMap<PeerId, Vec<Conn>>,
     /// Peers we are directly connected to only because of hole punching: they are behind a NAT, so never relays.
     hole_punched: HashSet<PeerId>,
     /// Whether the relay server part currently advertises itself (see `sync_relay_status`).
@@ -593,7 +599,7 @@ struct State {
     relay_load: RelayLoad,
     /// Who makes our outgoing dials (see `dialstats`).
     dials: DialStats,
-    /// Holds back dials to peers whose relayed address just failed (see `dialgate`).
+    /// Holds back dials to peers that could not be reached a moment ago (see `dialgate`).
     gate: Gate,
     /// The bans as last written to disk (peer and times banned), to see when the file needs rewriting.
     saved_bans: Vec<(PeerId, u32)>,
@@ -620,6 +626,7 @@ impl State {
 }
 
 struct Discovery {
+    extra_after: Duration,
     /// The port to ask the router to open.
     map_port: Option<u16>,
     /// Addresses the user declared reachable (config or `add_external_address`).
@@ -641,6 +648,53 @@ struct AnonSeed {
     addr: Multiaddr,
     fails: u32,
     next: Instant,
+}
+
+/// One open connection to a peer.
+#[derive(Clone)]
+struct Conn {
+    id: ConnectionId,
+    dialed: bool,
+    relayed: bool,
+    since: Instant,
+    address: Multiaddr,
+}
+
+/// A direct connection to a peer that is one too many, with the one that stays. The usual source is AutoNAT: to tell a peer
+/// whether it can be reached, it opens a new connection, and gossip then uses and keeps every connection there is.
+///
+/// The oldest stays, because a relay slot lives on the connection it was asked for on. The two ends may not agree which is
+/// oldest, and must not each close the one the other keeps. So for two connections made from the same end only that end
+/// decides, and for two made from different ends only the one with the smaller peer id.
+fn extra_connection(conns: &[Conn], smaller: bool, after: Duration, now: Instant) -> Option<(ConnectionId, Conn)> {
+    let mut direct = conns.iter().filter(|c| !c.relayed);
+    let keep = direct.next()?;
+    direct
+        .find(|c| now.saturating_duration_since(c.since) >= after && if c.dialed == keep.dialed { c.dialed } else { smaller })
+        .map(|c| (c.id, keep.clone()))
+}
+
+/// Closes what `extra_connection` finds, one for each peer at a time. Never while a request to that peer is unanswered,
+/// and never to the other side of a swap.
+fn close_extra(swarm: &mut Swarm<Behaviour>, st: &mut State) {
+    let (me, now) = (*swarm.local_peer_id(), Instant::now());
+    let extra: Vec<(PeerId, ConnectionId, Conn)> = st
+        .conns
+        .iter()
+        .filter(|(p, _)| !st.protected.contains(p))
+        .filter_map(|(p, list)| extra_connection(list, me.to_bytes() < p.to_bytes(), st.disc.extra_after, now).map(|(id, keep)| (*p, id, keep)))
+        .collect();
+    for (peer, id, keep) in extra {
+        let b = swarm.behaviour();
+        if st.inflight.keys().any(|r| b.swap.is_pending_outbound(&peer, r)) || st.book_inflight.keys().any(|r| b.book.is_pending_outbound(&peer, r)) {
+            continue;
+        }
+        tracing::debug!("p2p: closing a second connection to {peer}");
+        swarm.close_connection(id);
+        if let Some(p) = st.peers.get_mut(&peer) {
+            (p.address, p.outbound) = (keep.address, keep.dialed);
+        }
+    }
 }
 
 /// Failed dials to one peer: how many in a row, when to try again, and when the first of them was.
@@ -956,6 +1010,7 @@ fn maintain(swarm: &mut Swarm<Behaviour>, st: &mut State) {
     }
     sync_relay_status(swarm, st);
     try_reserve(swarm, st);
+    close_extra(swarm, st);
     for key in st.provided.due(Instant::now()) {
         provide(swarm, &key);
     }
@@ -1039,6 +1094,7 @@ async fn run(mut swarm: Swarm<Behaviour>, mut cmd: mpsc::Receiver<Cmd>, out: Out
         relayed: HashMap::new(),
         relay_backoff: HashMap::new(),
         relayed_conns: HashSet::new(),
+        conns: HashMap::new(),
         hole_punched: HashSet::new(),
         relay_serving: false,
         rep: Reputation::new(),
@@ -1203,7 +1259,7 @@ fn on_command(swarm: &mut Swarm<Behaviour>, st: &mut State, c: Cmd) {
         Cmd::Info { reply } => {
             let mut listen = st.listen.clone();
             listen.sort();
-            let _ = reply.send(NetInfo { peer_id: *swarm.local_peer_id(), listen_addrs: listen, peers: st.peers.values().map(|p| PeerInfo { version: st.versions.get(&p.peer_id).cloned(), ..p.clone() }).collect(), known: st.known.values().cloned().collect(), nat: nat_name(&st.nat).into(), external_addrs: st.external.clone(), relays: st.relayed.keys().cloned().collect(), router: router_info(st.upnp, st.mapped), bans: st.rep.bans(st.now()) });
+            let _ = reply.send(NetInfo { peer_id: *swarm.local_peer_id(), listen_addrs: listen, peers: st.peers.values().map(|p| PeerInfo { version: st.versions.get(&p.peer_id).cloned(), connections: st.conns.get(&p.peer_id).map_or(1, |c| c.len() as u32), ..p.clone() }).collect(), known: st.known.values().cloned().collect(), nat: nat_name(&st.nat).into(), external_addrs: st.external.clone(), relays: st.relayed.keys().cloned().collect(), router: router_info(st.upnp, st.mapped), bans: st.rep.bans(st.now()) });
         }
         Cmd::Remember { addr } => {
             let me = *swarm.local_peer_id();
@@ -1374,9 +1430,14 @@ fn note_dial(st: &mut State, ev: &SwarmEvent<BehaviourEvent>) {
                 }
                 _ => (false, false),
             };
-            // a peer we could only try through a relay, and that failed: keep further tries at it spaced out
-            if all_relayed && let Some(p) = peer_id {
-                st.gate.relayed_failure(*p, Instant::now());
+            // It could not be reached: keep further tries at it spaced out. A failure while we have nobody says more about
+            // our own connection than about the peer, and one while we are connected to it is a hole punch that did not
+            // work, which has its own few tries.
+            let tried = matches!(error, libp2p::swarm::DialError::Transport(list) if !list.is_empty());
+            if let Some(p) = peer_id
+                && (all_relayed || tried && !st.peers.is_empty() && !st.peers.contains_key(p))
+            {
+                st.gate.failure(*p, Instant::now());
             }
             let source = st.dials.failed(connection_id, any_relayed);
             let who = peer_id.map_or("an unknown peer".to_string(), |p| p.to_string());
@@ -1423,6 +1484,7 @@ fn on_event(swarm: &mut Swarm<Behaviour>, st: &mut State, out: &Out, id_proto: &
                 ConnectedPoint::Dialer { address, .. } => (address.clone(), true),
                 ConnectedPoint::Listener { send_back_addr, .. } => (send_back_addr.clone(), false),
             };
+            st.conns.entry(peer_id).or_default().push(Conn { id: connection_id, dialed: outbound, relayed: endpoint.is_relayed(), since: Instant::now(), address: address.clone() });
             // a seed given only as an address now has a peer id: remember it like any other peer
             if outbound {
                 let bare = strip_peer(&address);
@@ -1445,7 +1507,7 @@ fn on_event(swarm: &mut Swarm<Behaviour>, st: &mut State, out: &Out, id_proto: &
                 }
                 let _ = w.send(Ok(peer_id));
             }
-            let is_new = st.peers.insert(peer_id, PeerInfo { peer_id, address, outbound, version: None }).is_none();
+            let is_new = st.peers.insert(peer_id, PeerInfo { peer_id, address, outbound, version: None, connections: 1 }).is_none();
             st.backoff.remove(&peer_id);
             st.online_since.get_or_insert_with(Instant::now);
             if is_new {
@@ -1465,6 +1527,12 @@ fn on_event(swarm: &mut Swarm<Behaviour>, st: &mut State, out: &Out, id_proto: &
         }
         SwarmEvent::ConnectionClosed { peer_id, num_established, connection_id, endpoint, cause } => {
             let was_relayed = st.relayed_conns.remove(&connection_id);
+            if let Some(list) = st.conns.get_mut(&peer_id) {
+                list.retain(|c| c.id != connection_id);
+                if list.is_empty() {
+                    st.conns.remove(&peer_id);
+                }
+            }
             // why it ended: no cause means we closed it on purpose (a limit, or nothing needed it any more)
             let how = format!(
                 "{}{}, {}",
@@ -1499,6 +1567,9 @@ fn on_event(swarm: &mut Swarm<Behaviour>, st: &mut State, out: &Out, id_proto: &
             }
         }
         SwarmEvent::OutgoingConnectionError { peer_id: Some(peer), .. } if still_dialing(st, &peer) => {}
+        // Held back by the gate, not tried: no failure of the peer. Counting it would put off our own next try each time
+        // the DHT asks, and a peer that is back would never be found. (With someone waiting, they get the error below.)
+        SwarmEvent::OutgoingConnectionError { peer_id: Some(peer), error: libp2p::swarm::DialError::Denied { .. }, .. } if !st.dial_waiters.contains_key(&peer) && !st.send_waiters.contains_key(&peer) => {}
         SwarmEvent::OutgoingConnectionError { peer_id: Some(peer), error, .. } => {
             let now = Instant::now();
             let (fails, since) = st.backoff.get(&peer).map_or((1, now), |b| (b.fails + 1, b.since));
@@ -1816,7 +1887,7 @@ mod pex_tests {
         known.insert(asker, direct(asker, 3));
         let mut connected = HashMap::new();
         for p in [alive_direct, alive_relayed, asker] {
-            connected.insert(p, PeerInfo { peer_id: p, address: known[&p].clone(), outbound: true, version: None });
+            connected.insert(p, PeerInfo { peer_id: p, address: known[&p].clone(), outbound: true, version: None, connections: 1 });
         }
         let shared = pex_share(&known, &connected, asker, false);
         let has = |a: &Multiaddr| shared.contains(&a.to_string());
@@ -1903,7 +1974,7 @@ mod pex_tests {
     fn a_relayed_address_waits_for_its_relay_at_the_start() {
         let (relay, p) = (PeerId::random(), PeerId::random());
         let (direct, via) = (direct(p, 1), relayed(p, relay));
-        let on = |id| HashMap::from([(id, PeerInfo { peer_id: id, address: direct.clone(), outbound: true, version: None })]);
+        let on = |id| HashMap::from([(id, PeerInfo { peer_id: id, address: direct.clone(), outbound: true, version: None, connections: 1 })]);
         let s = Duration::from_secs;
         assert!(relay_still_connecting(&via, &HashMap::new(), s(0)));
         assert!(relay_still_connecting(&via, &on(PeerId::random()), s(9)), "connected to someone else");
@@ -1927,5 +1998,62 @@ mod pex_tests {
     #[test]
     fn a_relay_that_refuses_is_asked_less_and_less_often() {
         assert_eq!([0, 1, 2, 6, 7, 1000].map(|n| relay_wait(n).as_secs()), [30, 60, 120, 1920, 3600, 3600]);
+    }
+}
+
+#[cfg(test)]
+mod extra_tests {
+    use super::*;
+
+    fn conn(n: usize, dialed: bool, relayed: bool, since: Instant) -> Conn {
+        Conn { id: ConnectionId::new_unchecked(n), dialed, relayed, since, address: "/ip4/127.0.0.1/tcp/1".parse().unwrap() }
+    }
+
+    fn extra(list: &[Conn], smaller: bool, now: Instant) -> Option<ConnectionId> {
+        extra_connection(list, smaller, Duration::from_secs(60), now).map(|(id, _)| id)
+    }
+
+    #[test]
+    fn only_a_direct_connection_beside_an_older_direct_one_is_closed_and_only_later() {
+        let t = Instant::now();
+        let later = t + Duration::from_secs(60);
+        let id = ConnectionId::new_unchecked;
+        assert_eq!(extra(&[], true, later), None);
+        assert_eq!(extra(&[conn(1, true, false, t)], true, later), None, "the only one stays");
+        assert_eq!(extra(&[conn(1, true, true, t), conn(2, true, false, t)], true, later), None, "a relayed one does not count");
+        let two = [conn(1, true, false, t), conn(2, true, false, t)];
+        assert_eq!(extra(&two, true, t + Duration::from_secs(59)), None, "not yet");
+        assert_eq!(extra(&two, true, later), Some(id(2)));
+    }
+
+    /// Whatever each end thinks is the oldest, they never close both.
+    #[test]
+    fn the_two_ends_never_close_every_connection() {
+        let t = Instant::now();
+        let later = t + Duration::from_secs(60);
+        // every mix of who dialled, for two and three connections, and every order the other end may have seen them in
+        for n in 2..=3usize {
+            for who in 0..1u32 << n {
+                let ours: Vec<Conn> = (0..n).map(|i| conn(i, who >> i & 1 == 1, false, t)).collect();
+                let mut orders = vec![vec![]];
+                for _ in 0..n {
+                    orders = orders.into_iter().flat_map(|o: Vec<usize>| (0..n).filter(|i| !o.contains(i)).map(|i| [o.clone(), vec![i]].concat()).collect::<Vec<_>>()).collect();
+                }
+                for order in orders {
+                    let theirs: Vec<Conn> = order.iter().map(|i| conn(*i, !ours[*i].dialed, false, t)).collect();
+                    let (mut a, mut b) = (ours.clone(), theirs);
+                    loop {
+                        // both decide at the same moment, before hearing of the other's choice
+                        let (x, y) = (extra(&a, true, later), extra(&b, false, later));
+                        if x.is_none() && y.is_none() {
+                            break;
+                        }
+                        a.retain(|c| Some(c.id) != x && Some(c.id) != y);
+                        b.retain(|c| Some(c.id) != x && Some(c.id) != y);
+                    }
+                    assert_eq!((a.len(), b.len()), (1, 1), "dialled {who:b}, seen as {order:?}");
+                }
+            }
+        }
     }
 }

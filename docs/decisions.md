@@ -930,6 +930,13 @@ The user asked to check once more that nobody can lose coins. Both faults were i
 - **An old secret could be brought back.** The secret came from the wallet's key for that swap number and the swap's id. The one who takes an offer chooses the id, and a wallet restored from its words (or the same words on a second device) counts from zero again. Someone who had swapped with that wallet before could make it use a secret they already knew, and take its coins without locking any. 32 random bytes of our own now go into every secret. They are saved with the swap before the first message. The keys come from the words as before, and swaps under way go on with the secret they have.
 - **What no program can rule out** is as listed in `docs/spec/09-phone-swaps.md`.
 
+## 2026-12-29: fewer connections and fewer pointless dials
+
+- **Found on the live desktop after ten hours:** three connections to the main server where one does the work, and 1,002 failed dials to a watcher that was switched off five days before.
+- **The dials:** `dialgate` spaced out only peers that failed through a relay. Now every peer that could not be reached waits, 60 s doubling to an hour, whoever wants to dial it. Not counted: failures while connected to nobody, and hole punches to a peer we are connected to. Dials for the user or a swap are never held back. A dial the gate refused is no longer counted as a failure of the peer, so our own next try is not put off by the DHT's.
+- **The connections:** AutoNAT opens a new connection to test whether a peer can be reached, and gossip keeps every connection it finds. A second direct connection is now closed after a minute; the oldest stays, because a relay slot lives on it. The two ends cannot both close: of two connections made from one end that end decides, otherwise the one with the smaller peer id. Never while a request waits for its answer, and never to the other side of a swap.
+- `net.info` shows `connections` for each peer.
+
 ## 2026-12-29: a desktop's refund is held by watchers too
 
 - **What was missing:** when someone takes a desktop's offer, the desktop locks first. If its disk died during the swap, the recovery words did not bring those coins back, because they do not describe the contract. Only phones left their refund with watchers.

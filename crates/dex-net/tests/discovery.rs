@@ -205,3 +205,69 @@ async fn peers_that_cannot_be_reached_still_announce_and_find() {
     })
     .await;
 }
+
+/// Two dexds that ask each other "can I be reached?" (AutoNAT) open new connections for it. Gossip used to keep all of them
+/// for good. Now one is left, on both sides, and messages still pass.
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_opened_to_test_reachability_do_not_stay() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = |name: &str| {
+        let mut c = cfg(dir.path(), name);
+        c.target_peers = 0;
+        c.extra_after = Duration::from_secs(4);
+        P2p::start(c).unwrap()
+    };
+    let (a, b) = (start("a"), start("b"));
+    let mut from_a = b.take_channels().unwrap();
+    for p in [&a, &b] {
+        p.subscribe("dex/regtest/orders/1/LTC-RDD").await.unwrap();
+    }
+    a.dial(addr(&b).await).await.unwrap();
+    let count = async |p: &P2p| p.info().await.unwrap().peers.first().map_or(0, |i| i.connections);
+    until("a reachability test", 60, async || count(&a).await > 1 || count(&b).await > 1).await;
+    until("one connection to be left", 30, async || count(&a).await == 1 && count(&b).await == 1).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!((count(&a).await, count(&b).await), (1, 1), "neither none nor more");
+    a.publish("dex/regtest/orders/1/LTC-RDD", b"still here".to_vec()).await.unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(10), from_a.gossip.recv()).await.expect("the message arrives").unwrap();
+    assert_eq!(got.data, b"still here");
+}
+
+/// A peer that others still name but that is gone for good: the DHT may not dial it again and again. And once it is back,
+/// it is found.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_is_gone_is_not_dialled_all_the_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = P2p::start(cfg(dir.path(), "hub")).unwrap();
+    let ghost = P2p::start(cfg(dir.path(), "ghost")).unwrap();
+    let at = addr(&ghost).await;
+    drop(ghost);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // stands where the ghost was: counts who knocks and hangs up
+    let port = at.iter().find_map(|p| if let libp2p::multiaddr::Protocol::Tcp(t) = p { Some(t) } else { None }).unwrap();
+    let door = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    let knocks = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let n = knocks.clone();
+    let waiting = tokio::spawn(async move {
+        while door.accept().await.is_ok() {
+            n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let mut c = cfg(dir.path(), "x");
+    c.bootstrap = vec![addr(&hub).await, at];
+    let x = P2p::start(c).unwrap();
+    until("the hub", 20, async || connected(&x).await == 1).await;
+    for i in 0..40 {
+        let _ = x.find_providers(&format!("dex/regtest/pair/{i}")).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let seen = knocks.load(std::sync::atomic::Ordering::SeqCst);
+    println!("{seen} knocks");
+    assert!((1..=3).contains(&seen), "{seen} tries in 20 seconds");
+    waiting.abort();
+    let _ = waiting.await;
+    let mut back = cfg(dir.path(), "ghost");
+    back.listen = vec![format!("/ip4/127.0.0.1/tcp/{port}").parse().unwrap()];
+    let ghost = P2p::start(back).unwrap();
+    until("the peer that came back", 100, async || x.info().await.unwrap().peers.iter().any(|p| p.peer_id == ghost.peer_id())).await;
+}

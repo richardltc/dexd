@@ -85,7 +85,7 @@ impl DialStats {
             .collect();
         let mut line = format!("dials in the last minute: {}", if parts.is_empty() { "none".to_string() } else { parts.join("; ") });
         if stopped > 0 {
-            line.push_str(&format!("; the dial gate held back {stopped} more (relayed addresses that failed a moment ago)"));
+            line.push_str(&format!("; the dial gate held back {stopped} more (peers that could not be reached a moment ago)"));
         }
         Some(line)
     }

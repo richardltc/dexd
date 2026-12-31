@@ -3,8 +3,9 @@
 //! A peer behind a home router is reached through a relay. When it goes away its relayed address goes stale, and every
 //! try at it costs the relay a link request, which counts against a rate limit that real links need too. The DHT and
 //! gossip dial on their own timers and know nothing of our backoff, so one stale address turned into bursts of over a
-//! hundred refused requests. The gate remembers which peers just failed through a relay and refuses new dials to
-//! them until a growing wait is over, and spends from a small budget when it lets one through.
+//! hundred refused requests. A dexd that was switched off for good is the same with a plain address: it was dialled about
+//! a hundred times an hour for as long as others still named it. The gate remembers which peers just failed and refuses
+//! new dials to them until a growing wait is over, and spends from a small budget when it lets one through.
 //!
 //! Dials we are asked to make by the user or for a swap are never held back (`allow_next`).
 
@@ -20,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-/// The first wait after a relayed dial to a peer fails. It doubles with each failure.
+/// The first wait after a dial to a peer fails. It doubles with each failure.
 const FIRST_WAIT: Duration = Duration::from_secs(60);
 const LONGEST_WAIT: Duration = Duration::from_secs(3600);
 /// Tries at peers that are due again, in all: a burst this big, then one more every `REFILL`.
@@ -56,8 +57,8 @@ impl Gate {
         self.lock().bypass.insert(id);
     }
 
-    /// A relayed dial to `peer` failed: make the wait for it longer.
-    pub fn relayed_failure(&self, peer: PeerId, now: Instant) {
+    /// A dial to `peer` failed: make the wait for it longer.
+    pub fn failure(&self, peer: PeerId, now: Instant) {
         let mut g = self.lock();
         if g.failed.len() >= MAX_TRACKED && !g.failed.contains_key(&peer) {
             // forget the one due soonest: it has waited longest
@@ -90,14 +91,14 @@ impl Gate {
         let (_, next) = *g.failed.get(&peer)?;
         if now < next {
             g.blocked += 1;
-            return Some("its relayed address failed a moment ago; waiting before trying again");
+            return Some("it could not be reached a moment ago; waiting before trying again");
         }
         let gained = now.saturating_duration_since(g.last_refill).as_secs_f64() / REFILL.as_secs_f64();
         g.tokens = (g.tokens + gained).min(BURST);
         g.last_refill = now;
         if g.tokens < 1.0 {
             g.blocked += 1;
-            return Some("too many tries at relayed addresses in a short time");
+            return Some("too many tries at peers that failed before in a short time");
         }
         g.tokens -= 1.0;
         None
@@ -170,14 +171,14 @@ mod tests {
         let t = Instant::now();
         let g = Gate::new(t);
         let p = PeerId::random();
-        g.relayed_failure(p, t);
+        g.failure(p, t);
         assert!(g.check(id(1), Some(p), t + Duration::from_secs(59)).is_some(), "still waiting after 59 s");
         assert!(g.check(id(2), Some(p), t + Duration::from_secs(60)).is_none(), "due after the first minute");
-        g.relayed_failure(p, t + Duration::from_secs(60));
+        g.failure(p, t + Duration::from_secs(60));
         assert!(g.check(id(3), Some(p), t + Duration::from_secs(60 + 119)).is_some(), "the second wait is two minutes");
         assert!(g.check(id(4), Some(p), t + Duration::from_secs(60 + 120)).is_none());
         for i in 0..20 {
-            g.relayed_failure(p, t + Duration::from_secs(10_000));
+            g.failure(p, t + Duration::from_secs(10_000));
             let _ = i;
         }
         assert!(g.check(id(5), Some(p), t + Duration::from_secs(10_000 + 3599)).is_some(), "never longer than an hour");
@@ -189,7 +190,7 @@ mod tests {
         let t = Instant::now();
         let g = Gate::new(t);
         let p = PeerId::random();
-        g.relayed_failure(p, t);
+        g.failure(p, t);
         g.connected(&p);
         assert!(g.check(id(1), Some(p), t).is_none());
     }
@@ -199,7 +200,7 @@ mod tests {
         let t = Instant::now();
         let g = Gate::new(t);
         let p = PeerId::random();
-        g.relayed_failure(p, t);
+        g.failure(p, t);
         g.allow_next(id(7));
         assert!(g.check(id(7), Some(p), t).is_none());
         assert!(g.check(id(8), Some(p), t).is_some(), "the next one is");
@@ -211,7 +212,7 @@ mod tests {
         let g = Gate::new(t);
         let peers: Vec<PeerId> = (0..20).map(|_| PeerId::random()).collect();
         for p in &peers {
-            g.relayed_failure(*p, t);
+            g.failure(*p, t);
         }
         let due = t + FIRST_WAIT;
         let allowed = peers.iter().enumerate().filter(|(i, p)| g.check(id(*i), Some(**p), due).is_none()).count();

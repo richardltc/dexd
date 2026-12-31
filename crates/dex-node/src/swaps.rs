@@ -1025,6 +1025,8 @@ pub struct PeerDto {
     pub direction: String,
     /// What the peer calls itself, such as `dexd/0.1.28`; absent until it has said so.
     pub version: Option<String>,
+    /// Open connections to this peer. Normally one; a second one is closed after a minute.
+    pub connections: u32,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1120,7 +1122,7 @@ impl Node {
         Ok(NetInfoDto {
             peer_id: i.peer_id.to_string(),
             listen_addrs: i.listen_addrs.iter().map(|a| dex_net::with_peer_id(a, i.peer_id).to_string()).collect(),
-            peers: i.peers.iter().map(|p| PeerDto { peer_id: p.peer_id.to_string(), address: p.address.to_string(), direction: if p.outbound { "outbound" } else { "inbound" }.into(), version: p.version.clone() }).collect(),
+            peers: i.peers.iter().map(|p| PeerDto { peer_id: p.peer_id.to_string(), address: p.address.to_string(), direction: if p.outbound { "outbound" } else { "inbound" }.into(), version: p.version.clone(), connections: p.connections }).collect(),
             reachability: i.nat.clone(),
             reach: crate::reach::describe(&i),
             external_addrs: i.external_addrs.iter().map(|a| a.to_string()).collect(),
