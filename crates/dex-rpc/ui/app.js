@@ -1733,6 +1733,8 @@ const SHOW_MARKETS = false;
 let swapStart = null;
 // the coin whose receiving address the Wallet page should open on
 let walletReceive = null;
+// the coin whose offers Home shows under "Available now" (null: all of them)
+let homeCoin = null;
 /** A link to where offers are made and taken. `mode` is what the Swap page opens on. */
 function tradeLink(label, cls, mode = "now") {
   return h("a", { class: cls, href: SHOW_MARKETS ? "#/markets" : "#/swap", onclick: () => { swapStart = SHOW_MARKETS ? null : { mode }; } }, label);
@@ -2432,14 +2434,27 @@ async function viewHome() {
   function drawAvail() {
     const all = routes();
     const loading = pairs.some((p) => !books.has(p));
+    const shown = homeCoin ? all.filter((r) => r.to === homeCoin) : all;
+    // new offers redraw this at any time: a keyboard user keeps their place in the row of coins
+    const focused = availBox.contains(document.activeElement) ? document.activeElement.dataset.coin : undefined;
+    const coinButton = (c) => {
+      const total = all.filter((r) => r.to === c).reduce((n, r) => n + r.units, 0n);
+      const none = c && total === 0n;
+      return h("button", { type: "button", class: `mk-btn${none ? " quiet" : ""}`, "data-coin": c ?? "", "aria-pressed": String(homeCoin === c), onclick: () => { homeCoin = c; drawAvail(); } },
+        c ? [coinIcon(c, 18), " ", c, " ", h("span", { class: "mk-amt num", title: none ? null : `${groupText(fmtUnits(total, c))} ${c} offered by other people` }, !none ? roughUnits(total, c) : loading ? "…" : "none")] : "All");
+    };
     availBox.replaceChildren(h("h2", {}, "Available now"),
-      all.length ? h("ul", { class: "hm-list" }, all.map((r) => h("li", { class: "hm-route" },
+      all.length ? [h("p", { class: "muted hm-pick-label", id: "hm-pick-label" }, "How much other people are offering. Pick the coin you want to get:"),
+        h("div", { class: "hm-pick", role: "group", "aria-labelledby": "hm-pick-label" }, [null, ...names].map(coinButton))] : null,
+      all.length && !shown.length ? h("p", { class: "muted" }, loading ? "Looking for offers…" : `Nobody else is offering ${homeCoin} right now. You can set your own rate and wait for someone to take it.`)
+        : all.length ? h("ul", { class: "hm-list" }, shown.map((r) => h("li", { class: "hm-route" },
         h("span", { class: "hm-route-icons", "aria-hidden": "true" }, coinIcon(r.from, 24), "→", coinIcon(r.to, 24)),
         h("span", { class: "hm-route-text" }, h("strong", {}, `${r.from} → ${r.to}`),
           h("small", { class: "muted" }, `Up to ${roughUnits(r.units, r.to)} ${r.to}${r.rate ? ` · 1 ${r.base} = ${groupText(plainPrice(r.rate))} ${r.quote}` : ""}`)),
         held(r.from) > 0n ? button("Swap", false, () => goSwap(r.from, r.to, "now")) : button(`Get ${r.from} first`, true, () => goReceive(r.from)))))
         : h("p", { class: "muted" }, loading ? "Looking for offers…" : peerCount === 0 ? "Looking for other dexds. Their offers show here once dexd finds them." : "Nobody else is offering a swap right now. You can set your own rate and wait for someone to take it."),
-      h("p", { class: "hm-more" }, "Not the swap you want? ", tradeLink("Set my rate", null, "offer")));
+      h("p", { class: "hm-more" }, "Not the swap you want? ", h("a", { href: "#/swap", onclick: () => { swapStart = { to: homeCoin ?? undefined, mode: "offer" }; } }, "Set my rate")));
+    if (focused !== undefined) availBox.querySelector(`[data-coin="${focused}"]`)?.focus();
   }
 
   function drawHead() {

@@ -345,6 +345,9 @@ details.why p { margin: .35rem 0 0; }
 .hm-coin small, .hm-route small { display: block; }
 .hm-coin-bal { text-align: right; }
 .hm-coin-go { display: flex; gap: .4rem; justify-content: flex-end; min-width: 13rem; }
+.hm-pick-label { margin: 0 0 .5rem; font-size: .92rem; }
+.hm-pick { display: flex; flex-wrap: wrap; gap: .4rem; margin: 0 0 .4rem; }
+.hm-pick .mk-btn { padding: .35rem .7rem; font-size: .9rem; border-radius: 10px; }
 .hm-route-icons { display: inline-flex; align-items: center; gap: .25rem; color: var(--muted); }
 .hm-steps { list-style: none; counter-reset: step; margin: .6rem 0 0; padding: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1rem; }
 .hm-steps li { counter-increment: step; display: grid; grid-template-columns: auto 1fr; gap: .1rem .6rem; align-content: start; }

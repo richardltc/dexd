@@ -83,8 +83,8 @@ class HomeTab extends StatelessWidget {
   /// Whether `swaps` has been read yet: until then it says nothing about someone's first swap.
   final bool swapsRead;
 
-  /// Opens the Swap tab to set a rate of one's own, sending this coin if one is named.
-  final void Function(String? send) onSetRate;
+  /// Opens the Swap tab to set a rate of one's own, with these coins chosen if they are named.
+  final void Function(String? send, {String? get}) onSetRate;
   final void Function(String coin) onReceive;
   final VoidCallback onWallet;
 
@@ -125,10 +125,20 @@ class HomeTab extends StatelessWidget {
             _title(tt, 'Your coins'),
             _coins(context, tt, grey),
             _title(tt, 'Available now'),
-            _available(tt, grey),
-            Align(
-              alignment: Alignment.centerLeft,
-              child: TextButton(onPressed: () => onSetRate(null), child: const Text('Not the swap you want? Set my rate')),
+            _CoinPick(
+              coins: [for (final c in coins) c.$1],
+              options: swapOptions(offers, ''),
+              icon: icon,
+              builder: (coin, options) => Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  _available(tt, grey, options, coin),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: TextButton(onPressed: () => onSetRate(null, get: coin), child: const Text('Not the swap you want? Set my rate')),
+                  ),
+                ],
+              ),
             ),
             if (mine.isNotEmpty) ...[
               _title(tt, 'Your offers'),
@@ -304,9 +314,8 @@ class HomeTab extends StatelessWidget {
   }
 
   /// The swaps other people's offers make possible, from the side of the person holding the phone; with coins they have
-  /// at the front.
-  Widget _available(TextTheme tt, TextStyle? grey) {
-    final all = swapOptions(offers, '');
+  /// at the front. [coin]: the one they want to get, if they picked one.
+  Widget _available(TextTheme tt, TextStyle? grey, List<SwapOption> all, String? coin) {
     final sorted = [...all.where((o) => _has(o.send)), ...all.where((o) => !_has(o.send))];
     return Card(
       margin: EdgeInsets.zero,
@@ -315,7 +324,7 @@ class HomeTab extends StatelessWidget {
               title: Text(
                 looking
                     ? (peers == 0 ? 'Looking for other people…' : 'Looking for offers…')
-                    : 'Nobody else is offering a swap right now.',
+                    : 'Nobody else is offering ${coin ?? 'a swap'} right now.',
                 style: tt.bodyMedium,
               ),
               subtitle: peers == 0 && problem != null ? Text(problem!) : null,
@@ -398,6 +407,74 @@ class _Beside extends StatelessWidget {
             ],
           ),
         );
+}
+
+/// A button for each coin with how much of it other people are offering, and under them the swaps that get the one picked.
+/// Nothing but the swaps when there are no offers at all.
+class _CoinPick extends StatefulWidget {
+  const _CoinPick({required this.coins, required this.options, required this.icon, required this.builder});
+
+  final List<String> coins;
+  final List<SwapOption> options;
+  final Widget Function(String coin, double size) icon;
+  final Widget Function(String? coin, List<SwapOption> options) builder;
+
+  @override
+  State<_CoinPick> createState() => _CoinPickState();
+}
+
+class _CoinPickState extends State<_CoinPick> {
+  static const _kept = 'home-coin';
+  String? _coin;
+
+  @override
+  void initState() {
+    super.initState();
+    // kept while the app runs: scrolling away or opening another tab takes this off the screen
+    _coin = PageStorage.maybeOf(context)?.readState(context, identifier: _kept) as String?;
+  }
+
+  void _pick(String? coin) {
+    setState(() => _coin = coin);
+    PageStorage.maybeOf(context)?.writeState(context, coin, identifier: _kept);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final all = widget.options;
+    if (all.isEmpty) return widget.builder(null, all);
+    final tt = Theme.of(context).textTheme;
+    final grey = Theme.of(context).colorScheme.onSurfaceVariant;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text('How much other people are offering. Pick the coin you want to get:', style: tt.bodySmall?.copyWith(color: grey)),
+        const SizedBox(height: 4),
+        Wrap(
+          spacing: 8,
+          runSpacing: 4,
+          children: [
+            ChoiceChip(label: const Text('All'), selected: _coin == null, showCheckmark: false, onSelected: (_) => _pick(null)),
+            for (final c in widget.coins) _chip(c, onOffer(all, c), grey),
+          ],
+        ),
+        const SizedBox(height: 8),
+        widget.builder(_coin, _coin == null ? all : [for (final o in all) if (o.get == _coin) o]),
+      ],
+    );
+  }
+
+  Widget _chip(String coin, BigInt units, Color grey) {
+    final none = units == BigInt.zero;
+    final amount = none ? 'none' : roughUnits(units);
+    return ChoiceChip(
+      avatar: Opacity(opacity: none ? 0.5 : 1, child: widget.icon(coin, 18)),
+      label: Text('$coin $amount', semanticsLabel: '$coin, $amount on offer', style: none ? TextStyle(color: grey) : null),
+      selected: _coin == coin,
+      showCheckmark: false,
+      onSelected: (_) => _pick(coin),
+    );
+  }
 }
 
 class _AllSwaps extends StatelessWidget {

@@ -1169,8 +1169,8 @@ class _HomeShellState extends State<_HomeShell> with WidgetsBindingObserver {
           _swapStart = (send: send, get: get, offer: false);
           _tab = _swapTab;
         }),
-        onSetRate: (send) => setState(() {
-          _swapStart = (send: send, get: null, offer: true);
+        onSetRate: (send, {get}) => setState(() {
+          _swapStart = (send: send, get: get, offer: true);
           _tab = _swapTab;
         }),
         onReceive: _receive,
@@ -1377,7 +1377,7 @@ class _SwapTabState extends State<_SwapTab> {
   void initState() {
     super.initState();
     if (widget.start case final start?) {
-      _fromCoin = start.send ?? _fromCoin;
+      _fromCoin = start.send ?? (_fromCoin != start.get ? _fromCoin : _supportedCoins.firstWhere((c) => c.$1 != start.get).$1);
       _toCoin = start.get ?? (_toCoin != _fromCoin ? _toCoin : _supportedCoins.firstWhere((c) => c.$1 != _fromCoin).$1);
       if (start.offer) _mode = _SwapMode.offer;
     }

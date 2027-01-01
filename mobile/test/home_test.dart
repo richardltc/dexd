@@ -52,7 +52,7 @@ void main() {
     Brightness brightness = Brightness.light,
   }) async {
     asked.clear();
-    tester.view.physicalSize = Size(width, 5000);
+    tester.view.physicalSize = Size(width, 6000);
     tester.view.devicePixelRatio = 2.75;
     addTearDown(tester.view.reset);
     await tester.pumpWidget(MaterialApp(
@@ -89,7 +89,7 @@ void main() {
               asOf: (_) => 'as of 14:05',
               onSwap: (a, b) => asked.add('swap $a $b'),
               swapsRead: swapsRead,
-              onSetRate: (c) => asked.add('rate $c'),
+              onSetRate: (c, {get}) => asked.add('rate $c${get == null ? '' : ' for $get'}'),
               onReceive: (c) => asked.add('receive $c'),
               onWallet: () => asked.add('wallet'),
             ),
@@ -116,6 +116,32 @@ void main() {
     expect(asked, ['swap RDD DIVI', 'receive DIVI']);
     // what can be done with the coins there are comes first
     expect(tester.getTopLeft(find.text('Send RDD, get DIVI')).dy, lessThan(tester.getTopLeft(find.text('Send DIVI, get RDD')).dy));
+  });
+
+  testWidgets('someone who wants one coin sees how much there is, and only the swaps that get it', (tester) async {
+    Finder chip(String label) => find.widgetWithText(ChoiceChip, label);
+    bool picked(String label) => tester.widget<ChoiceChip>(chip(label)).selected;
+    final (toDivi, toRdd) = (find.text('Send RDD, get DIVI'), find.text('Send DIVI, get RDD'));
+    await show(tester, swaps: [swap('1')]);
+    expect(picked('All'), isTrue);
+    expect([for (final l in ['BTC none', 'LTC none', 'RDD 2000', 'DIVI 15']) chip(l).evaluate().length], [1, 1, 1, 1]);
+    await tester.tap(chip('RDD 2000'));
+    await tester.pumpAndSettle();
+    expect((toRdd.evaluate().length, toDivi.evaluate().length), (1, 0));
+    await tester.tap(chip('BTC none'));
+    await tester.pumpAndSettle();
+    expect(find.text('Nobody else is offering BTC right now.'), findsOneWidget);
+    await tester.tap(find.text('Not the swap you want? Set my rate'));
+    expect(asked, ['rate null for BTC']);
+    // new offers come in: the choice stays, and the amount follows
+    await show(tester, swaps: [swap('1')], on: [...offers, MarketOrder(orderId: 'd', pair: 'BTC-RDD', giveCoin: 'BTC', giveUnits: u(0.0123456), getCoin: 'RDD', getUnits: u(900), expiresAt: 0)]);
+    expect(picked('BTC 0.012345'), isTrue, reason: 'cut short, never rounded up');
+    expect(find.text('Send RDD, get BTC'), findsOneWidget);
+    await tester.tap(chip('All'));
+    await tester.pumpAndSettle();
+    expect((toRdd.evaluate().length, toDivi.evaluate().length), (1, 1));
+    await show(tester, on: []);
+    expect(find.byType(ChoiceChip), findsNothing, reason: 'nothing to choose from');
   });
 
   testWidgets('a running swap is on top, and old ones are one tap away', (tester) async {
@@ -194,6 +220,10 @@ void main() {
 
     await show(tester, swaps: [swap('run', finished: false, progress: 40), swap('1'), swap('2')]);
     await picture('home');
+    await tester.tap(find.widgetWithText(ChoiceChip, 'RDD 2000'));
+    await picture('home-rdd');
+    await tester.tap(find.widgetWithText(ChoiceChip, 'BTC none'));
+    await picture('home-btc');
     await show(tester, locked: true, brightness: Brightness.dark);
     await picture('home-dark-locked');
     await show(tester, textScale: 1.6);

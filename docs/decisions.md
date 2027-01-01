@@ -930,6 +930,12 @@ The user asked to check once more that nobody can lose coins. Both faults were i
 - **An old secret could be brought back.** The secret came from the wallet's key for that swap number and the swap's id. The one who takes an offer chooses the id, and a wallet restored from its words (or the same words on a second device) counts from zero again. Someone who had swapped with that wallet before could make it use a secret they already knew, and take its coins without locking any. 32 random bytes of our own now go into every secret. They are saved with the swap before the first message. The keys come from the words as before, and swaps under way go on with the secret they have.
 - **What no program can rule out** is as listed in `docs/spec/09-phone-swaps.md`.
 
+## 2027-01-01: how much of one coin is on offer
+
+- **Asked by the user:** someone interested in one coin should see on Home how much of it is available. "Available now" listed swaps, so the amounts had to be added up by hand.
+- **A button for each coin at the top of "Available now", on the desktop and the phone,** with what other people offer of it on all pairs together. Pressing one shows only the swaps that get that coin; "All" is the start. A coin nobody offers says "none", and "Set my rate" then opens with that coin to get.
+- The totals come from offers the apps hold already: no new call and no traffic. Amounts are cut short, never rounded up; on the desktop the whole amount is in the hover text.
+
 ## 2026-12-31: less coin network traffic, and memory that stays level
 
 - **Found on the live desktop after 59 hours:** about 400 MB a day with the coin networks, and memory at 174 MB from 45 MB. Asked for by the user: more efficient.

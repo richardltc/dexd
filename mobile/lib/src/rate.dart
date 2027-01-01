@@ -79,6 +79,19 @@ List<SwapOption> swapOptions(Iterable<MarketOrder> offers, String first) {
   return all;
 }
 
+/// How much of [coin] those swaps give, all together.
+BigInt onOffer(Iterable<SwapOption> options, String coin) => options.fold(BigInt.zero, (sum, o) => o.get == coin ? sum + o.units : sum);
+
+/// For reading at a glance: an amount cut short, never rounded up, and never cut to nothing. The same as the desktop's.
+String roughUnits(BigInt units) {
+  final [whole, ...rest] = formatUnits(units).split('.');
+  final frac = rest.isEmpty ? '' : rest.first;
+  final keep = whole.length >= 4 ? 0 : whole != '0' ? 2 : 6;
+  final cut = frac.substring(0, frac.length < keep ? frac.length : keep).replaceAll(RegExp(r'0+$'), '');
+  if (cut.isNotEmpty) return '$whole.$cut';
+  return whole == '0' && frac.isNotEmpty ? '0.$frac' : whole;
+}
+
 /// The offers that give [get] for [send], the best rate first.
 List<MarketOrder> offersToTake(Iterable<MarketOrder> offers, String send, String get) => [
       for (final o in offers)

@@ -66,6 +66,13 @@ void main() {
     expect(all.first.rate, '1 DIVI = 110 RDD');
     expect(all.first.least, coins('440'));
     expect(swapOptions(const [], 'RDD'), isEmpty);
+    expect(onOffer(all, 'DIVI'), coins('14.5'), reason: 'for RDD and for LTC');
+    expect(onOffer(all, 'BTC'), BigInt.zero);
+  });
+
+  test('amounts for a glance are cut, never rounded up or to nothing', () {
+    expect([for (final a in ['2000', '1234.99', '12.999', '0.01234567', '0.00000012']) roughUnits(coins(a))], ['2000', '1234', '12.99', '0.012345', '0.00000012']);
+    expect(roughUnits(BigInt.zero), '0');
   });
 
   test('the least to send covers the fees of both coins, and is never rounded down', () {
