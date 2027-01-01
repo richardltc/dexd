@@ -56,6 +56,7 @@ async fn a_claim_is_seen_before_it_is_mined() {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as u32;
     let htlc = HtlcParams { secret_hash: sha256::Hash::hash(&secret).to_byte_array(), recipient: PublicKey::from_secret_key(&secp, &recipient_key), refund: PublicKey::from_secret_key(&secp, &refund_key), locktime: now + 7200 };
     let contract = p2sh_script_pubkey(&htlc);
+    assert_eq!(handle.mempool_peers(), 0, "no contract is open yet");
     handle.watch_contract(std::slice::from_ref(&contract), 100);
     let coin = handle.utxos().into_iter().find(|u| !u.coinbase || u.confirmations > 100).expect("a mature coin");
     let ring = w.key_ring(CoinId::Ltc, net, 20, 20).unwrap();
@@ -80,4 +81,8 @@ async fn a_claim_is_seen_before_it_is_mined() {
     node.rpc("generatetoaddress", json!([1, my]));
     wait_for("the confirmed spend", 30, || handle.spend_of(&funding).is_some()).await;
     wait_for("the mempool entry to go", 10, || handle.mempool_spend_of(&funding).is_none()).await;
+
+    // the swap is over: nothing is downloaded for it any more
+    handle.release_contract(std::slice::from_ref(&contract));
+    wait_for("the mempool watch to stop", 20, || handle.mempool_peers() == 0).await;
 }

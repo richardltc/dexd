@@ -7,6 +7,11 @@ mod config;
 mod browser;
 mod desktop;
 
+/// Only the static Linux build: see `bins/dexd/Cargo.toml`. The other systems' own memory managers stay.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static MEMORY: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
+
 use std::ffi::OsString;
 use std::fs::File;
 use std::net::SocketAddr;

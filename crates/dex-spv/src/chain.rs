@@ -123,6 +123,16 @@ impl HeaderChain {
         out
     }
 
+    /// A locator for a peer that is known to have our tip: only the newest blocks and the root, since a peer has to go back
+    /// further only after a deep reorg (it then answers from the root, and is asked again with the whole `locator`).
+    pub fn short_locator(&self) -> Vec<Hash32> {
+        let mut out: Vec<Hash32> = self.best.iter().rev().take(3).copied().collect();
+        if out.last() != self.best.first() {
+            out.push(self.best[0]);
+        }
+        out
+    }
+
     /// The header of the best-chain block at `height`, parsed from what was received (`None` below the checkpoint, above the
     /// tip, or if it cannot be read).
     pub fn header_at(&self, height: u32) -> Option<BlockHeader> {
@@ -459,6 +469,16 @@ mod tests {
         assert!(loc.len() < 25, "{}", loc.len());
         assert_eq!(loc[0], c.tip_hash());
         assert_eq!(&loc[..10], &(0..10).map(|i| c.hash_at(300 - i).unwrap()).collect::<Vec<_>>()[..]);
+    }
+
+    #[test]
+    fn the_short_locator_is_the_newest_blocks_and_the_root() {
+        let (c, _) = pos_chain();
+        let (full, short) = (c.locator(), c.short_locator());
+        assert_eq!(short[..3], full[..3]);
+        assert_eq!((short.len(), short.last()), (4, full.last()));
+        let fresh = HeaderChain::new(params(CoinId::Rdd, Network::Regtest).unwrap(), 0, [9; 32]);
+        assert_eq!(fresh.short_locator(), vec![[9; 32]], "the root is not named twice");
     }
 
     #[test]

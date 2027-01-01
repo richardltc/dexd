@@ -27,3 +27,6 @@ getrandom.workspace = true
 hex.workspace = true
 zeroize.workspace = true
 
+# musl's own memory manager reuses freed memory poorly: dexd grew by 2.5 MB an hour with it (docs/decisions.md, 2026-12-31).
+[target.'cfg(target_env = "musl")'.dependencies]
+dlmalloc.workspace = true

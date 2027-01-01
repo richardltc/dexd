@@ -45,10 +45,12 @@ fn scan_chunk(coin: CoinId) -> usize {
 const FILTER_SEARCH: Duration = Duration::from_secs(60);
 const FILTER_CANDIDATES: usize = 8;
 const FILTER_CONNECT_WAIT: Duration = Duration::from_secs(5);
-const POLL: Duration = Duration::from_secs(15);
+const POLL: Duration = if cfg!(test) { Duration::from_millis(100) } else { Duration::from_secs(15) };
 /// Peers watched for unconfirmed spends at the same time, each in a different network group, so one that relays nothing
 /// (or only junk) cannot blind us.
 const MEMPOOL_PEERS: usize = 2;
+/// How often the mempool watcher looks whether a contract is still open.
+const CONTRACT_POLL: Duration = Duration::from_secs(5);
 /// The most a broadcast waits for any one peer (connecting, greeting, sending and the pong after it).
 const BROADCAST_WAIT: Duration = if cfg!(test) { Duration::from_secs(2) } else { Duration::from_secs(30) };
 
@@ -65,8 +67,8 @@ pub struct SyncConfig {
     /// Read from the newest checkpoint at or below this block height (the newest checkpoint when `None`). Going further
     /// back downloads more headers and reads more blocks, so it is only for a wallet whose coins may be older.
     pub start_height: Option<u32>,
-    /// Watch announced, unconfirmed transactions for spends of watched outputs. It downloads much of the network's
-    /// mempool, so a phone leaves it off.
+    /// While a swap's contract is open, watch announced, unconfirmed transactions for the spend that shows its secret.
+    /// It downloads much of the network's mempool, so a phone leaves it off.
     pub mempool: bool,
 }
 
@@ -181,6 +183,7 @@ impl SyncHandle {
     /// Adds contract scripts that cannot have been paid before `from_height` (see `ScanState::watch_contract`).
     pub fn watch_contract(&self, scripts: &[ScriptBuf], from_height: u32) {
         lock(&self.shared.scan).watch_contract(scripts, from_height);
+        self.shared.contract_opened.notify_waiters();
     }
 
     /// The swaps these contracts belong to have ended (see `ScanState::release_contract`).
@@ -376,6 +379,11 @@ impl SyncHandle {
         (height, hash, c.chain_time_at(&hash).unwrap_or(0))
     }
 
+    /// How many peers are announcing unconfirmed transactions to us now (none while no swap is open).
+    pub fn mempool_peers(&self) -> usize {
+        self.shared.mempool_peers.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// An unconfirmed transaction that spends a watched output, if the mempool watcher saw one. Never final: it may be
     /// replaced or dropped.
     pub fn mempool_spend_of(&self, outpoint: &dex_chain::OutPoint) -> Option<dex_chain::Tx> {
@@ -473,6 +481,10 @@ struct Shared {
     scan: Mutex<ScanState>,
     /// Unconfirmed spends of watched outputs, from the mempool watcher.
     mempool: Mutex<crate::mempool::MempoolView>,
+    /// Peers the mempool watcher is connected to now.
+    mempool_peers: std::sync::atomic::AtomicUsize,
+    /// Wakes the mempool watcher when a swap's contract starts to be watched.
+    contract_opened: tokio::sync::Notify,
     events: tokio::sync::broadcast::Sender<ChainEvent>,
     /// Peers turned away because their software is older than the chain's minimum (`ChainParams::min_peer_software`).
     refused_software: std::sync::atomic::AtomicUsize,
@@ -543,6 +555,8 @@ pub fn spawn(params: &'static ChainParams, cfg: SyncConfig) -> SyncHandle {
         busy_groups: Mutex::new(HashSet::new()),
         scan: Mutex::new(ScanState::default()),
         mempool: Mutex::new(crate::mempool::MempoolView::default()),
+        mempool_peers: Default::default(),
+        contract_opened: Default::default(),
         events: tokio::sync::broadcast::channel(256).0,
         refused_software: Default::default(),
         scan_stalled: Default::default(),
@@ -593,8 +607,10 @@ async fn listen_worker(s: Arc<Shared>, heard: Arc<Heard>, scripts: Arc<HashSet<b
     }
 }
 
-/// Watches the transactions peers announce for spends of outputs we watch (swap contracts above all), on a connection of
-/// its own that asks the peer to relay. Best effort: if no peer relays, spends are still found when they are mined.
+/// Watches the transactions peers announce for spends of swap contracts, on a connection of its own that asks the peer to
+/// relay. Only while a contract is open: a busy network announces hundreds of megabytes a day, and nothing but a swap
+/// looks at them. A swap watches its contracts before anything is paid into them, long before a claim can show the
+/// secret. Best effort: if no peer relays, spends are still found when they are mined.
 async fn mempool_task(s: Arc<Shared>) {
     let in_use: Arc<Mutex<HashSet<u64>>> = Arc::default();
     let mut set = tokio::task::JoinSet::new();
@@ -609,8 +625,10 @@ async fn mempool_worker(s: Arc<Shared>, in_use: Arc<Mutex<HashSet<u64>>>, slot: 
     let coin = s.params.coin.ticker();
     let mut next = slot;
     loop {
-        if lock(&s.scan).is_idle() {
-            tokio::time::sleep(Duration::from_secs(5)).await;
+        if !contract_open(&s) {
+            lock(&s.mempool).expire(u64::from(s.now()));
+            // the time limit is for a contract opened just before we started to wait
+            let _ = tokio::time::timeout(CONTRACT_POLL, s.contract_opened.notified()).await;
             continue;
         }
         let pick = {
@@ -629,8 +647,10 @@ async fn mempool_worker(s: Arc<Shared>, in_use: Arc<Mutex<HashSet<u64>>>, slot: 
             continue;
         };
         next += 1;
-        match Peer::connect_with(addr, s.params, Duration::from_secs(600), true).await {
+        // a swap is waiting for this: a peer that does not answer is given up soon, but one that has nothing to announce is kept
+        match Peer::connect_with(addr, s.params, REQUEST_WAIT, true).await {
             Ok(mut peer) => {
+                peer.set_wait(Duration::from_secs(600));
                 tracing::debug!("{coin}: watching the mempool through {addr}");
                 // each connection has its own: the spends kept are told apart by who announced them
                 let asked = Mutex::new(Asked::default());
@@ -642,14 +662,49 @@ async fn mempool_worker(s: Arc<Shared>, in_use: Arc<Mutex<HashSet<u64>>>, slot: 
                         tracing::debug!("{}: unconfirmed spend of a watched output: {txid}", s.params.coin.ticker());
                     }
                 };
-                if let Err(e) = mempool_session(&s, &mut peer, &asked, take).await {
-                    tracing::debug!("{coin}: mempool watch on {addr} ended: {e}");
+                let on = Counted::new(&s.mempool_peers);
+                tokio::select! {
+                    r = mempool_session(&s, &mut peer, &asked, take) => {
+                        if let Err(e) = r {
+                            tracing::debug!("{coin}: mempool watch on {addr} ended: {e}");
+                        }
+                    }
+                    () = contracts_closed(&s) => tracing::debug!("{coin}: no swap is open: the mempool is not watched"),
                 }
+                drop(on);
             }
             Err(e) => tracing::debug!("{coin}: mempool watch cannot connect to {addr}: {e}"),
         }
         lock(&in_use).remove(&group);
         tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+/// Is a swap (or a watcher's job) open with a contract on this chain?
+fn contract_open(s: &Shared) -> bool {
+    lock(&s.scan).contract_floor().is_some()
+}
+
+/// Returns once no contract is open.
+async fn contracts_closed(s: &Shared) {
+    while contract_open(s) {
+        tokio::time::sleep(CONTRACT_POLL).await;
+    }
+}
+
+/// Counts one for as long as it lives, however the work it stands for ends.
+struct Counted<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl<'a> Counted<'a> {
+    fn new(n: &'a std::sync::atomic::AtomicUsize) -> Counted<'a> {
+        n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Counted(n)
+    }
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -905,7 +960,7 @@ impl Shared {
     /// lets the peers' agreement pick the best chain, all under one lock: the scan never sees a branch only length chose.
     /// An error means the peer is dropped: its headers were invalid, or it serves a fork deeper than the confirmation
     /// depth that no other group backs while our chain has a quorum.
-    fn take_headers(&self, addr: SocketAddr, batch: &[crate::BlockHeader]) -> Result<(), SpvError> {
+    fn take_headers(&self, addr: SocketAddr, batch: &[crate::BlockHeader]) -> Result<usize, SpvError> {
         let mut chain = lock(&self.chain);
         let old_tip = chain.tip_hash();
         let added = chain.add_headers(batch, self.now());
@@ -933,7 +988,7 @@ impl Shared {
                 return Err(SpvError::Invalid("the peer serves a deep fork that no other peer backs".into()));
             }
         }
-        Ok(())
+        Ok(added.added)
     }
 
     fn log_changes(&self, old: &SyncStatus, new: &SyncStatus) {
@@ -1435,9 +1490,23 @@ async fn follow_peer(s: &Shared, addr: SocketAddr, group: u64) -> Result<(), Spv
     }
     lock(&s.peers).insert(addr, PeerView { group, height: peer.info.start_height.max(0) as u32, served_tip: None, time_offset: peer.info.time_offset, filters: peer.info.serves_compact_filters() });
     tracing::debug!("{}: connected to {addr} ({})", s.params.coin.ticker(), peer.info.user_agent);
+    let mut whole = true;
     loop {
-        let locator = lock(&s.chain).locator();
+        // A peer that has our tip needs only the newest blocks to find its place. The whole locator is a kilobyte, and this
+        // is asked of every peer every few seconds.
+        let served = lock(&s.peers).get(&addr).and_then(|v| v.served_tip);
+        let (locator, root) = {
+            let chain = lock(&s.chain);
+            whole |= served != Some(chain.tip_hash());
+            (if whole { chain.locator() } else { chain.short_locator() }, chain.base_hash())
+        };
         let batch = peer.get_headers(&locator).await?;
+        if !whole && batch.first().is_some_and(|h| h.prev == root) {
+            // it went back further than the short locator reaches: its answer starts at the root, not where it left us
+            whole = true;
+            continue;
+        }
+        whole = !batch.is_empty();
         if batch.is_empty() {
             // Nothing after our best block. Does this peer have our tip? Ask with the tip alone: an empty answer means yes.
             let tip = lock(&s.chain).tip_hash();
@@ -1451,9 +1520,13 @@ async fn follow_peer(s: &Shared, addr: SocketAddr, group: u64) -> Result<(), Spv
             tokio::time::sleep(POLL).await;
             continue;
         }
-        s.take_headers(addr, &batch)?;
+        let added = s.take_headers(addr, &batch)?;
         let (old, new) = s.refresh();
         s.log_changes(&old, &new);
+        if added == 0 {
+            // All known already: the peer is on another branch that is no better than ours, and says the same until one wins
+            tokio::time::sleep(POLL).await;
+        }
     }
 }
 
@@ -1568,6 +1641,8 @@ mod tests {
             busy_groups: Mutex::new(HashSet::new()),
             scan: Mutex::new(ScanState::default()),
             mempool: Mutex::new(crate::mempool::MempoolView::default()),
+            mempool_peers: Default::default(),
+            contract_opened: Default::default(),
             events: tokio::sync::broadcast::channel(16).0,
             refused_software: Default::default(),
             scan_stalled: Default::default(),
@@ -1850,6 +1925,169 @@ mod tests {
         addr
     }
 
+    /// A fake peer that serves the headers it is given (which can be changed) and takes any number of connections. Each
+    /// `getheaders` is noted as (hashes in its locator, headers in the answer).
+    async fn header_peer(p: &'static ChainParams, blocks: Arc<Mutex<HeaderChain>>, asked: Arc<Mutex<Vec<(usize, usize)>>>) -> SocketAddr {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let (blocks, asked) = (blocks.clone(), asked.clone());
+                tokio::spawn(async move {
+                    while let Ok(m) = crate::wire::read_message(&mut s, p.magic).await {
+                        let mut out = Vec::new();
+                        match m.command.as_str() {
+                            "version" => {
+                                let mut v = crate::wire::version_payload(p, 43, 1_800_000_000, "/headers:1/", false);
+                                v[4] = 1; // it serves blocks
+                                out.extend(crate::wire::frame(p.magic, "version", &v));
+                                out.extend(crate::wire::frame(p.magic, "verack", &[]));
+                            }
+                            "getheaders" => {
+                                let n = m.payload[4] as usize;
+                                let chain = lock(&blocks);
+                                let from = m.payload[5..5 + 32 * n].chunks(32).find_map(|h| (chain.base_height()..=chain.tip_height()).find(|i| chain.hash_at(*i).unwrap() == *h));
+                                let found: Vec<&[u8]> = from.map(|f| chain.headers_above(f).collect()).unwrap_or_default();
+                                let mut body = vec![found.len() as u8];
+                                for h in &found {
+                                    body.extend_from_slice(h);
+                                    body.extend_from_slice(&[0, 0]);
+                                }
+                                lock(&asked).push((n, found.len()));
+                                out.extend(crate::wire::frame(p.magic, "headers", &body));
+                            }
+                            _ => {}
+                        }
+                        if s.write_all(&out).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    async fn until(what: &str, within: Duration, ok: impl Fn() -> bool) {
+        let t = Instant::now();
+        while !ok() {
+            assert!(t.elapsed() < within, "timed out waiting for {what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// The fake peer's chain: `keep` of the blocks in `hs`, then `new` others.
+    fn their_chain(params: &'static ChainParams, hs: &[BlockHeader], keep: usize, new: u32) -> HeaderChain {
+        let mut hs = hs[..keep].to_vec();
+        for i in 0..new {
+            let prev = hs.last().map_or([9; 32], |h| h.hash());
+            hs.push(hdr(&prev, 150 + i));
+        }
+        let mut c = HeaderChain::new(params, 100, [9; 32]);
+        c.add_headers(&hs, 2_000_000_000).unwrap();
+        c
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peer_at_our_tip_is_asked_briefly_and_followed_wherever_it_goes() {
+        let (s, hs) = shared_with_chain(40);
+        let p = s.params;
+        let theirs = Arc::new(Mutex::new(their_chain(p, &hs, 40, 0)));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let addr = header_peer(p, theirs.clone(), asked.clone()).await;
+        let s = Arc::new(s);
+        let follower = s.clone();
+        tokio::spawn(async move { follow_peer(&follower, addr, 1).await });
+        let ten = Duration::from_secs(10);
+        let served = || lock(&s.peers).get(&addr).and_then(|v| v.served_tip);
+        until("a few looks", ten, || lock(&asked).len() > 6).await;
+        let first = lock(&asked).clone();
+        assert!(first[0].0 > 10, "the first question has the whole locator: {first:?}");
+        assert!(first[3..].iter().all(|a| *a == (4, 0)), "the rest are short: {first:?}");
+
+        // (blocks both have, blocks only the peer has): a new block, a small reorg, and one deeper than the short locator
+        for (keep, new) in [(40, 1), (39, 3), (20, 30)] {
+            lock(&asked).clear();
+            *lock(&theirs) = their_chain(p, &hs, keep, new);
+            let tip = lock(&theirs).tip_hash();
+            until("our tip to be the peer's", ten, || lock(&s.chain).tip_hash() == tip && served() == Some(tip)).await;
+            let n = lock(&asked).len();
+            until("short questions again", ten, || lock(&asked).len() > n + 4 && lock(&asked).last() == Some(&(4, 0))).await;
+        }
+        assert!(lock(&s.peers).contains_key(&addr), "the peer was never dropped");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peer_that_left_far_behind_our_tip_never_counts_as_serving_an_old_block() {
+        let (s, hs) = shared_with_chain(40);
+        let p = s.params;
+        let theirs = Arc::new(Mutex::new(their_chain(p, &hs, 40, 0)));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let addr = header_peer(p, theirs.clone(), asked.clone()).await;
+        let s = Arc::new(s);
+        let follower = s.clone();
+        tokio::spawn(async move { follow_peer(&follower, addr, 1).await });
+        until("short questions", Duration::from_secs(10), || lock(&asked).last() == Some(&(4, 0))).await;
+        *lock(&theirs) = their_chain(p, &hs, 20, 30);
+        until("the answer from the root", Duration::from_secs(10), || lock(&asked).contains(&(4, 50))).await;
+        until("the whole question", Duration::from_secs(10), || lock(&asked).last().is_some_and(|a| a.0 == 4 && a.1 == 0)).await;
+        let log = lock(&asked).clone();
+        let at = log.iter().position(|a| *a == (4, 50)).unwrap();
+        assert!(log[at + 1].0 > 10 && log[at + 1].1 < 50, "asked again from where it left us: {log:?}");
+        assert_eq!(log.iter().filter(|a| **a == (4, 50)).count(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peer_on_another_block_of_the_same_height_is_not_asked_without_a_pause() {
+        let (s, hs) = shared_with_chain(40);
+        let p = s.params;
+        let theirs = Arc::new(Mutex::new(their_chain(p, &hs, 39, 1)));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let addr = header_peer(p, theirs.clone(), asked.clone()).await;
+        for n in [1, 2] {
+            peer(&s, n, 10 + u64::from(n), Some(hs[39].hash())); // most peers are on our branch
+        }
+        let s = Arc::new(s);
+        let follower = s.clone();
+        tokio::spawn(async move { follow_peer(&follower, addr, 1).await });
+        let (ours, other) = (lock(&s.chain).tip_hash(), lock(&theirs).tip_hash());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let n = lock(&asked).len();
+        assert!((5..=25).contains(&n), "asked {n} times in 20 waits");
+        assert_eq!(lock(&s.chain).tip_hash(), ours, "an equal branch does not win");
+        assert_eq!(lock(&s.peers).get(&addr).and_then(|v| v.served_tip), Some(other), "what the peer has is known");
+        *lock(&theirs) = their_chain(p, &hs, 39, 2);
+        let tip = lock(&theirs).tip_hash();
+        lock(&s.peers).retain(|a, _| *a == addr); // and then none is
+        until("its longer branch", Duration::from_secs(5), || lock(&s.chain).tip_hash() == tip).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unconfirmed_transactions_are_watched_only_while_a_contract_is_open() {
+        let (s, hs) = shared_with_chain(3);
+        let p = s.params;
+        let addr = header_peer(p, Arc::new(Mutex::new(their_chain(p, &hs, 3, 0))), Arc::default()).await;
+        lock(&s.peers).insert(addr, PeerView { group: 1, height: 0, served_tip: None, time_offset: 0, filters: false });
+        let h = SyncHandle { params: p, shared: Arc::new(s) };
+        let script = |n: u8| bitcoin::ScriptBuf::from_bytes(vec![n]);
+        h.watch(&[script(0x51)], 0, true);
+        tokio::spawn(mempool_task(h.shared.clone()));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(h.mempool_peers(), 0, "a wallet alone needs none of it");
+
+        for _ in 0..2 {
+            h.watch_contract(&[script(0x52), script(0x53)], 1);
+            until("the watcher to start at once", Duration::from_secs(2), || h.mempool_peers() == 1).await;
+            h.release_contract(&[script(0x52)]);
+            tokio::time::sleep(CONTRACT_POLL + Duration::from_secs(1)).await;
+            assert_eq!(h.mempool_peers(), 1, "another swap is still open");
+            h.release_contract(&[script(0x53)]);
+            until("the watcher to stop", CONTRACT_POLL * 2, || h.mempool_peers() == 0).await;
+            tokio::time::sleep(Duration::from_secs(6)).await; // it rests between connections
+        }
+    }
+
     /// A fake peer that never greets: it pings every 50 ms, so no single message ever times out.
     async fn stalling_peer(p: &'static ChainParams) -> SocketAddr {
         use tokio::io::AsyncWriteExt;
@@ -1892,6 +2130,8 @@ mod tests {
             busy_groups: Mutex::new(HashSet::new()),
             scan: Mutex::new(ScanState::default()),
             mempool: Mutex::new(crate::mempool::MempoolView::default()),
+            mempool_peers: Default::default(),
+            contract_opened: Default::default(),
             events: tokio::sync::broadcast::channel(16).0,
             refused_software: Default::default(),
             scan_stalled: Default::default(),
@@ -1915,6 +2155,8 @@ mod tests {
             busy_groups: Mutex::new(HashSet::new()),
             scan: Mutex::new(ScanState::default()),
             mempool: Mutex::new(crate::mempool::MempoolView::default()),
+            mempool_peers: Default::default(),
+            contract_opened: Default::default(),
             events: tokio::sync::broadcast::channel(16).0,
             refused_software: std::sync::atomic::AtomicUsize::new(5),
             scan_stalled: Default::default(),
@@ -1987,6 +2229,8 @@ mod tests {
             status: Mutex::new(SyncStatus { state: "starting", peers: 0, tip_height: 0, verified_height: 0, peer_height: 0, progress: 0.0, swaps_paused: false, scanned_height: None, scan_from: 0, scan_active: false, warnings: vec![] }),
             scan: Mutex::new(ScanState::default()),
             mempool: Mutex::new(crate::mempool::MempoolView::default()),
+            mempool_peers: Default::default(),
+            contract_opened: Default::default(),
             events: tokio::sync::broadcast::channel(4).0,
             refused_software: Default::default(),
             scan_stalled: Default::default(),

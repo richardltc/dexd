@@ -1069,6 +1069,7 @@ dependencies = [
  "dex-store",
  "dex-types",
  "dex-wallet",
+ "dlmalloc",
  "getrandom 0.4.4",
  "hex",
  "serde",
@@ -1110,6 +1111,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "dlmalloc"
+version = "0.2.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ad5208a115eaba24916f7456929832e310a81518c641f93fee4f89aa93aa3675"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

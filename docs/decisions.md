@@ -930,6 +930,14 @@ The user asked to check once more that nobody can lose coins. Both faults were i
 - **An old secret could be brought back.** The secret came from the wallet's key for that swap number and the swap's id. The one who takes an offer chooses the id, and a wallet restored from its words (or the same words on a second device) counts from zero again. Someone who had swapped with that wallet before could make it use a secret they already knew, and take its coins without locking any. 32 random bytes of our own now go into every secret. They are saved with the swap before the first message. The keys come from the words as before, and swaps under way go on with the secret they have.
 - **What no program can rule out** is as listed in `docs/spec/09-phone-swaps.md`.
 
+## 2026-12-31: less coin network traffic, and memory that stays level
+
+- **Found on the live desktop after 59 hours:** about 400 MB a day with the coin networks, and memory at 174 MB from 45 MB. Asked for by the user: more efficient.
+- **Unconfirmed transactions are read only while a swap's contract is open on that chain** (or a watcher's job). Only swaps use them, to read the secret from a claim before it is mined; on Bitcoin and Litecoin they were about 255 MB a day. "Open" is what the light client already used to decide which blocks to read whole: contracts are watched before anything is paid into them, again when a swap goes on after a restart, and until it has ended well. A swap that failed keeps them until dexd restarts. Opening a contract wakes the watcher at once, and a peer that does not answer is given up after 20 s, not 10 minutes.
+- **Peers are asked for new blocks briefly.** Every 15 s each peer got a locator of about a kilobyte (about 140 MB a day). A peer known to have our tip now gets the three newest hashes and the root. If it answers from the root (it left us further back than that), the answer is not used and the whole locator is sent, so it never counts as serving an old block. Checked as often as before.
+- **A peer on a competing branch is asked again after the usual pause.** Found while measuring: when a peer's answer held only blocks we knew (another block at the same height, common on ReddCoin), it was asked again at once, thousands of times until one branch won, 5 to 9 MB in five minutes. Older than this change.
+- **dlmalloc replaces musl's memory manager in the static Linux build of `dexd`.** Two hours side by side: musl went from 45.3 to 50.0 MB and still rose, dlmalloc from 47.6 to 48.3 MB and stayed there, with the same processor time. mimalloc took about 88 MB. The Windows, macOS and phone builds do not use musl and keep their own.
+
 ## 2026-12-29: fewer connections and fewer pointless dials
 
 - **Found on the live desktop after ten hours:** three connections to the main server where one does the work, and 1,002 failed dials to a watcher that was switched off five days before.
